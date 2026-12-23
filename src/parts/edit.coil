@@ -509,7 +509,7 @@
       (clear! (field e word))
       (cond
         (= (len w) 0) (do)
-        (= w "-") (when (!= (slot-of e i) "k:any") (minus! e))
+        (= w "-") (when (!= (slot-of e i) "k:any") (before! e ops/NEGATE))
         (.atom e) (when (or (text/name? w) (or (= (atom-of e i) #\t) (or (= (atom-of e i) #\w) (= w "@")))) (name-it! e i w))
         (!= (kind e i) k/HOLE) (after-word! e i w applied)
         ; `add to dots`, as it reads: what stands before this place is there already
@@ -562,10 +562,10 @@
       -1)))
 (defn split-at-minus [(e (ptr Edit)) (i i64) (w String)] (-> bool) (and (letter? (get w 0)) (> (cut-at e i w) 0)))
 
-;;; `-` where something should be: what follows, negated.
-(defn minus! [(e (ptr Edit))] (-> void)
+;;; `-` or `!` where something should be: what follows, negated.
+(defn before! [(e (ptr Edit)) (op i64)] (-> void)
   (let [i (.cur e) (mut n) (tree/blank k/OP)]
-    (set! (.whole n) ops/NEGATE)
+    (set! (.whole n) op)
     (let [x (new! e n) h (hole! e)] (add! e x h) (become! e i x) (land! e h))))
 
 (defn name-it! [(e (ptr Edit)) (i i64) (w String)] (-> void)
@@ -718,7 +718,7 @@
   (do))
 
 (defn sign [(c u8)] (-> i64)
-  (case c #\+ ops/ADD #\- ops/SUBTRACT #\* ops/TIMES #\/ ops/DIVIDE #\< ops/LESS #\> ops/MORE #\= ops/EQUAL #\! ops/DIFFERS -1))
+  (case c #\+ ops/ADD #\- ops/SUBTRACT #\* ops/TIMES #\/ ops/DIVIDE #\< ops/LESS #\> ops/MORE #\= ops/EQUAL #\! ops/DIFFERS #\% ops/REST #\& ops/AND #\| ops/OR -1))
 
 ;;; A key that writes something.
 (defn type! [(e (ptr Edit)) (c u8)] (-> void)
@@ -791,6 +791,7 @@
                   (commit! e false)
                   (when (and (not named) (and (= (slot-of e (.cur e)) "s") (and (not (comes-next! e ":")) (!= (kind e (.cur e)) k/HOLE)))) (wrap! e (.cur e) k/SET 0)))
       (= c #\=) (equals! e)
+      (and (= c #\!) (and (not wrote) (and (for-value? e) (!= (slot-of e (.cur e)) "k:any")))) (before! e ops/NOT)
       (>= (sign c) 0) (do (commit! e false) (when (!= (kind e (.cur e)) k/HOLE) (operator! e (sign c))))
       :else (do))))
 
@@ -821,14 +822,18 @@
         (and (= (slot-of e i) "y") (leads-on! e i "=")) (do)
         ; as a line that gives nothing it can only be meant to change something
         (and (or (= (kind e i) k/REF) (= (kind e i) k/GET)) (done? e i)) (wrap! e i k/SET 0)
+        ; `expect a = b`: what it must be comes after it
+        (expected? e (climb e i (.binds (ops/op ops/EQUAL)))) (land! e (kid e (up e (climb e i (.binds (ops/op ops/EQUAL)))) 1))
         :else (operator! e ops/EQUAL)))
     (do))))
+(defn expected? [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [p (up e i)] (and (!= p tree/NONE) (and (= (kind e p) k/EXPECT) (and (= (place e i) 0) (= (kind e (kid e p 1)) k/HOLE))))))
 ;;; `score +` as a line by itself, with `=` after it: `score += 1` is `score = score + 1`.
 (defn compound? [(e (ptr Edit)) (i i64)] (-> bool)
   (let [p (up e i)]
     (and (= (kind e i) k/HOLE) (and (!= p tree/NONE) (and (= (kind e p) k/OP) (and (= (place e i) 1)
       (let [o (.whole (node e p)) to (kind e (kid e p 0))]
-        (and (or (= o ops/ADD) (= o ops/SUBTRACT) (= o ops/TIMES) (= o ops/DIVIDE)) (and (or (= to k/REF) (= to k/GET)) (done? e p))))))))))
+        (and (or (= o ops/ADD) (= o ops/SUBTRACT) (= o ops/TIMES) (= o ops/DIVIDE) (= o ops/REST)) (and (or (= to k/REF) (= to k/GET)) (done? e p))))))))))
 (defn compound! [(e (ptr Edit)) (p i64)] (-> void)
   (let [t (tree/new-tree) to (graft-tree! e t (finish-node! e t (kid e p 0))) (mut n) (tree/blank k/SET) w (new! e n) h (kid e p 1)]
     (tree/free-tree! t)

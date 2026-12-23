@@ -37,10 +37,12 @@ by struct S '(shape (field a#1 whole) (field b#2 yes-no))' 'type:struct S' key:e
 three="type:play key:enter type:score=1 key:enter type:score=2 key:enter type:score=3"
 by away play '(function nothing (do (set score 1) (set score 3)))' "$counts" $cell $three key:up key:delete key:delete key:escape &
 by wider play '(function nothing (do (set score 1) (set score 3)))' "$counts" $cell $three key:up key:shift-up key:delete key:delete key:escape &
+by signs play '(function nothing (do (var x 3) (set x (mod x 2)) (let y (or (and (!= x 4) (not (= x 5))) (> x (mod (neg x) 3))))))' type:play key:enter 'type:var x = 3' key:enter 'type:x %= 2' key:enter 'type:let y = x != 4 && !(x == 5) || x > -x % 3' key:escape &
+by expect grows '(test (expect (+ (grow 2) 1) 6))' 'type:function grow' key:enter 'type:x: number' key:tab type:number key:tab 'type:x * 2 + 1' key:enter key:escape 'type:test grows' key:enter 'type:assert grow(2) + 1 == 6' key:enter key:escape &
 near() {   # cards that are opened one after another are beside each other, also large ones
   mkdir "$t/near"; $p "$t/near" put < examples/curve.parts
   $p "$t/near" shot "${PICTURES:-$t}/near.png" type:hearing key:enter key:escape type:knob key:enter key:escape type:Dial key:enter key:escape > "$t/near.out" 2>&1
   far=$(awk '$1 != "view" {n++; if ($2>3000||$2<-3000||$3>3000||$3<-3000) f++} END{print n+0, f+0}' "$t/near/.canvas")
   if [ "$far" = "3 0" ]; then echo "near: ok"; else echo "near: wrong"; echo "  cards, and how many are far away: $far"; fi; }
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 26 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 28 ok"
