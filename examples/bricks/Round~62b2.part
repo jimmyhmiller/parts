@@ -1,0 +1,26 @@
+(part Round 5550158a712662b2
+  (machine
+    (change g Game)
+    (events
+      (event begin#2)
+      (event lost#3)
+      (event ended#4)
+      (event won#5))
+    (state Ready#1
+      (on begin (to Playing))
+      (ignore lost)
+      (ignore ended)
+      (ignore won))
+    (state Playing#6
+      (on lost (to Ready))
+      (on ended (to Over))
+      (on won (to Ready))
+      (ignore begin))
+    (state Over#7
+      (after 4 (to Ready))
+      (ignore begin)
+      (ignore lost)
+      (ignore ended)
+      (ignore won)))
+  (uses
+    (Game 4eaadeda62404219)))

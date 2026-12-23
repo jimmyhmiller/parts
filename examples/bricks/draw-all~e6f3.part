@@ -1,0 +1,51 @@
+(part draw-all 408e3f825e57e6f3
+  (function
+    nothing
+    (do
+      (pipe (from k blocks)
+        (each
+          (draw-panel
+            (- (. k at) (at 28 10))
+            (at 56 20)
+            4
+            (faded
+              (kind-color (. k kind))
+              (if (and (in Stone (. k kind)) (= (. k left) 1)) 0.5 1)))))
+      (pipe (from f falling) (each (draw-disc (. f at) 7 (gift-color (. f gift)))))
+      (pipe (from b balls) (each (draw-disc (. b at) 6 (rgb 1 1 1))))
+      (draw-panel
+        (at (- bat (/ bat-wide 2)) 380)
+        (at bat-wide 10)
+        5
+        (rgb 0.9 0.9 0.95))
+      (draw-words
+        (at 12 20)
+        14
+        (+ (+ (+ (+ (+ "score " score) "   lives ") lives) "   ")
+          (level-name level-number))
+        (rgb 0.7 0.75 0.8))))
+  (uses
+    (blocks ed9d2dfc831128f1)
+    (at 741f4bbaa5e901fd 1)
+    (at 0000000000001021)
+    (kind 741f4bbaa5e901fd 2)
+    (kind-color 3e8740837c1b03a1)
+    (Stone e43b14795a20c47d 2)
+    (left 741f4bbaa5e901fd 3)
+    (faded 0000000000001032)
+    (draw-panel 000000000000104d)
+    (falling e038c0be336027e2)
+    (at 3eb406b4cc41fc0c 1)
+    (gift 3eb406b4cc41fc0c 2)
+    (gift-color 119eb5478ac82947)
+    (draw-disc 0000000000001043)
+    (balls dfe410964bfe223e)
+    (at 30659cb1c95a0712 1)
+    (rgb 0000000000001031)
+    (bat 956b2b7344e4eeaf)
+    (bat-wide 069257c3fe554d52)
+    (score 409f99c6aa412355)
+    (lives e37823ffe3b67c34)
+    (level-number 6216689e96ac413a)
+    (level-name 7c74cabb0b9d3ea4)
+    (draw-words 0000000000001048)))

@@ -1,0 +1,26 @@
+(part draw-table 40ff86f00a333341
+  (function
+    nothing
+    (do
+      (draw-panel (at 200 180) (at 240 190) 8 (rgb 0.16 0.18 0.22))
+      (draw-words (at 220 210) 18 "best results" (rgb 1 1 1))
+      (pipe (from r results)
+        (let place (place-in-table r))
+        (where (< place 6))
+        (each
+          (let y (+ 236 (* 22 (number-of place))))
+          (draw-words
+            (at 220 y)
+            14
+            (+ (+ (+ (+ (+ place 1) ".  ") (. r points)) "   level ")
+              (. r level))
+            (rgb 0.8 0.85 0.9))))))
+  (uses
+    (at 0000000000001021)
+    (rgb 0000000000001031)
+    (draw-panel 000000000000104d)
+    (draw-words 0000000000001048)
+    (results 73d292deaaf61863)
+    (place-in-table 51b9671a2d7d4d33)
+    (points 2367e5b1c6ab3f4b 1)
+    (level 2367e5b1c6ab3f4b 2)))

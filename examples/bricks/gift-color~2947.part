@@ -1,0 +1,13 @@
+(part gift-color 119eb5478ac82947
+  (function
+    (params (param g Gift))
+    color
+    (if (in Life g)
+      (rgb 0.95 0.4 0.45)
+      (if (in Wide g) (rgb 0.4 0.85 0.6) (rgb 0.95 0.8 0.3))))
+  (uses
+    (Gift 594e4837f9d70735)
+    (color 0000000000001030)
+    (Life 594e4837f9d70735 3)
+    (rgb 0000000000001031)
+    (Wide 594e4837f9d70735 2)))

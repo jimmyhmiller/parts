@@ -1,0 +1,8 @@
+(part new-game 99550b801270fa68
+  (function
+    nothing
+    (do (set score 0) (set lives 3) (set level-number 1)))
+  (uses
+    (score 409f99c6aa412355)
+    (lives e37823ffe3b67c34)
+    (level-number 6216689e96ac413a)))

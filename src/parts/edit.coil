@@ -637,7 +637,7 @@
   (if (or (not (line? e i)) (or (not (or bare (or (= (slot-of e i) "s") (nameless? (slot-of e i))))) (or (= (kid-count e (up e i)) 1) (known? e hole w (slot-of e hole))))) false
       (let [p (up e i) n (place e i) above (if (> n 0) (kid e p (- n 1)) tree/NONE)]
         ; what it leads to may have nothing left to say, and then the cursor stays here
-        (if (and (or (and (!= above tree/NONE) (and (> (kid-count e above) 0) (follow! e above (kid e above (- (kid-count e above) 1)) w))) (leads-on! e p w)) (!= (.cur e) hole))
+        (if (and (or (and (!= above tree/NONE) (ends-with-more! e above w)) (leads-on! e p w)) (!= (.cur e) hole))
             (let [to (.cur e) atom (.atom e)]
               (take-line! e i)
               (land! e to)
@@ -645,6 +645,15 @@
               (in-its-line! e)
               true)
             false)))))
+;;; Goes on after the end of node `i` with the word `w`: `else` after a line `if a then b`. If that has all it can
+;;; have, what it ends with goes on: the next `else` is of the `else if` before it. Lines in it are ended.
+(defn ends-with-more! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
+  (let [n (kid-count e i)]
+    (if (or (= n 0) (= (kind e i) k/DO)) false
+        (let [last (kid e i (- n 1)) was (.cur e)]
+          ; an `else` that is there already leads to what it says, and is not one to come
+          (or (and (follow! e i last w) (hole-here? e))
+              (do (land! e was) (ends-with-more! e last w)))))))
 ;;; The word that is meant by `w` at the hole `i`: another language's, if it is nothing here.
 (defn as-here [(e (ptr Edit)) (i i64) (w String)] (-> String)
   (let [here (looks/word-here w)]
@@ -954,6 +963,7 @@
       (and (!= c #\space) (only-wrong? e))
         (do (set! (.said e) (.uid (node e (.cur e)))) (commit! e false) (when (only-wrong? e) (as-wrong! e (.cur e) (of-one c))))
       (and (= c #\space) (and (not (.waits e)) (or (another-cell? e) (another-field? e)))) (set! (.waits e) true)
+      (and (= c #\space) (and (.writing e) (and (input-here? e) (>= (kind-typed e (word e) (list-slot k/PARAMS) k/PARAMS) 0)))) (do (to-input! e) (space! e))
       (= c #\space) (space! e)
       (= c #\() (bracket! e)
       (= c #\)) (do (commit! e false) (close! e))
@@ -1065,14 +1075,15 @@
 ;;; Where the result of a function is to be said, and its inputs can be too: they come before it.
 (defn input-here? [(e (ptr Edit))] (-> bool)
   (let [i (.cur e) p (up e i)] (and (not (.atom e)) (and (= (kind e i) k/HOLE) (and (!= p tree/NONE) (and (= (kind e p) k/FUNCTION) (= (place e i) 1)))))))
-;;; `x:` there is another input.
-(defn begin-input! [(e (ptr Edit))] (-> void)
+;;; `x:` there is another input, and so is `change x:`.
+(defn begin-input! [(e (ptr Edit))] (-> void) (do (to-input! e) (mark! e #\:)))
+;;; What is being written is the beginning of another input.
+(defn to-input! [(e (ptr Edit))] (-> void)
   (let [w (text/copy (word e)) h (hole! e)]
     (set! (.writing e) false) (clear! (field e word))
     (add! e (kid e (up e (.cur e)) 0) h)
     (land! e h)
-    (write! e w)
-    (mark! e #\:)))
+    (write! e w)))
 (defn bracket! [(e (ptr Edit))] (-> void)
   (if (and (input-here? e) (not (.writing e))) (within! e (up e (.cur e))) (begin-bracket! e)))
 (defn begin-bracket! [(e (ptr Edit))] (-> void)
@@ -1199,13 +1210,15 @@
   (set! (.said e) -1)
   (do))
 
-;;; Tab: the next thing to fill in. Where nothing is left, another cell of the row it is in.
+;;; Tab: the next thing to fill in. Where nothing is left, another cell of the row it is in, or after a type the next word.
 (defn tab! [(e (ptr Edit))] (-> void)
   (let [wrote (and (.writing e) (> (len (word e)) 0))]
     (commit! e false)
     (unless (or (and wrote (hole-here? e)) (or (next-gap! e (.root (field e d))) (first-gap! e)))
       (let [row (line-of e (.cur e))]
-        (when (and (!= row tree/NONE) (and (row? e row) (!= row (.cur e)))) (let [h (hole! e)] (add! e row h) (land! e h))))))
+        (if (and (!= row tree/NONE) (and (row? e row) (!= row (.cur e)))) (let [h (hole! e)] (add! e row h) (land! e h))
+            ; nothing goes on with a type, and what comes next is not to be written over it
+            (when (= (slot-of e (.cur e)) "y") (beside! e 1 false))))))
   (do))
 ;;; Whether what the cursor is at is still to be said.
 (defn hole-here? [(e (ptr Edit))] (-> bool) (if (.atom e) (= (.name (node e (.cur e))) "?") (= (kind e (.cur e)) k/HOLE)))

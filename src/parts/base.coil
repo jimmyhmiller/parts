@@ -213,6 +213,21 @@
 (defn member-meant [(uses (ptr (ArrayList Use))) (name String) (owner u64)] (-> i64)
   (block :found (for [u uses] (when (and (= (.part u) owner) (and (>= (.member u) 0) (= (.name u) name))) (return-from :found (.member u)))) -1))
 
+;;; Whether this names a part, and not a member of one.
+(defn names-part? [(n (ptr tree/Node))] (-> bool) (or (= (.kind n) k/REF) (= (.kind n) k/CALL) (= (.kind n) k/MAKE) (= (.kind n) k/ITS)))
+(defn dead? [(b (ptr Base)) (id u64)] (-> bool)
+  (and (>= id (cast u64 (len BUILT-IN))) (let [p (find-id b id)] (or (not (there? p)) (.gone p)))))
+;;; What a name was of is gone, and another part has that name now: it is of that one. While there is none
+;;; it stays with what it was, which may come back.
+(defn follow-name! [(b (ptr Base)) (n (ptr tree/Node)) (library bool)] (-> void)
+  (when (dead? b (.part n))
+    (if (and (names-part? n) (< (.member n) 0))
+        (let [other (find-among b (.name n) library)] (when (there? other) (set! (.part n) (.id other))))
+        ; which member of another it is follows from its name and the types; what a kind made of a part is
+        ; there again when that part can be made something of
+        (let [was (find-id b (.part n)) of (if (and (there? was) (!= (.made-by was) 0)) (find-id b (.made-by was)) was)]
+          (when (or (not (there? of)) (and (.gone of) (there? (find-among b (.name of) library)))) (set! (.part n) 0) (set! (.member n) -1)))))
+  (do))
 ;;; Has every name in the part's tree that is another part's find it: by the file's `uses`
 ;;; first, then by name. Names of members are found when the part is checked, by type.
 (defn link! [(b (ptr Base)) (p (ptr Part))] (-> void)
@@ -232,7 +247,9 @@
                       (there? other) (set! (.part n) (.id other)))
                 ; `(point)` is a new point, all of it as the shape says
                 (when (and (= (.kind n) k/CALL) (there? other) (= (root-kind other) k/SHAPE) (or (= (.kids n) 0))) (set! (.kind n) k/MAKE))))
-            0)))))
+            0))
+        ; the file, too, can say that it is of something that is gone
+        (when (= (.atom (k/kind (.kind n))) #\r) (follow-name! b n library)))))
   (do))
 
 ;;; Has every name in a part that its form says is of something else in the part find that.

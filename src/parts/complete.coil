@@ -160,6 +160,8 @@
   (edit/write! ed (.word c))
   (cond (.opens c) (edit/type! ed #\()
         (block :gap (let [(mut l) (edit/spots ed) (mut more) false] (for [s l] (when (and (edit/gap? ed s) (or (!= (.uid s) (.uid (.at ed))) (!= (.atom s) (.atom (.at ed))))) (set! more true))) (free! (mut l)) more)) (edit/key! ed edit/TAB)
+        (let [t (.tree ed) i (tree/find-uid t (.uid (.at ed))) n (tree/node t i)] (and (!= (.parent n) tree/NONE) (= (k/slot-at (tree/kind-of t (.parent n)) (tree/place-in-parent t i)) "y")))
+          (edit/key! ed edit/TAB)
         ; Tab and Enter say that it is done: what is typed next does not go on with it
         :else (do (edit/type! ed #\space) (set! (.said ed) -1))))
 

@@ -92,7 +92,9 @@
 
 ;;; Notes that this part depends on what a name is, for a name that is nothing yet.
 (defn unfound! [(c (ptr C)) (name String)] (-> void)
-  (push! (field (reads-of c) all) (ty/Read :part (tree/mix-text 1 name) :side ty/NAME :says 0)))
+  (push! (field (reads-of c) all) (ty/Read :part (tree/mix-text 1 name) :side ty/NAME :says 0))
+  ; of `Round.Ready`, `Round` can be what is still to come
+  (match (find name ".") (Some [d] (when (> d 0) (unfound! c (sub name 0 d)))) (None [] (do))))
 
 ;;; The part node `i` refers to, looked up by name if it is not known.
 (defn target! [(c (ptr C)) (i i64)] (-> (ptr base/Part))
@@ -102,7 +104,9 @@
         (if (base/there? p) (set! (.part n) (.id p)) (unfound! c (.name n)))))
     (let [p (base/find-id (.b c) (.part n))]
       ; one that is taken out may come back
-      (if (and (base/there? p) (.gone p)) (do (ty/note! (reads-of c) (.id p) ty/FORM) (base/no-part)) p))))
+      (if (and (base/there? p) (.gone p)) (do (ty/note! (reads-of c) (.id p) ty/FORM) (unfound! c (.name n)) (base/no-part))
+          ; and there can be another of its name
+          (do (when (and (not (base/there? p)) (!= (.part n) 0)) (unfound! c (.name n))) p)))))
 
 ;;; What plays a role in what a part means, or the part itself if it is of an ordinary kind.
 (defn meant! [(c (ptr C)) (p (ptr base/Part)) (role String)] (-> (ptr base/Part))
@@ -855,7 +859,11 @@
 (defn tell! [(c (ptr C)) (i i64)] (-> Type)
   (let [p (told! c i (.name (tree/node (.t c) i)))]
     (if (base/there? p) (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 1) (reads-of c))
-        (untold! c i (format (malloc-allocator) "cannot be told `{}`" (.name (tree/node (.t c) i)))))))
+        (let [said (.name (tree/node (.t c) i)) to (tree/node (.t c) (kid c i 0)) a (malloc-allocator)]
+          ; the other way round, it is a cell that is told to something there is not
+          (if (and (= (.kind to) k/REF) (and (not (ty/known? (type-of c (kid c i 0)))) (let [q (base/find-for (.b c) (.p c) said)] (and (base/there? q) (= (base/root-kind q) k/CELL)))))
+              (wrong c i "what happens comes first: `tell {} to {}`" (.name to) said)
+              (untold! c i (format a "cannot be told `{}`" said)))))))
 ;;; What is told, or is to do something, is of a type that knows nothing of it.
 (defn untold! [(c (ptr C)) (i i64) (says String)] (-> Type)
   (for [j (range 1 (kids-of c i))] (expr! c (kid c i j) (unknown)))

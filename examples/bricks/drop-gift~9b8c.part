@@ -1,0 +1,22 @@
+(part drop-gift 7fe78ea33f469b8c
+  (function
+    (params (param from point))
+    nothing
+    (do
+      (let n (between 0 10))
+      (if (< n 1)
+        (add falling (Falling :at from :gift (make Gift.Life)))
+        (if (< n 3)
+          (add falling (Falling :at from :gift (make Gift.Wide)))
+          (if (< n 5)
+            (add falling (Falling :at from :gift (make Gift.Points))))))))
+  (uses
+    (point 0000000000001020)
+    (between 0000000000001014)
+    (falling e038c0be336027e2)
+    (at 3eb406b4cc41fc0c 1)
+    (Gift.Life 594e4837f9d70735 3)
+    (gift 3eb406b4cc41fc0c 2)
+    (Falling 3eb406b4cc41fc0c)
+    (Gift.Wide 594e4837f9d70735 2)
+    (Gift.Points 594e4837f9d70735 1)))

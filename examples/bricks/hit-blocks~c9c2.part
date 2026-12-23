@@ -1,0 +1,26 @@
+(part hit-blocks 324099281552c9c2
+  (function
+    nothing
+    (pipe (from b balls)
+      (from k blocks)
+      (where (touches b k))
+      (each
+        (set (. (. b speed) y) (neg (. (. b speed) y)))
+        (set (. k left) (- (. k left) 1))
+        (if (<= (. k left) 0)
+          (do
+            (set score (+ score (points-for (. k kind))))
+            (drop-gift (. k at))
+            (remove k))))))
+  (uses
+    (balls dfe410964bfe223e)
+    (blocks ed9d2dfc831128f1)
+    (touches 57f8e769eae39bd0)
+    (speed 30659cb1c95a0712 2)
+    (y 0000000000001020 2)
+    (left 741f4bbaa5e901fd 3)
+    (score 409f99c6aa412355)
+    (kind 741f4bbaa5e901fd 2)
+    (points-for ce87b97b5d23e0ac)
+    (at 741f4bbaa5e901fd 1)
+    (drop-gift 7fe78ea33f469b8c)))

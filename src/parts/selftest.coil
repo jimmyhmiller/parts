@@ -451,6 +451,14 @@
         (set! bad (+ bad (must "a watched pipeline shows how many rows came to each step" (and (= (program/seen e play (tree/kid (.tree play) pipe 0) 0) 2) (= (program/seen e play (tree/kid (.tree play) pipe 1) 0) 2)))))
         (set! bad (+ bad (must "what no frame uses is seen in its test" (= (program/seen e t (tree/kid (.tree t) (base/root t) 2) 1) 15))))
         (set! bad (+ bad (must "watching changes nothing in the program" (= (leaf e "balls" 0 2) before))))))
+    ; a part that the first of these tests does not enter is seen in the other, which enters `thrice` too
+    (put! e "fourfold" "(function (params (param n whole)) whole (+ n (thrice n)))")
+    (put! e "t-fourfold" "(test (expect (fourfold 5) 20))")
+    (engine/run-tests! e false)
+    (engine/watch! e (base/find-name b "fourfold") true)
+    (program/watch! p)
+    (let [t (base/find-name b "thrice") f (base/find-name b "fourfold")]
+      (set! bad (+ bad (must "what a part shows is of one test, whatever others are run for" (and (= (program/seen e t (tree/kid (.tree t) (base/root t) 2) 0) 1) (= (program/seen e f (tree/kid (.tree f) (base/root f) 2) 1) 20))))))
     ; going back to where something changed, mending it, and doing the same again
     (put! e "balls" "(collection Ball level (stored columns) (rows))")
     (program/restart! p)

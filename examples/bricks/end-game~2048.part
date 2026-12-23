@@ -1,0 +1,15 @@
+(part end-game d87c2df088ed2048
+  (function
+    nothing
+    (do
+      (add results (Result :points score :level level-number))
+      (tell ended game)))
+  (uses
+    (results 73d292deaaf61863)
+    (score 409f99c6aa412355)
+    (points 2367e5b1c6ab3f4b 1)
+    (level-number 6216689e96ac413a)
+    (level 2367e5b1c6ab3f4b 2)
+    (Result 2367e5b1c6ab3f4b)
+    (game 31f7b546bbe7e614)
+    (ended 5550158a712662b2 4)))

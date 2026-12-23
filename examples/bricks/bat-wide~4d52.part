@@ -1,0 +1,4 @@
+(part bat-wide 069257c3fe554d52
+  (one number forever 80)
+  (uses
+    (forever 0000000000001001)))

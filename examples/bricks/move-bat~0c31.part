@@ -1,0 +1,14 @@
+(part move-bat 9a2bd97aeb420c31
+  (function
+    nothing
+    (do
+      (if (. held left) (set bat (- bat 6)))
+      (if (. held right) (set bat (+ bat 6)))
+      (set bat (limit bat (/ bat-wide 2) (- 640 (/ bat-wide 2))))))
+  (uses
+    (held 0000000000001051)
+    (left 0000000000001050 1)
+    (bat 956b2b7344e4eeaf)
+    (right 0000000000001050 2)
+    (bat-wide 069257c3fe554d52)
+    (limit 0000000000001028)))

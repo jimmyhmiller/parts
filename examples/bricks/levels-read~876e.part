@@ -1,0 +1,15 @@
+(part levels-read d91dfc8193c4876e
+  (test
+    (do
+      (load-level 2)
+      (let stones (pipe (from k blocks) (where (in Stone (. k kind))) (count)))
+      (expect stones 12)
+      (expect (level-count) 3)
+      (expect (level-name 3) "Gold rush")))
+  (uses
+    (load-level d4a7efb902a3efe5)
+    (blocks ed9d2dfc831128f1)
+    (kind 741f4bbaa5e901fd 2)
+    (Stone e43b14795a20c47d 2)
+    (level-count 83d8666ca3470f1c)
+    (level-name 7c74cabb0b9d3ea4)))

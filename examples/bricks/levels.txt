@@ -1,0 +1,12 @@
+level First light
+bbbbbbbbbb
+..gg..gg..
+bbbbbbbbbb
+level The wall
+sbsbssbsbs
+bbbbggbbbb
+s.s.ss.s.s
+level Gold rush
+gggggggggg
+ssssssssss
+gbgbgbgbgb

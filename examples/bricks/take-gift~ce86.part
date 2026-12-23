@@ -1,0 +1,16 @@
+(part take-gift 7643a1d9063bce86
+  (function
+    (params (param g Gift))
+    nothing
+    (if (in Life g)
+      (set lives (+ lives 1))
+      (if (in Wide g)
+        (set bat-wide (min (+ bat-wide 30) 200))
+        (set score (+ score 100)))))
+  (uses
+    (Gift 594e4837f9d70735)
+    (Life 594e4837f9d70735 3)
+    (lives e37823ffe3b67c34)
+    (Wide 594e4837f9d70735 2)
+    (bat-wide 069257c3fe554d52)
+    (score 409f99c6aa412355)))

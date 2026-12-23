@@ -1,0 +1,5 @@
+(part Block 741f4bbaa5e901fd
+  (shape (field at#1 point) (field kind#2 Kind) (field left#3 whole 1))
+  (uses
+    (point 0000000000001020)
+    (Kind e43b14795a20c47d)))

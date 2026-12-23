@@ -1,0 +1,4 @@
+(part Ball 30659cb1c95a0712
+  (shape (field at#1 point) (field speed#2 point))
+  (uses
+    (point 0000000000001020)))

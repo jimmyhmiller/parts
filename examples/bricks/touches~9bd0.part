@@ -1,0 +1,13 @@
+(part touches 57f8e769eae39bd0
+  (function
+    (params (param b Ball) (param k Block))
+    yes-no
+    (and (< (abs (- (. (. b at) x) (. (. k at) x))) 34)
+      (< (abs (- (. (. b at) y) (. (. k at) y))) 16)))
+  (uses
+    (Ball 30659cb1c95a0712)
+    (Block 741f4bbaa5e901fd)
+    (at 30659cb1c95a0712 1)
+    (x 0000000000001020 1)
+    (at 741f4bbaa5e901fd 1)
+    (y 0000000000001020 2)))

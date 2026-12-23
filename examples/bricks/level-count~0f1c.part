@@ -1,0 +1,7 @@
+(part level-count 83d8666ca3470f1c
+  (function
+    whole
+    (pipe (from line (lines levels)) (where (is-level line)) (count)))
+  (uses
+    (levels 9c061eb469c8f7d9)
+    (is-level 77a69cd2871b35b9)))

@@ -1,0 +1,17 @@
+(part begin-level 1018db64a84491d9
+  (function
+    nothing
+    (do
+      (load-level level-number)
+      (set bat-wide 80)
+      (add balls (Ball :at (at bat 370) :speed (at 2 -4)))))
+  (uses
+    (level-number 6216689e96ac413a)
+    (load-level d4a7efb902a3efe5)
+    (bat-wide 069257c3fe554d52)
+    (balls dfe410964bfe223e)
+    (bat 956b2b7344e4eeaf)
+    (at 0000000000001021)
+    (at 30659cb1c95a0712 1)
+    (speed 30659cb1c95a0712 2)
+    (Ball 30659cb1c95a0712)))

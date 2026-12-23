@@ -94,8 +94,6 @@
     (while (let [p (base/find-name b (as-str out))] (and (base/there? p) (or (.library p) (!= (base/root-kind p) k/SHAPE)))) (push-str! (mut out) "-row"))
     (finish! (mut out))))
 
-;;; The region that a sketch begins in: the first of the codebase's own, or else for ever.
-(defn first-region [(b (ptr Base))] (-> String)
-  (block :found
-    (for [q (.parts b)] (when (and (not (.gone q)) (and (not (.library q)) (= (base/root-kind q) k/REGION))) (return-from :found (.name q))))
-    "forever"))
+;;; The region that something new begins in. Where it is freed with others has to be said: a score that lands
+;;; in the region of a level by itself is gone with the first one.
+(def FIRST-REGION "forever")

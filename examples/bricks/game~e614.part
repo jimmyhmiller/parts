@@ -1,0 +1,7 @@
+(part game 31f7b546bbe7e614
+  (one Game forever (Game :mode (make Round.Ready)))
+  (uses
+    (Game 4eaadeda62404219)
+    (forever 0000000000001001)
+    (Round.Ready df93710f970faf56 1)
+    (mode 4eaadeda62404219 1)))

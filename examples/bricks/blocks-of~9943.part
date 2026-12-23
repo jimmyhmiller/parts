@@ -1,0 +1,25 @@
+(part blocks-of 5d9e4c8359c79943
+  (function
+    (params (param line text) (param row whole))
+    nothing
+    (pipe (range i 0 (length line))
+      (where (!= (byte-at line i) 46))
+      (let kind (kind-of (byte-at line i)))
+      (each
+        (add
+          blocks
+          (Block
+            :at (at
+                (+ 50 (* 60 (number-of i)))
+                (+ 60 (* 24 (number-of row))))
+            :kind kind
+            :left (if (in Stone kind) 2 1))))))
+  (uses
+    (kind-of 81c171c180de18a8)
+    (blocks ed9d2dfc831128f1)
+    (at 0000000000001021)
+    (at 741f4bbaa5e901fd 1)
+    (kind 741f4bbaa5e901fd 2)
+    (Stone e43b14795a20c47d 2)
+    (left 741f4bbaa5e901fd 3)
+    (Block 741f4bbaa5e901fd)))

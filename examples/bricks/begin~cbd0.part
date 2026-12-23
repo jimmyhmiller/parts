@@ -1,0 +1,24 @@
+(part begin 0360d5813b7acbd0
+  (function
+    nothing
+    (do
+      (if (= lives 0) (do (clear level) (new-game)))
+      (let left (pipe (from b blocks) (count)))
+      (if (= left 0)
+        (begin-level)
+        (add balls (Ball :at (at bat 370) :speed (at 2 -4))))
+      (tell begin game)))
+  (uses
+    (lives e37823ffe3b67c34)
+    (level 91dfd166c160bcd3)
+    (new-game 99550b801270fa68)
+    (blocks ed9d2dfc831128f1)
+    (begin-level 1018db64a84491d9)
+    (balls dfe410964bfe223e)
+    (bat 956b2b7344e4eeaf)
+    (at 0000000000001021)
+    (at 30659cb1c95a0712 1)
+    (speed 30659cb1c95a0712 2)
+    (Ball 30659cb1c95a0712)
+    (game 31f7b546bbe7e614)
+    (begin 5550158a712662b2 2)))

@@ -1,0 +1,4 @@
+(part is-level 77a69cd2871b35b9
+  (function (params (param line text)) yes-no (has-at line 0 "level "))
+  (uses
+    (has-at 0000000000001063)))

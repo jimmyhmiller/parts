@@ -1,0 +1,9 @@
+(part place-in-table 51b9671a2d7d4d33
+  (function
+    (params (param r Result))
+    whole
+    (pipe (from other results) (where (> (. other points) (. r points))) (count)))
+  (uses
+    (Result 2367e5b1c6ab3f4b)
+    (results 73d292deaaf61863)
+    (points 2367e5b1c6ab3f4b 1)))

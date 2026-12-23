@@ -1,0 +1,19 @@
+(part load-level d4a7efb902a3efe5
+  (function
+    (params (param which whole))
+    nothing
+    (do
+      (clear level)
+      (var number 0)
+      (var row 0)
+      (pipe (from line (lines levels))
+        (each
+          (if (is-level line)
+            (do (set number (+ number 1)) (set row 0))
+            (if (= number which)
+              (do (blocks-of line row) (set row (+ row 1)))))))))
+  (uses
+    (level 91dfd166c160bcd3)
+    (levels 9c061eb469c8f7d9)
+    (is-level 77a69cd2871b35b9)
+    (blocks-of 5d9e4c8359c79943)))

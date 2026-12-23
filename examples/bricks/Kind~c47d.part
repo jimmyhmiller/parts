@@ -1,0 +1,2 @@
+(part Kind e43b14795a20c47d
+  (choice (variant Soft#1) (variant Stone#2) (variant Gold#3)))

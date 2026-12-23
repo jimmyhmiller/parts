@@ -1,0 +1,25 @@
+(part stone-takes-two 76a039a0003e2f38
+  (test
+    (do
+      (add
+        blocks
+        (Block :at (at 100 100) :kind (make Kind.Stone) :left 2))
+      (add balls (Ball :at (at 100 100) :speed (at 0 1)))
+      (hit-blocks)
+      (expect score 0)
+      (hit-blocks)
+      (expect score 20)))
+  (uses
+    (blocks ed9d2dfc831128f1)
+    (at 0000000000001021)
+    (at 741f4bbaa5e901fd 1)
+    (Kind.Stone e43b14795a20c47d 2)
+    (kind 741f4bbaa5e901fd 2)
+    (left 741f4bbaa5e901fd 3)
+    (Block 741f4bbaa5e901fd)
+    (balls dfe410964bfe223e)
+    (at 30659cb1c95a0712 1)
+    (speed 30659cb1c95a0712 2)
+    (Ball 30659cb1c95a0712)
+    (hit-blocks 324099281552c9c2)
+    (score 409f99c6aa412355)))

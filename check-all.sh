@@ -26,7 +26,7 @@ check unfinished ', 0 stopped it' ./check-unfinished.py
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
 check access '^nothing outside' ./check-access.sh "${1:-1}"
-check by-hand '^66 of 66 ok' ./check-by-hand.sh
+check by-hand '^73 of 73 ok' ./check-by-hand.sh
 check runs '^12 tests, 0 failed' build/parts tests/runs.parts test all
 check runs-fast '^12 tests, 0 failed' build/parts tests/runs.parts test fast
 check names '^ok' ./check-names.py

@@ -1,0 +1,9 @@
+(part points-for ce87b97b5d23e0ac
+  (function
+    (params (param kind Kind))
+    whole
+    (if (in Gold kind) 50 (if (in Stone kind) 20 10)))
+  (uses
+    (Kind e43b14795a20c47d)
+    (Gold e43b14795a20c47d 3)
+    (Stone e43b14795a20c47d 2)))

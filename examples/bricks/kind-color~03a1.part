@@ -1,0 +1,13 @@
+(part kind-color 3e8740837c1b03a1
+  (function
+    (params (param kind Kind))
+    color
+    (if (in Gold kind)
+      (rgb 0.95 0.8 0.3)
+      (if (in Stone kind) (rgb 0.6 0.63 0.7) (rgb 0.4 0.65 0.9))))
+  (uses
+    (Kind e43b14795a20c47d)
+    (color 0000000000001030)
+    (Gold e43b14795a20c47d 3)
+    (rgb 0000000000001031)
+    (Stone e43b14795a20c47d 2)))

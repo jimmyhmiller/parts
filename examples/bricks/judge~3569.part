@@ -1,0 +1,28 @@
+(part judge 54023d90b6563569
+  (function
+    nothing
+    (do
+      (let left (pipe (from b blocks) (count)))
+      (let flying (pipe (from b balls) (count)))
+      (if (= left 0)
+        (do
+          (set score (+ score 500))
+          (set
+            level-number
+            (if (= level-number (level-count)) 1 (+ level-number 1)))
+          (tell won game))
+        (if (= flying 0)
+          (do
+            (set lives (- lives 1))
+            (if (= lives 0) (end-game) (tell lost game)))))))
+  (uses
+    (blocks ed9d2dfc831128f1)
+    (balls dfe410964bfe223e)
+    (score 409f99c6aa412355)
+    (level-number 6216689e96ac413a)
+    (level-count 83d8666ca3470f1c)
+    (game 31f7b546bbe7e614)
+    (won 5550158a712662b2 5)
+    (lives e37823ffe3b67c34)
+    (end-game d87c2df088ed2048)
+    (lost 5550158a712662b2 3)))

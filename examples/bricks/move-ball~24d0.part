@@ -1,0 +1,24 @@
+(part move-ball 590f194be81224d0
+  (function
+    (params (change b Ball))
+    nothing
+    (do
+      (set (. b at) (+ (. b at) (. b speed)))
+      (if (< (. (. b at) x) 6) (set (. (. b speed) x) (abs (. (. b speed) x))))
+      (if (> (. (. b at) x) 634) (set (. (. b speed) x) (neg (abs (. (. b speed) x)))))
+      (if (< (. (. b at) y) 6) (set (. (. b speed) y) (abs (. (. b speed) y))))
+      (if (and (and (and (> (. (. b speed) y) 0) (> (. (. b at) y) 374))
+            (< (. (. b at) y) 386))
+          (< (abs (- (. (. b at) x) bat)) (+ (/ bat-wide 2) 6)))
+        (set
+          (. b speed)
+          (at (/ (- (. (. b at) x) bat) 10) (neg (abs (. (. b speed) y))))))))
+  (uses
+    (Ball 30659cb1c95a0712)
+    (at 30659cb1c95a0712 1)
+    (speed 30659cb1c95a0712 2)
+    (x 0000000000001020 1)
+    (y 0000000000001020 2)
+    (bat 956b2b7344e4eeaf)
+    (bat-wide 069257c3fe554d52)
+    (at 0000000000001021)))

@@ -328,16 +328,17 @@
     (free! (mut words))
     ; what is looked for by name comes first, and without a word it is only there to be found
     (let [q (trim (as-str (.query w))) n (len q)]
-      (when (and (< (picture-at w) 0) (or (= n 0) (and (>= n 3) (or (starts-with? "program" q) (starts-with? "picture" q)))))
+      (when (or (and (= n 0) (< (picture-at w) 0)) (and (>= n 3) (and (not (own? w q)) (or (starts-with? "program" q) (starts-with? "picture" q)))))
         (push! l (Found :part (base/no-part) :kind PICTURE :score 0))
         (for [i (range 1 (len l))] (let [j (- (len l) i) x (get l j)] (set! l j (get l (- j 1))) (set! l (- j 1) x)))
         (do)))
     (set! (.chosen w) 0)))
 (defn picture-at [(w (ptr Window))] (-> i64) (block :at (for [i (range 0 (len (.cards w)))] (when (view? (card-at w i)) (return-from :at i))) -1))
-;;; Puts the program's picture where there is room for it, if it is not on the canvas.
+;;; Goes to the program's picture, which is put where there is room for it if it is not on the canvas.
 (defn open-picture! [(w (ptr Window))] (-> void)
-  (when (< (picture-at w) 0)
-    (let [q (free-place w (base/no-part) VIEW-W (+ VIEW-H VIEW-HEAD)) i (show! w (base/no-part) (.x q) (.y q))] (into-sight! w i)))
+  (if (< (picture-at w) 0)
+      (let [q (free-place w (base/no-part) VIEW-W (+ VIEW-H VIEW-HEAD)) i (show! w (base/no-part) (.x q) (.y q))] (into-sight! w i))
+      (into-sight! w (picture-at w)))
   (do))
 ;;; `cell lamp` asks for a new one of just that kind. The kind that a search begins with, or -1.
 (defn named-kind [(q String)] (-> i64)
@@ -355,10 +356,9 @@
 (defn find-space [(s String)] (-> i64) (block :at (for [i (range 0 (len s))] (when (= (get s i) #\space) (return-from :at i))) -1))
 (defn own? [(w (ptr Window)) (name String)] (-> bool) (let [p (base/find-name (.b (.e w)) name)] (and (base/there? p) (not (.library p)))))
 
-;;; What a new part of a kind is before anything is said: where it lives is known, since most live
-;;; in the same region. What is done in each frame gives nothing, so that is not asked.
+;;; What a new part of a kind is before anything is said: it lives for ever, until something else is said. What is done in each frame gives nothing, so that is not asked.
 (defn begins-as [(w (ptr Window)) (kind i64)] (-> String)
-  (let [a (malloc-allocator) region (sketch/first-region (.b (.e w)))]
+  (let [a (malloc-allocator) region sketch/FIRST-REGION]
     (cond (and (= kind k/FUNCTION) (= (new-name w) "play")) "(function (params) nothing ?)"
           (= kind k/CELL) (format a "(one ? {} ?)" region)
           (= kind k/COLLECTION) (format a "(collection ? {} (stored rows) (rows))" region)
@@ -398,7 +398,7 @@
 
 ;;; A new collection and a new shape for its rows, with the cursor in the first row.
 (defn sketch! [(w (ptr Window)) (name String)] (-> void)
-  (let [e (.e w) b (.b e) a (malloc-allocator) when (time/Instant::now) compiled (.compiled e) one (sketch/name-of-one b name) says (format a "(collection {} {} (stored rows) (rows ?))" one (sketch/first-region b))]
+  (let [e (.e w) b (.b e) a (malloc-allocator) when (time/Instant::now) compiled (.compiled e) one (sketch/name-of-one b name) says (format a "(collection {} {} (stored rows) (rows ?))" one sketch/FIRST-REGION)]
     (unless (base/there? (base/find-name b one)) (match (text/tree-from "(shape)") (Ok [t] (do (engine/add-part! e one t) (do))) (Err [_] (panic "a shape without fields cannot be read"))))
     (match (text/tree-from says)
       (Err [f] (panic "a new sketch cannot be read: {}" (.says f)))

@@ -1,0 +1,16 @@
+(part level-name 7c74cabb0b9d3ea4
+  (function
+    (params (param which whole))
+    text
+    (do
+      (var number 0)
+      (var name "")
+      (pipe (from line (lines levels))
+        (where (is-level line))
+        (each
+          (set number (+ number 1))
+          (if (= number which) (set name (cut line 6 (length line))))))
+      name))
+  (uses
+    (levels 9c061eb469c8f7d9)
+    (is-level 77a69cd2871b35b9)))

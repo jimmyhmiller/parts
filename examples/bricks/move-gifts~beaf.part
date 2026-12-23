@@ -1,0 +1,19 @@
+(part move-gifts 1585d656c46ebeaf
+  (function
+    nothing
+    (pipe (from f falling)
+      (each
+        (set (. (. f at) y) (+ (. (. f at) y) 2))
+        (if (and (< (abs (- (. (. f at) x) bat)) (+ (/ bat-wide 2) 8))
+            (< (abs (- (. (. f at) y) 380)) 12))
+          (do (take-gift (. f gift)) (remove f))
+          (if (> (. (. f at) y) 420) (remove f))))))
+  (uses
+    (falling e038c0be336027e2)
+    (at 3eb406b4cc41fc0c 1)
+    (y 0000000000001020 2)
+    (x 0000000000001020 1)
+    (bat 956b2b7344e4eeaf)
+    (bat-wide 069257c3fe554d52)
+    (gift 3eb406b4cc41fc0c 2)
+    (take-gift 7643a1d9063bce86)))

@@ -1538,8 +1538,10 @@
 (defn in! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
   (let [t (type-of s (kid s i 0)) n (tree/node (.t s) i) m (base/find-id (.b e) (.part n)) (mut v) (values) (mut l) (numbers)]
     (value! e s (kid s i 0) (mut v))
-    (when (!= (.of t) (.id m)) (check/leaves-of-type! (.reads e) t (.id m) (mut l)))
-    (unless (.dead e) (push! out (is e (leaf-of v (if (> (len l) 0) (get l 0) 0)) (ty/variant-index (.tree m) (.member n)))))
+    ; where this has stopped already, it can be one of something that is not there
+    (unless (.dead e)
+      (when (!= (.of t) (.id m)) (check/leaves-of-type! (.reads e) t (.id m) (mut l)))
+      (push! out (is e (leaf-of v (if (> (len l) 0) (get l 0) 0)) (ty/variant-index (.tree m) (.member n)))))
     (free! (mut v)) (free! (mut l))))
 
 ;;; ---- whole functions ------------------------------------------------------------------------

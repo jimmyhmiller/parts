@@ -1,0 +1,10 @@
+(part kind-of 81c171c180de18a8
+  (function
+    (params (param letter whole))
+    Kind
+    (if (= letter 115) (make Kind.Stone) (if (= letter 103) (make Kind.Gold) (make Kind.Soft))))
+  (uses
+    (Kind e43b14795a20c47d)
+    (Kind.Stone e43b14795a20c47d 2)
+    (Kind.Gold e43b14795a20c47d 3)
+    (Kind.Soft e43b14795a20c47d 1)))

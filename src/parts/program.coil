@@ -47,6 +47,7 @@
    (before i64)                        ; how many there were before the first that is kept
    (marks (ArrayList Mark))            ; what changed its state, in the order of the frames
    (looks (HashMap u64 (ptr Look)))    ; of the parts that are watched
+   (shown (HashMap u64 (ptr Shown)))   ; and what tests showed of them
    (picked u64) (picked-row i64)       ; the one row that is looked at; 0 for none
    (carried i64)                       ; rows that were carried over to another form
    (time f64)])                        ; how long the last frame took, in microseconds
@@ -54,7 +55,7 @@
 (defn program [(e (ptr Engine))] (-> (ptr Program))
   (alloc/box! (malloc-allocator) Program
     (Program :e e :running false :stop (Stop :any false :why 0 :part 0 :node 0 :signal 0 :leaves (ArrayList::new [i64] (malloc-allocator)))
-             :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :before 0 :marks (ArrayList::new [Mark] (malloc-allocator)) :looks (HashMap::new [u64 (ptr Look)] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
+             :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :before 0 :marks (ArrayList::new [Mark] (malloc-allocator)) :looks (HashMap::new [u64 (ptr Look)] (malloc-allocator)) :shown (HashMap::new [u64 (ptr Shown)] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
 
 (const FRAME-TIME 1000)      ; milliseconds a frame may take before it counts as one without end
 
@@ -306,6 +307,49 @@
 (const WATCHER 8)          ; the mailbox of the process that does it
 (const WATCH-TIME 1000)
 
+;;; What was seen of a part in one run of a test, and what that run was made from: it is so until that changes,
+;;; and a test can take long.
+(defstruct Shown [(test u64) (from u64) (words (ArrayList i64))])
+;;; What the test's last run was made from, as far as `q` shows it; 0 if some of it is to be compiled again.
+(defn made-from [(e (ptr Engine)) (q (ptr Part)) (test u64)] (-> u64)
+  (let [o (engine/outcome-of e test) (mut h) (tree/mix test (cast u64 (tree/size (.tree q))))]
+    (block :known
+      (for [slot (.entered o)]
+        (let [u (engine/unit-at e slot world/PLAIN)]
+          (when (or (= u (engine/no-unit)) (not (.good u))) (return-from :known (: 0 u64)))
+          (set! h (tree/mix h (tree/mix (cast u64 slot) (.key u))))))
+      (| (tree/mix h (cast u64 (base/stamp q))) 1))))
+(defn shown-in [(e (ptr Engine)) (q (ptr Part)) (s (ptr Shown))] (-> bool)
+  (let [t (base/find-id (.b e) (.test s))] (and (base/there? t) (and (not (.gone t)) (= (made-from e q (.test s)) (.from s))))))
+
+;;; What was seen of each part that has been at work since `watch!` began: another test can come to it as well,
+;;; and would count on.
+(defn words-of [(e (ptr Engine)) (q (ptr Part))] (-> (ArrayList i64))
+  (let [at (engine/room-for! e q) (mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (for [i (range 0 (* (tree/size (.tree q)) world/WATCHED))] (push! (mut l) (load (cast (ptr i64) (+ at (* 8 i))))))
+    l))
+(defn show-words! [(e (ptr Engine)) (q (ptr Part)) (l (slice i64))] (-> void)
+  (let [at (engine/room-for! e q)] (for [i (range 0 (len l))] (store! (cast (ptr i64) (+ at (* 8 i))) (get l i)))))
+(defstruct Before [(part (ptr Part)) (words (ArrayList i64))])
+;;; Runs test `t` for what is seen of the parts that nothing was seen of yet.
+(defn show-in! [(p (ptr Program)) (t (ptr Part))] (-> void)
+  (let [e (.e p) a (malloc-allocator) slot (world/slot! (.w e) (.id t) world/MAIN) (mut before) (ArrayList::new [Before] a)]
+    (engine/ready! e slot world/PLAIN)
+    (begins-ready! e)
+    (for [q (.parts (.b e))] (when (and (engine/watched? e q) (> (times e q) 0)) (push! (mut before) (Before :part q :words (words-of e q)))))
+    (store! (cast (ptr i64) (+ (.at (.w e)) world/SAVED)) 0)
+    (watcher! e slot run/TAKE-UP WATCH-TIME)
+    (for [x before] (let [(mut l) (.words x)] (show-words! e (.part x) (slice l)) (free! (mut l))))
+    (for [q (.parts (.b e))]
+      (when (and (engine/watched? e q) (and (> (times e q) 0) (block :new (for [x before] (when (= (.part x) q) (return-from :new false))) true)))
+        (keep! p q t)))
+    (free! (mut before))))
+(defn keep! [(p (ptr Program)) (q (ptr Part)) (t (ptr Part))] (-> void)
+  (let [e (.e p) s (match (get (.shown p) (.id q)) (Some [s] s)
+                     (None [] (let [s (alloc/box! (malloc-allocator) Shown (Shown :test 0 :from 0 :words (ArrayList::new [i64] (malloc-allocator))))] (set! (field p shown) (.id q) s) s)))]
+    (free! (field s words))
+    (set! (.test s) (.id t)) (set! (.from s) (made-from e q (.id t))) (set! (.words s) (words-of e q))))
+
 ;;; Has every part that is watched be seen at work: in the last frame there was, done again by
 ;;; a process with a state of its own, or, if a part does nothing there, in a test that enters it.
 (defn watch! [(p (ptr Program))] (-> void)
@@ -325,16 +369,15 @@
       (when (and (engine/watched? e q) (not (.gone q)))
         (when (= (times e q) 0)
           (block :found
+            (match (get (.shown p) (.id q))
+              (Some [s] (when (and (!= (.from s) 0) (shown-in e q s)) (show-words! e q (slice (.words s))) (return-from :found 0)))
+              (None [] (do)))
             (for [t (.parts (.b e))]
               (when (and (= (base/root-kind t) k/TEST) (not (.gone t)))
                 (let [o (engine/outcome-of e (.id t))]
                   (when (or (= (.id t) (.id q)) (block :in (for [s (.entered o)] (when (= (.part (get (.named (.w e)) s)) (.id q)) (return-from :in true))) false))
-                    (let [slot (world/slot! (.w e) (.id t) world/MAIN)]
-                      (engine/ready! e slot world/PLAIN)
-                      (begins-ready! e)
-                      (store! (cast (ptr i64) (+ (.at (.w e)) world/SAVED)) 0)
-                      (watcher! e slot run/TAKE-UP WATCH-TIME)
-                      (return-from :found 0))))))
+                    (show-in! p t)
+                    (return-from :found 0)))))
             0)))))
   (draw-looks! p)
   (do))
