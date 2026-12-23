@@ -24,6 +24,19 @@
 (import "parts.ops" :as ops)
 (import "parts.tree" :as tree)
 
+;;; What other languages call something, and what it is called here. Typed where only the other
+;;; can be meant, such a word is taken for it.
+(defstruct Other [(word String) (here String)])
+(def OTHERS [(Other :word "true" :here "yes") (Other :word "false" :here "no") (Other :word "const" :here "let") (Other :word "for" :here "from")
+             (Other :word "filter" :here "where") (Other :word "delete" :here "remove") (Other :word "assert" :here "expect")
+             (Other :word "int" :here "whole") (Other :word "integer" :here "whole") (Other :word "float" :here "number") (Other :word "double" :here "number")
+             (Other :word "bool" :here "yes-no") (Other :word "boolean" :here "yes-no") (Other :word "string" :here "text") (Other :word "void" :here "nothing")
+             (Other :word "struct" :here "shape") (Other :word "class" :here "shape") (Other :word "enum" :here "choice")
+             (Other :word "fn" :here "function") (Other :word "func" :here "function") (Other :word "def" :here "function")])
+;;; The word here for `w`; `w` itself if it is not one of those.
+(defn word-here [(w String)] (-> String)
+  (block :found (for [x OTHERS] (when (= (.word x) w) (return-from :found (.here x)))) w))
+
 (defstruct Look [(kind i64) (typed String) (where u8) (fresh String) (look String)])
 
 (defn looks [(table Code) & (rows Code)] (-> Code)

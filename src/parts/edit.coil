@@ -306,12 +306,22 @@
       ; the name of what the row is, written out: it is begun anew
       (and (!= row tree/NONE) (and (= w (.name (node e row))) (bare-row? e row)))
         (let [h (hole! e)] (become! e row h) (land! e h) (fill! e h w applied))
+      ; `from i in 0`: no collection, but the whole numbers from there on
+      (and (= in k/FROM) (text/number-word? w))
+        (let [p (up e i)]
+          (set! (.kind (node e p)) k/RANGE)
+          (let [from (expression! e i w false slot)]
+            (become! e i from)
+            (add! e p (hole! e))
+            (land! e from)))
       (and (= slot "k:any") (or (text/number-word? w) (= (get w 0) #\"))) (let [new (expression! e i w false slot)] (become! e i new) (land! e new))
       (and (= slot "k:give") (or (text/number-word? w) (= (get w 0) #\"))) (in-order! e i w)
       (and (starts-with? slot "k:") (and (< made 0) (into-above! e i w))) (do)
       (and (starts-with? slot "k:") (< made 0)) (fill-inner! e i w (sub slot 2 (len slot)))
       (and (>= made 0) (not scoped))
         (let [new (graft! e (if (and (= (.where (looks/look-of made)) #\p) (!= in k/PIPE)) (format a "(pipe {})" (.fresh (looks/look-of made))) (.fresh (looks/look-of made))))]
+          ; of something that is only done, `else` is not asked for: it can be typed
+          (when (and (= made k/IF) (done? e i)) (take-out! e (kid e new 2)))
           (become! e i new)
           (fill-case! e new)
           (to-first-gap! e new))
@@ -493,7 +503,7 @@
 ;;; Ends the word being typed, and does what it says. `applied`: a `(` follows.
 (defn commit! [(e (ptr Edit)) (applied bool)] (-> void)
   (when (.writing e)
-    (let [w (text/copy (word e)) i (.cur e)]
+    (let [i (.cur e) w (text/copy (as-here e i (word e)))]
       (set! (.waits e) false)
       (set! (.writing e) false)
       (clear! (field e word))
@@ -504,6 +514,8 @@
         (!= (kind e i) k/HOLE) (after-word! e i w applied)
         ; `add to dots`, as it reads: what stands before this place is there already
         (said-before? e i w) (do)
+        ; `else` on a line of its own
+        (goes-on-above! e i w) (do)
         ; `a-b`, where there is an `a` and no `a-b`
         (split-at-minus e i w) (let [at (cut-at e i w) (mut rest) (sub w (+ at 1) (len w))]
                                  (fill! e i (sub w 0 at) false)
@@ -511,6 +523,21 @@
                                  (when (> (len rest) 0) (write! e rest) (commit! e applied)))
         :else (fill! e i w applied))))
   (do))
+;;; On an empty line, a word that is nothing there but goes on with the line above it, or with what
+;;; these lines are in: `else` after the lines of an `if`. The empty line is then none.
+(defn goes-on-above! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
+  (if (or (not (line? e i)) (or (!= (slot-of e i) "s") (or (= (kid-count e (up e i)) 1) (known? e i w "s")))) false
+      (let [p (up e i) n (place e i) above (if (> n 0) (kid e p (- n 1)) tree/NONE)]
+        (if (or (and (!= above tree/NONE) (and (> (kid-count e above) 0) (follow! e above (kid e above (- (kid-count e above) 1)) w))) (leads-on! e p w))
+            (let [to (.uid (node e (.cur e)))]
+              (take-line! e i)
+              (for [j (range 0 (len (.nodes (.d e))))] (when (and (= (.uid (node e j)) to) (= (kind e j) k/HOLE)) (land! e j)))
+              true)
+            false))))
+;;; The word that is meant by `w` at the hole `i`: another language's, if it is nothing here.
+(defn as-here [(e (ptr Edit)) (i i64) (w String)] (-> String)
+  (let [here (looks/word-here w)]
+    (if (and (!= here w) (and (not (.atom e)) (and (= (kind e i) k/HOLE) (and (not (known? e i w (slot-of e i))) (known? e i here (slot-of e i)))))) here w)))
 (defn said-before? [(e (ptr Edit)) (i i64) (w String)] (-> bool)
   (let [p (up e i) at (if (= p tree/NONE) -1 (place e i))]
     (and (!= p tree/NONE) (and (!= (kind e p) k/OP) (and (not (in-scope? e i w)) (and (not (base/there? (base/find-name (.b e) w)))
@@ -759,6 +786,7 @@
       (= c #\.) (do (commit! e false)
                     (when (and (not (.atom e)) (and (!= (kind e (.cur e)) k/HOLE) (or (= (slot-of e (.cur e)) "e") (= (slot-of e (.cur e)) "s")))) (wrap! e (.cur e) k/GET 0)))
       (and (= c #\:) (names-field? e)) (to-field! e)
+      (and (= c #\:) (and (.writing e) (and (text/name? (word e)) (input-here? e)))) (begin-input! e)
       (= c #\:) (let [named (.atom e)]
                   (commit! e false)
                   (when (and (not named) (and (= (slot-of e (.cur e)) "s") (and (not (comes-next! e ":")) (!= (kind e (.cur e)) k/HOLE)))) (wrap! e (.cur e) k/SET 0)))
@@ -784,14 +812,46 @@
     (let [i (.cur e) p (up e i)]
       (cond
         named (do)                                        ; `let x =`
+        (compound? e i) (compound! e p)
         (= (kind e i) k/HOLE)
           ; `<=`, `>=`, `!=`; anywhere else it says nothing
           (when (and (!= p tree/NONE) (and (= (kind e p) k/OP) (= (place e i) 1)))
             (let [o (.whole (node e p)) new (cond (= o ops/LESS) ops/AT-MOST (= o ops/MORE) ops/AT-LEAST :else o)]
               (when (!= o new) (set! (.whole (node e p)) new) (set! (.dirty e) true))))
         (and (= (slot-of e i) "y") (leads-on! e i "=")) (do)
+        ; as a line that gives nothing it can only be meant to change something
+        (and (or (= (kind e i) k/REF) (= (kind e i) k/GET)) (done? e i)) (wrap! e i k/SET 0)
         :else (operator! e ops/EQUAL)))
     (do))))
+;;; `score +` as a line by itself, with `=` after it: `score += 1` is `score = score + 1`.
+(defn compound? [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [p (up e i)]
+    (and (= (kind e i) k/HOLE) (and (!= p tree/NONE) (and (= (kind e p) k/OP) (and (= (place e i) 1)
+      (let [o (.whole (node e p)) to (kind e (kid e p 0))]
+        (and (or (= o ops/ADD) (= o ops/SUBTRACT) (= o ops/TIMES) (= o ops/DIVIDE)) (and (or (= to k/REF) (= to k/GET)) (done? e p))))))))))
+(defn compound! [(e (ptr Edit)) (p i64)] (-> void)
+  (let [t (tree/new-tree) to (graft-tree! e t (finish-node! e t (kid e p 0))) (mut n) (tree/blank k/SET) w (new! e n) h (kid e p 1)]
+    (tree/free-tree! t)
+    (put! e p w)
+    (add! e w to)
+    (add! e w p)
+    (land! e h)))
+;;; Whether node `i` is a line of what is done for its own sake, so that nobody asks what it comes to.
+(defn done? [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [(mut x) i]
+    (block :done
+      (while (!= (up e x) tree/NONE)
+        (let [p (up e x) what (kind e p)]
+          (cond (= what k/EACH) (return-from :done true)
+                (= what k/DO) (do)
+                (= what k/IF) (when (= (place e x) 0) (return-from :done false))
+                (= what k/WHILE) (if (= (place e x) 0) (return-from :done false) (return-from :done true))
+                ; in what a kind has done, line by line
+                (and (not (k/built-in? what)) (and (listed? e x) (= (slot-of e x) "s"))) (return-from :done true)
+                (= what k/FUNCTION) (return-from :done (and (= (place e x) 2) (= (.name (node e (kid e p 1))) "nothing")))
+                :else (return-from :done false))
+          (set! x p)))
+      false)))
 ;;; `name=` where the value of a field is still to come, and there is a field of that name: it is
 ;;; that one which is meant, unless a variable has the name too and what is to come is a yes or no,
 ;;; for then the two may be compared.
@@ -814,7 +874,20 @@
     (and (names-field? e) (and (!= row tree/NONE)
       (or (not (known? e (.cur e) w "e")) (block :field (for [c (range 0 (kid-count e row))] (when (= (.name (node e (kid e row c))) w) (return-from :field true))) false))))))
 
+;;; Where the result of a function is to be said, and its inputs can be too: they come before it.
+(defn input-here? [(e (ptr Edit))] (-> bool)
+  (let [i (.cur e) p (up e i)] (and (not (.atom e)) (and (= (kind e i) k/HOLE) (and (!= p tree/NONE) (and (= (kind e p) k/FUNCTION) (= (place e i) 1)))))))
+;;; `x:` there is another input.
+(defn begin-input! [(e (ptr Edit))] (-> void)
+  (let [w (text/copy (word e)) h (hole! e)]
+    (set! (.writing e) false) (clear! (field e word))
+    (add! e (kid e (up e (.cur e)) 0) h)
+    (land! e h)
+    (write! e w)
+    (mark! e #\:)))
 (defn bracket! [(e (ptr Edit))] (-> void)
+  (if (and (input-here? e) (not (.writing e))) (within! e (up e (.cur e))) (begin-bracket! e)))
+(defn begin-bracket! [(e (ptr Edit))] (-> void)
   (if (.writing e)
       (let [named (.atom e) i (.cur e) uid (.uid (node e i))]
         (commit! e true)
@@ -847,7 +920,9 @@
             (do
               ; an empty place that was only begun is not one
               (when (and (= (kind e (.cur e)) k/HOLE) (and (!= (.cur e) x) (and (listed? e (.cur e)) (= (inside e x) (up e (.cur e)))))) (unless (fixed? e x) (take-out! e (.cur e))))
-              (forget! e x) (land! e x) (set! going false))
+              (forget! e x) (land! e x) (set! going false)
+              ; after its inputs comes what a function gives
+              (when (and (= (kind e x) k/FUNCTION) (= (kind e (kid e x 1)) k/HOLE)) (land! e (kid e x 1))))
           (and (!= p tree/NONE) (applied? e p)) (do (land! e p) (forget! e p) (set! going false))
           :else (set! x p)))))
   (do))
@@ -923,7 +998,7 @@
           TAB (tab! e)
           BACK-TAB (do (commit! e false) (beside! e -1 true))
           BACKSPACE (do (set! (.writing e) false) (back! e))
-          DELETE (do (write! e "") (set! (.writing e) false) (empty! e (.cur e)))
+          DELETE (do (write! e "") (set! (.writing e) false) (delete! e (.cur e)))
           LEFT (do (commit! e false) (beside! e -1 false))
           RIGHT (do (commit! e false) (beside! e 1 false))
           WIDER (do (commit! e false) (wider! e))
@@ -1018,10 +1093,24 @@
         (do
           (begin! e)
           (let [at (.cur e) case (empty-case e at) x (if (= case tree/NONE) at case)
-                empty (or (!= case tree/NONE) (and (line? e at) (> (kid-count e (up e at)) 1)))]
-            (when empty (leave! e x))
+                (mut empty) (or (!= case tree/NONE) (and (line? e at) (> (kid-count e (up e at)) 1)))]
+            (cond (and (not empty) (and (= (kind e at) k/HOLE) (and (!= (up e at) tree/NONE) (optional? e at))))
+                    ; `else`, with nothing after it
+                    (let [p (up e at)] (take-out! e at) (land! e p) (set! empty true))
+                  (and empty (= (leave! e x) tree/NONE))
+                    ; the lines of the whole part
+                    (let [p (up e x)] (when (and (!= p tree/NONE) (and (= (kind e p) k/DO) (and (= (kind e x) k/HOLE) (> (kid-count e p) 1)))) (take-line! e x)))
+                  :else (do))
             (end! e)
             empty)))))
+;;; Takes a line out; of two lines the other is left, and is no longer a list.
+(defn take-line! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [p (up e i) n (place e i)]
+    (take-out! e i)
+    (land! e (kid e p (if (> n 0) (- n 1) 0)))
+    (when (and (= (kind e p) k/DO) (= (kid-count e p) 1))
+      (let [only (kid e p 0)]
+        (when (looks/fits? (slot-of e p) (kind e only) (kind e (up e p)) (templated? e p)) (take-out! e only) (become! e p only) (land! e only))))))
 ;;; The case of a table, or row of a collection, that node `i` is in, if nothing is said in it yet
 ;;; and there are others.
 (defn empty-case [(e (ptr Edit)) (i i64)] (-> i64)
@@ -1098,6 +1187,17 @@
           (empty! e (up e i))
           (let [h (hole! e)] (become! e i h) (land! e h)))))
 
+;;; Delete: what the cursor is at goes. Where nothing is left, what that was a place of does, and an
+;;; empty line: so that pressing it again takes away more.
+(defn delete! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [p (up e i)]
+    (cond (or (.atom e) (!= (kind e i) k/HOLE)) (empty! e i)
+          (= p tree/NONE) (do)
+          (and (line? e i) (> (kid-count e p) 1)) (take-line! e i)
+          (optional? e i) (do (take-out! e i) (land! e p))
+          (listed? e i) (back-out! e i)
+          (!= (up e p) tree/NONE) (empty! e p)
+          :else (do))))
 ;;; Backspace at a hole, or at something with nothing in it.
 (defn back-out! [(e (ptr Edit)) (i i64)] (-> void)
   (let [p (up e i)]

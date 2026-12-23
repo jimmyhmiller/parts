@@ -22,9 +22,10 @@ check ends 'middle of tests' ./check-ends.sh
 check retype 'all of it can be typed' ./retype.sh
 check editor 'seed 4: .* 0 went wrong' ./check-editor.sh
 check changing 'kinds can change' ./check-changing-kinds.sh "${1:-1}"
+check unfinished ', 0 stopped it' ./check-unfinished.py
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
-check by-hand '^15 of 15 ok' ./check-by-hand.sh
+check by-hand '^26 of 26 ok' ./check-by-hand.sh
 check hands "^hand $((${1:-1} + 4)): .* 0 wrong" ./check-hands.sh "$((${1:-1} + 1))" 500 examples/nightwatch.parts
 wait
 grep -h 'FAIL\|[1-9][0-9]* differences\|[1-9][0-9]* went wrong\|^panic' "$t"/*

@@ -58,6 +58,9 @@
                 (when (> (len w) 0)
                   (for [q (range 0 (k/kind-count))]
                     (let [x (looks/look-of q)] (when (and (> (len (.typed x)) 0) (>= (edit/kind-typed ed (.typed x) slot in) 0)) (offer! out w (.typed x) (k-says q) false 100)))))))))
+    ; a word of another language
+    (when (and (> (len w) 0) (not (.atom at)))
+      (let [here (edit/as-here ed (.cur ed) w)] (when (!= here w) (offer! out here here (format (malloc-allocator) "what `{}` is called here" w) false 0))))
     (sort-by-score! out)
     (while (> (len l) 9) (pop! (mut l)))
     l))

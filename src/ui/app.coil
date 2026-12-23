@@ -325,7 +325,7 @@
 (defn named-kind [(q String)] (-> i64)
   (let [at (find-space q)]
     (if (< at 0) -1
-        (let [first (sub q 0 at)]
+        (let [first (looks/word-here (sub q 0 at))]
           (block :found
             (for [x KINDS] (when (= (kind-word x) first) (return-from :found x)))
             (for [x (range 0 (k/kind-count))] (when (and (and (not (k/built-in? x)) (k/part-kind? x)) (= (kind-word x) first)) (return-from :found x)))
@@ -337,6 +337,14 @@
 (defn find-space [(s String)] (-> i64) (block :at (for [i (range 0 (len s))] (when (= (get s i) #\space) (return-from :at i))) -1))
 (defn own? [(w (ptr Window)) (name String)] (-> bool) (let [p (base/find-name (.b (.e w)) name)] (and (base/there? p) (not (.library p)))))
 
+;;; What a new part of a kind is before anything is said: where it lives is known, since most live
+;;; in the same region. What is done in each frame gives nothing, so that is not asked.
+(defn begins-as [(w (ptr Window)) (kind i64)] (-> String)
+  (let [a (malloc-allocator) region (sketch/first-region (.b (.e w)))]
+    (cond (and (= kind k/FUNCTION) (= (new-name w) "play")) "(function (params) nothing ?)"
+          (= kind k/CELL) (format a "(one ? {} ?)" region)
+          (= kind k/COLLECTION) (format a "(collection ? {} (stored rows) (rows))" region)
+          :else (.fresh (looks/look-of kind)))))
 (defn choose! [(w (ptr Window))] (-> void)
   (when (< (.chosen w) (len (.found w)))
     (let [f (get (.found w) (.chosen w))]
@@ -346,8 +354,7 @@
         (= (.kind f) PICTURE) (open-picture! w)
         (= (.kind f) SKETCH) (sketch! w (text/copy (new-name w)))
         :else
-          ; what is done in each frame gives nothing, so that is not asked
-          (match (text/tree-from (if (and (= (.kind f) k/FUNCTION) (= (new-name w) "play")) "(function (params) nothing ?)" (.fresh (looks/look-of (.kind f)))))
+          (match (text/tree-from (begins-as w (.kind f)))
             (Err [_] (panic "what a new {} begins as cannot be read" (k/kind-name (.kind f))))
             (Ok [t]
               (let [name (text/copy (new-name w)) when (time/Instant::now) compiled (.compiled (.e w)) p (engine/add-part! (.e w) name t)]
@@ -490,8 +497,9 @@
       (and (> n 0) (and (= code 125) (not (.option m)))) (set! (.offered w) (if (>= (+ (.offered w) 1) n) 0 (+ (.offered w) 1)))
       (and (> n 0) (and (= code 126) (not (.option m)))) (set! (.offered w) (if (<= (.offered w) 0) (- n 1) (- (.offered w) 1)))
       (or (and (= code 48) (and (not (.shift m)) (>= (.offered w) 0))) (and (= code 36) (stands-for-offer? w ed))) (do (complete/accept! ed (get (.offers w) (.offered w))) (changed! w (.focus w)) (learn! w (.focus w)))
-      (and (= code 53) (not (.writing ed))) (leave! w)
-      (and (= code 126) (not (.option m))) (up-or-down! w -1)
+      ; what was typed stays: Backspace takes it away, and so does ⌘Z
+      (= code 53) (leave! w)
+      (and (= code 126) (not (or (.option m) (.shift m)))) (up-or-down! w -1)
       (and (= code 125) (not (.option m))) (up-or-down! w 1)
       :else
         (let [key (case code 36 edit/ENTER 48 (if (.shift m) edit/BACK-TAB edit/TAB) 51 edit/BACKSPACE 117 edit/DELETE 53 edit/ESCAPE 123 edit/LEFT 124 edit/RIGHT
@@ -506,7 +514,7 @@
 ;;; Whether the word being typed is nothing yet but the beginning of what is offered: Enter takes that.
 (defn stands-for-offer? [(w (ptr Window)) (ed (ptr Edit))] (-> bool)
   (let [typed (edit/word ed) i (.offered w)]
-    (and (and (.writing ed) (> (len typed) 0)) (and (>= i 0) (and (starts-with? (.word (get (.offers w) i)) typed)
+    (and (and (.writing ed) (and (> (len typed) 0) (and (!= typed "yes") (!= typed "no")))) (and (>= i 0) (and (starts-with? (.word (get (.offers w) i)) typed)
       (block :new (for [c (.offers w)] (when (= (.word c) typed) (return-from :new false))) true))))))
 
 ;;; Goes to the nearest place in the line above or below.

@@ -368,10 +368,14 @@
       (let [x (culprit s (kid s i c))] (when (or (get (.bad (.c s)) x) (= (kind s x) k/HOLE)) (return-from :found x))))
     i))
 
+;;; What works on the row or the collection that its first child says: without one there is no
+;;; memory to work on, so nothing of it can be compiled.
+(defn on-first? [(kind i64)] (-> bool) (case kind k/REMOVE true k/ADD-ROW true k/WITH true k/ROW-OF true false))
 ;;; Whether something about how node `i` is put together is wrong, so that it cannot be begun.
 (defn unusable? [(s (ptr Scope)) (i i64)] (-> bool)
   (block :yes
     (when (or (get (.bad (.c s)) i) (= (kind s i) k/HOLE)) (return-from :yes true))
+    (when (and (on-first? (kind s i)) (= (kind s (kid s i 0)) k/HOLE)) (return-from :yes true))
     (case (kind s i)
       k/DO (return-from :yes false) k/IF (return-from :yes false) k/TABLE (return-from :yes false) k/PIPE (return-from :yes false)
       k/OP (return-from :yes false) k/WHILE (return-from :yes false) k/EXPECT (return-from :yes false) k/LET (return-from :yes false) k/ALIAS (return-from :yes false)
