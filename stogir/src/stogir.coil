@@ -14,7 +14,7 @@
 (import "native-backend.jit.code" :as code)
 (import "native-backend.machine" :as machine)
 (import "native-backend.rt.image" :as image)
-(import "native-backend.a64.macho" :as macho)
+(import "native-backend.targets.a64.macho.layout" :as macho)
 (export
   ; a function's CIR
   Func func free-func! finish! none value-count constant? constant-of
