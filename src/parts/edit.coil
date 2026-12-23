@@ -609,6 +609,8 @@
         (= w "-") (when (!= (slot-of e i) "k:any") (before! e ops/NEGATE))
         ; `event press`, where the name of a state was to come
         (and (.atom e) (and (and (= (atom-of e i) #\b) (starts-with? (slot-of e i) "k:")) (and (= (.name (node e i)) "?") (into-group! e i w)))) (do)
+        ; `on press go Open`, as it reads; or `to`, which is what this is called
+        (and (.atom e) (and (= (atom-of e i) #\r) (and (= (.name (node e i)) "?") (and (not (called? e (.root (field e d)) (k/refers (kind e i)) w)) (or (= w (k/kind-name (kind e i))) (said-before? e i w)))))) (do)
         (.atom e) (when (or (text/name? w) (or (= (atom-of e i) #\t) (or (= (atom-of e i) #\w) (= w "@")))) (name-it! e i w))
         (!= (kind e i) k/HOLE) (after-word! e i w applied)
         ; `add to dots`, as it reads: what stands before this place is there already
@@ -920,6 +922,25 @@
   (do))
 
 (defn space! [(e (ptr Edit))] (-> void)
+  (unless (and (.writing e) (and (.atom e) (belongs-later! e (.cur e) (text/copy (word e))))) (space-after! e))
+  (do))
+;;; `state Open` where the first thing to be said of a machine is another: `state` is no name for that, for what is
+;;; called so has a place in the same part. Goes on there; the first is still to be said.
+(defn belongs-later! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
+  (let [p (up e i)]
+    (if (or (= p tree/NONE) (or (k/built-in? (kind e p)) (or (!= (atom-of e i) #\b) (or (!= (.name (node e i)) "?") (or (not (starts-with? (slot-of e i) "k:")) (line? e i)))))) false
+        (let [(mut to) tree/NONE]
+          (for [n (range -1 (kid-count e p))]
+            (let [g (if (< n 0) p (kid e p n))]
+              (when (and (= to tree/NONE) (and (!= g i) (or (= g p) (group? (kind e g)))))
+                (let [slot (list-slot (kind e g)) made (if (starts-with? slot "k:") (kind-typed e w slot (kind e g)) -1)]
+                  (when (and (>= made 0) (not (k/template? made)))
+                    ; the one that is there and has no name yet, or else another
+                    (for [c (range 0 (kid-count e g))] (let [q (kid e g c)] (when (and (= to tree/NONE) (and (= (kind e q) made) (= (.name (node e q)) "?"))) (set! to q))))
+                    (when (= to tree/NONE) (set! to (graft! e (.fresh (looks/look-of made)))) (add! e g to)))))))
+          (if (= to tree/NONE) false
+              (do (clear! (field e word)) (set! (.writing e) false) (set! (.waits e) false) (to-first-gap! e to) (set! (.said e) -1) true))))))
+(defn space-after! [(e (ptr Edit))] (-> void)
   (if (and (.atom e) (not (.writing e))) (do) (commit! e false))
   (set! (.said e) (if (.atom e) -1 (.uid (node e (.cur e))))))
 (defn of-one [(c u8)] (-> String) (let [(mut b) (StringBuilder::new (malloc-allocator))] (push! (mut b) c) (finish! (mut b))))

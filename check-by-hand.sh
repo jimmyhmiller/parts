@@ -105,5 +105,9 @@ by joined label '(function (params (param n whole)) text (+ (+ "score " n) "!"))
 by sets-in-test t '(test (do (set score 9) (if (= score 9) (set score 10)) (expect score 10)))' 'type:cell score' key:enter type:whole key:tab type:0 key:escape 'type:test t' key:enter 'type:score = 9' key:enter 'type:if score = 9 then score = 10' key:enter 'type:expect score = 10' key:escape &
 by still-compares t '(test (= score 0))' 'type:cell score' key:enter type:whole key:tab type:0 key:escape 'type:test t' key:enter 'type:score = 0' key:enter key:escape &
 by own-names g '(function whole (pipe (from l lines) (sum list)))' 'type:cell list' key:enter type:whole key:tab type:1 key:escape 'type:lines' key:down key:down key:down key:enter 'type:n = 1' key:enter key:enter key:escape 'type:function g' key:enter type:whole key:tab 'type:from l in lines' key:enter 'type:sum list' key:escape &
+# a machine typed as it reads on its card, and with the states said first
+by machine-reads Door '(machine (change g whole) (events (event opened#2) (event closed#3)) (state Shut#1 (on opened (to Open))) (state Open#4 (on closed (to Shut))))' 'type:machine Door' key:enter 'type:g: whole' key:enter 'type:event opened' key:enter 'type:event closed' key:enter 'type:state Shut' key:enter 'type:on opened go Open' key:enter 'type:state Open' key:enter 'type:on closed go to Shut' key:escape &
+by machine-first Door '(machine (change ? ?) (events (event opened#1)) (state Shut#2 (on opened (to Open))))' 'type:machine Door' key:enter 'type:event opened' key:enter 'type:state Shut' key:enter 'type:on opened Open' key:escape &
+by machine-named Door '(machine (change state whole) (state ?#1))' 'type:machine Door' key:enter 'type:state: whole' key:escape &
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 56 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 59 ok"

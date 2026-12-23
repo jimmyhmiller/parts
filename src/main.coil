@@ -45,15 +45,22 @@
     (engine/settle! e)
     e))
 
+;;; Says what is wrong or unfinished, each thing once for a line as it was written: the parts that one is made
+;;; into can all lack the same. Gives how much is wrong.
+(defstruct Told [(part (ptr base/Part)) (node i64) (says String)])
 (defn problems! [(e (ptr Engine))] (-> i64)
-  (let [(mut n) 0]
+  (let [(mut n) 0 (mut told) (ArrayList::new [Told] (malloc-allocator))]
     (for [p (.parts (.b e))]
       (unless (.gone p)
         (for [q (.problems (engine/check-of p))]
           (unless (.gap q) (set! n (+ n 1)))
           (let [w (show/written (.b e) p (tree/find-uid (.tree p) (.uid q)))]
-            (println "{}: {}{}" (.name (.part w)) (if (.gap q) "unfinished: " "") (.says q))
-            (println "    {}" (show/line (.b e) (.part w) (.node w)))))))
+            (unless (block :yes (for [x told] (when (and (= (.part x) (.part w)) (and (= (.node x) (.node w)) (= (.says x) (.says q)))) (return-from :yes true))) false)
+              (push! (mut told) (Told :part (.part w) :node (.node w) :says (.says q)))
+              (println "{}: {}{}" (.name (.part w)) (if (.gap q) "unfinished: " "") (.says q))
+              (println "    {}" (show/line (.b e) (.part w) (.node w))))
+            (do)))))
+    (free! (mut told))
     n))
 
 (defn tests! [(e (ptr Engine)) (every bool) (fast bool)] (-> i64)
