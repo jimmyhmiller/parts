@@ -162,7 +162,8 @@
   (edit/write! ed (.word c))
   (cond (.opens c) (edit/type! ed #\()
         (block :gap (let [(mut l) (edit/spots ed) (mut more) false] (for [s l] (when (and (edit/gap? ed s) (or (!= (.uid s) (.uid (.at ed))) (!= (.atom s) (.atom (.at ed))))) (set! more true))) (free! (mut l)) more)) (edit/key! ed edit/TAB)
-        :else (edit/type! ed #\space)))
+        ; Tab and Enter say that it is done: what is typed next does not go on with it
+        :else (do (edit/type! ed #\space) (set! (.said ed) -1))))
 
 ;;; What belongs where the cursor is, in words; "" where that is plain.
 (defn wanted [(ed (ptr Edit))] (-> String)

@@ -189,7 +189,7 @@
   (INT "any" "")
   (NUM "any" "")
   (TEXT "any" "")
-  (WRONG "any" ""))
+  (WRONG "any check" ""))
 
 ;;; A rule of `shows`, taken apart. `what` is its sign, and `of` the child it is about.
 (defstruct Rule [(from i64) (on bool) (what u8) (of i64)])

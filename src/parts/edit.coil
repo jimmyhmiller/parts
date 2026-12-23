@@ -414,7 +414,9 @@
 (defn fill-inner! [(e (ptr Edit)) (i i64) (w String) (wanted String)] (-> void)
   (let [what (cond (= wanted "any") (cond (= w "yes") k/YES (= w "no") k/NO (= w "any") k/ANY :else k/IS) :else (k/first-for wanted))
         fresh (.fresh (looks/look-of what))
-        new (cond (or (= what k/PARAM) (= what k/GIVE)) (let [n (named! e what w)] (add! e n (hole! e)) n)
+        new (cond ; what has a text is not made by a word that is none
+                  (and (= (.atom (k/kind what)) #\t) (!= (get w 0) #\")) (named! e k/WRONG w)
+                  (or (= what k/PARAM) (= what k/GIVE)) (let [n (named! e what w)] (add! e n (hole! e)) n)
                   (> (len fresh) 0) (let [n (graft! e fresh)] (when (!= (.atom (k/kind what)) #\-) (set! (.name (node e n)) (text/copy w))) n)
                   (= (.atom (k/kind what)) #\-) (new! e (tree/blank what))
                   :else (named! e what w))]
@@ -658,7 +660,31 @@
           ; `after 2 Green`: after a space, what cannot go on with this goes to what is still to be said beside it
           (and (= (.said e) (.uid (node e i))) (let [line (line-of e i)] (and (!= line tree/NONE) (next-gap! e line))))
             (let [at (.cur e)] (set! (.said e) -1) (if (.atom e) (name-it! e at w) (fill! e at w applied)))
+          ; `foo bar`: nothing goes on so, but none of what was typed is lost
+          (and (= (.said e) (.uid (node e i))) (wrong-fits? e i)) (as-wrong! e i w)
           :else (do (let [h (hole! e)] (become! e i h) (land! e h) (fill! e h w applied))))))
+;;; Whether what is no form at all can be in place of node `i`.
+(defn wrong-fits? [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [slot (slot-of e i) in (kind e (up e i))]
+    (and (!= in k/PIPE) (or (= slot "e") (or (= slot "s") (and (starts-with? slot "k:") (k/stands-for? k/WRONG (one-of slot))))))))
+;;; What was typed after node `i` and cannot be there, and the node: together what is wrong here.
+(defn as-wrong! [(e (ptr Edit)) (i i64) (w String)] (-> void)
+  (let [n (node e i) a (malloc-allocator)]
+    (if (or (= (.kind n) k/WRONG) (or (= (kid-count e i) 0) (not (looks/fits? "e" (.kind n) k/WRONG false))))
+        (let [t (tree/new-tree) was (if (or (= (.kind n) k/WRONG) (= (.kind n) k/REF)) (.name n) (text/to-text t (finish-node! e t i)))]
+          (if (= (.kind n) k/WRONG)
+              (do (set! (.name n) (format a "{} {}" was w)) (set! (.dirty e) true) (land! e i))
+              (let [new (named! e k/WRONG (format a "{} {}" was w))] (become! e i new) (land! e new)))
+          (tree/free-tree! t))
+        (let [new (named! e k/WRONG w)]
+          (put! e i new)
+          (add! e new i)
+          (land! e new)))
+    (set! (.said e) (.uid (node e (.cur e)))))
+  (do))
+;;; Whether the cursor is at something wrong where no expression can be: marks are only more of it.
+(defn only-wrong? [(e (ptr Edit))] (-> bool)
+  (let [i (.cur e)] (and (not (.atom e)) (and (= (kind e i) k/WRONG) (starts-with? (slot-of e i) "k:")))))
 
 ;;; Whether node `i` is a piece that what it is in cannot do without, and that nothing else can be.
 (defn group-here? [(e (ptr Edit)) (i i64)] (-> bool)
@@ -848,6 +874,8 @@
 (defn mark! [(e (ptr Edit)) (c u8)] (-> void)
   (let [wrote (.writing e)]
     (cond
+      (and (!= c #\space) (only-wrong? e))
+        (do (set! (.said e) (.uid (node e (.cur e)))) (commit! e false) (when (only-wrong? e) (let [(mut b) (StringBuilder::new (malloc-allocator))] (push! (mut b) c) (as-wrong! e (.cur e) (finish! (mut b))))))
       (and (= c #\space) (and (not (.waits e)) (or (another-cell? e) (another-field? e)))) (set! (.waits e) true)
       (= c #\space) (space! e)
       (= c #\() (bracket! e)

@@ -25,7 +25,7 @@ check changing 'kinds can change' ./check-changing-kinds.sh "${1:-1}"
 check unfinished ', 0 stopped it' ./check-unfinished.py
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
-check by-hand '^37 of 37 ok' ./check-by-hand.sh
+check by-hand '^39 of 39 ok' ./check-by-hand.sh
 check hands "^hand $((${1:-1} + 4)): .* 0 wrong" ./check-hands.sh "$((${1:-1} + 1))" 500 examples/nightwatch.parts
 wait
 grep -h 'FAIL\|[1-9][0-9]* differences\|[1-9][0-9]* went wrong\|^panic' "$t"/*

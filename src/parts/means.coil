@@ -201,6 +201,7 @@
   (let [n (tree/node (.k x) i)]
     (cond
       (or (= (.kind n) k/CHECK) (= (.kind n) k/GAP)) (push! out (Said :at at :says (worded x i (.name n) at) :gap (= (.kind n) k/GAP)))
+      (= (.kind n) k/WRONG) (do)          ; the kind says so itself, see `unfinished!`
       (k/template? (.kind n))
         (let [(mut to) (ArrayList::new [i64] (malloc-allocator)) was (.note x)]
           (where! x i at (mut to))
@@ -234,6 +235,7 @@
       (let [n (tree/node t i) up (.parent n) above (if (= up tree/NONE) -1 (tree/kind-of t up))]
         (cond
           (= (.kind n) k/HOLE) (push! out (Said :at i :says (if (or (= above k/FOR-EACH) (= above k/GIVES)) "something is still to be said here" "nothing is here yet") :gap true))
+          (= (.kind n) k/WRONG) (push! out (Said :at i :says (format a "`{}` is nothing that can be here" (.name n)) :gap false))
           (tree/unsaid? n) (push! out (Said :at i :says (format a "a `{}` is not all said yet" (k/kind-name (.kind n))) :gap true))
           (or (= (.kind n) k/FOR-EACH) (= (.kind n) k/ONLY))
             (do (when (and (!= (.name n) "all") (< (k/first-for (.name n)) 0)) (push! out (Said :at i :says (format a "there is no form `{}`" (.name n)) :gap false)))
