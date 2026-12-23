@@ -102,6 +102,8 @@ table table-does '(function (params (param m Mood)) nothing (table (when m) (cas
 by after-count t '(test (do (let n (pipe (from b balls) (count))) (expect n 1)))' $rows 'type:at=at(1,2),n=1' key:enter key:enter key:escape 'type:test t' key:enter 'type:let n = from b in balls' key:enter type:count key:enter 'type:expect n = 1' key:escape &
 by just-count f '(function whole (pipe (from b balls) (count)))' $rows 'type:at=at(1,2),n=1' key:enter key:enter key:escape 'type:function f' key:enter type:whole key:tab 'type:from b in balls' key:enter type:count key:enter key:escape &
 by joined label '(function (params (param n whole)) text (+ (+ "score " n) "!"))' 'type:function label' key:enter 'type:n: whole' key:tab type:text key:tab 'type:"score " + n + "!"' key:escape &
+by sets-in-test t '(test (do (set score 9) (if (= score 9) (set score 10)) (expect score 10)))' 'type:cell score' key:enter type:whole key:tab type:0 key:escape 'type:test t' key:enter 'type:score = 9' key:enter 'type:if score = 9 then score = 10' key:enter 'type:expect score = 10' key:escape &
+by still-compares t '(test (= score 0))' 'type:cell score' key:enter type:whole key:tab type:0 key:escape 'type:test t' key:enter 'type:score = 0' key:enter key:escape &
 by own-names g '(function whole (pipe (from l lines) (sum list)))' 'type:cell list' key:enter type:whole key:tab type:1 key:escape 'type:lines' key:down key:down key:down key:enter 'type:n = 1' key:enter key:enter key:escape 'type:function g' key:enter type:whole key:tab 'type:from l in lines' key:enter 'type:sum list' key:escape &
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 54 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 56 ok"

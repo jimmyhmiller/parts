@@ -312,6 +312,7 @@
 (defn fill! [(e (ptr Edit)) (i i64) (w String) (applied bool)] (-> void)
   (let [slot (slot-of e i) in (if (= (up e i) tree/NONE) -1 (kind e (up e i))) made (kind-typed e w slot in) scoped (and (not (.words e)) (and (!= in k/PIPE) (in-scope? e i w)))
         a (malloc-allocator) row (row-of e i)]
+    (sets-after-all! e i)
     (cond
       ; the name of what the row is, written out: it is begun anew
       (and (!= row tree/NONE) (and (= w (.name (node e row))) (bare-row? e row)))
@@ -343,6 +344,31 @@
                   (unless applied (pop! (field e open)))
                   (to-first-gap! e new))
               (if (= (kind e new) k/OP) (to-first-gap! e new) (land! e new)))))))
+
+;;; `score = 9` in a test compares, as long as it is the last line. With another after it nobody asks what
+;;; comes of that, so it was to set the score.
+(defn sets-after-all! [(e (ptr Edit)) (i i64)] (-> void)
+  (when (and (= (kind e i) k/HOLE) (and (!= (up e i) tree/NONE) (and (= (kind e (up e i)) k/DO) (> (place e i) 0))))
+    (to-set! e (kid e (up e i) (- (place e i) 1))))
+  (do))
+;;; Has a comparison set what is on its left, if that can be; in what an `if` does too.
+(defn to-set! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [n (node e i)]
+    (cond (= (.kind n) k/IF) (for [c (range 1 (kid-count e i))] (to-set! e (kid e i c)))
+          (= (.kind n) k/DO) (when (> (kid-count e i) 0) (to-set! e (kid e i (- (kid-count e i) 1))))
+          (and (= (.kind n) k/OP) (and (= (.whole n) ops/EQUAL) (and (= (kid-count e i) 2) (can-be-set? e (kid e i 0)))))
+            (do (set! (.kind n) k/SET) (set! (.whole n) 0) (set! (.dirty e) true))
+          :else (do)))
+  (do))
+;;; Whether this is a cell, a variable, or something in one.
+(defn can-be-set? [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [n (node e i)]
+    (cond (= (.kind n) k/GET) (can-be-set? e (kid e i 0))
+          (!= (.kind n) k/REF) false
+          (!= (.part n) 0) (let [p (base/find-id (.b e) (.part n))] (and (base/there? p) (= (base/root-kind p) k/CELL)))
+          :else (block :found
+                  (for [j (range 0 (len (.nodes (.d e))))] (let [m (node e j)] (when (and (= (.uid m) (.member n)) (or (= (.kind m) k/VAR) (or (= (.kind m) k/CHANGE) (= (.kind m) k/FROM)))) (return-from :found true))))
+                  false))))
 
 ;;; On a line, a word that makes one of a group that what these lines are in has: `event` among the
 ;;; states of a machine, or their moves. The line is then none, unless there must be one.
@@ -1203,10 +1229,28 @@
     ; a word that brought holes of its own is gone on with in the first of them
     ; `expect a > b` says all there is to say: that it holds
     (when (or wrote (and (not (.atom e)) (and (!= (up e (.cur e)) tree/NONE) (and (= (kind e (up e (.cur e))) k/EXPECT) (!= (kind e (.cur e)) k/HOLE))))) (holds! e))
+    (no-otherwise! e)
     ; `then` and Enter: its lines begin here
     (cond (and (hole-here? e) (or wrote (and (!= (up e (.cur e)) tree/NONE) (in-line? e (up e (.cur e)))))) (when (= (slot-of e (.cur e)) "s") (clear! (field e lines)))
           (and (or wrote (!= (kind e (.cur e)) k/HOLE)) (end-lines! e)) (do)
           :else (do (clear! (field e lines)) (new-line! e)))))
+;;; `if a then b` where b only does something: there is nothing to be said otherwise, unless somebody does.
+(defn no-otherwise! [(e (ptr Edit))] (-> void)
+  (let [(mut x) (.cur e)]
+    (while (and (!= (up e x) tree/NONE) (not (and (= (kind e (up e x)) k/IF) (= (place e x) 1)))) (set! x (up e x)))
+    (let [p (up e x)]
+      ; a test hardly asks whether something is so only if something else is
+      (when (and (!= p tree/NONE) (and (= (kid-count e p) 3) (and (= (kind e (kid e p 2)) k/HOLE) (= (kind e (.root (field e d))) k/TEST)))) (to-set! e x))
+      (when (and (!= p tree/NONE) (and (= (kid-count e p) 3) (and (= (kind e (kid e p 2)) k/HOLE) (does-only? e x))))
+        (take-out! e (kid e p 2)))))
+  (do))
+;;; Whether a node is said and gives nothing: what is set, added, taken away, or a function called for what it does.
+(defn does-only? [(e (ptr Edit)) (x i64)] (-> bool)
+  (case (kind e x)
+    k/SET true k/ADD-ROW true k/REMOVE true k/CLEAR true k/WHILE true
+    k/DO (and (> (kid-count e x) 0) (does-only? e (kid e x (- (kid-count e x) 1))))
+    k/CALL (let [q (base/find-id (.b e) (.part (node e x)))] (and (base/there? q) (and (base/there? (base/called (.b e) q)) (not (a-value? e x)))))
+    false))
 ;;; Whether what is at node `x` is a yes or no, by what it is made of: a comparison, a function that
 ;;; answers so, or a cell that holds one.
 (defn answers? [(e (ptr Edit)) (x i64)] (-> bool)
