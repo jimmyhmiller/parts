@@ -43,6 +43,7 @@
    (inputs (ArrayList Input))          ; and what was done in it
    (at i64)                            ; which of them is next
    (most i64)                          ; how many are kept
+   (before i64)                        ; how many there were before the first that is kept
    (marks (ArrayList Mark))            ; what changed its state, in the order of the frames
    (looks (HashMap u64 (ptr Look)))    ; of the parts that are watched
    (picked u64) (picked-row i64)       ; the one row that is looked at; 0 for none
@@ -52,7 +53,7 @@
 (defn program [(e (ptr Engine))] (-> (ptr Program))
   (alloc/box! (malloc-allocator) Program
     (Program :e e :running false :stop (Stop :any false :why 0 :part 0 :node 0 :signal 0 :leaves (ArrayList::new [i64] (malloc-allocator)))
-             :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :marks (ArrayList::new [Mark] (malloc-allocator)) :looks (HashMap::new [u64 (ptr Look)] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
+             :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :before 0 :marks (ArrayList::new [Mark] (malloc-allocator)) :looks (HashMap::new [u64 (ptr Look)] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
 
 (const FRAME-TIME 1000)      ; milliseconds a frame may take before it counts as one without end
 
@@ -203,7 +204,10 @@
     (let [(mut left) (ArrayList::new [Mark] (malloc-allocator))]
       (for [m (.marks p)] (when (>= (.frame m) n) (let [(mut x) m] (set! (.frame x) (- (.frame m) n)) (push! (mut left) x))))
       (free! (field p marks)) (set! (.marks p) left))
+    (set! (.before p) (+ (.before p) n))
     (set! (.at p) (- (.at p) n))))
+;;; Which frame is next, counted from when the program began.
+(defn frame-number [(p (ptr Program))] (-> i64) (+ (.before p) (.at p)))
 
 ;;; ---- what went to another state ------------------------------------------------------------------
 
@@ -285,7 +289,7 @@
 (defn restart! [(p (ptr Program))] (-> void)
   (for [s (.past p)] (state/free-saved! s))
   (clear! (field p past)) (clear! (field p inputs)) (clear! (field p marks))
-  (set! (.at p) 0)
+  (set! (.at p) 0) (set! (.before p) 0)
   (set! (.any (.stop p)) false)
   (for [q (.parts (.b (.e p)))]
     (when (and (held? q) (!= (world/home-of q) (world/no-home)))

@@ -26,6 +26,11 @@
 (extern close :cc (cc/NativeCc::C) [i32] (-> i32))
 (extern munmap :cc (cc/NativeCc::C) [(ptr i8) u64] (-> i32))
 (defstruct PollFd [(fd i32) (events i16) (revents i16)])
+; what a process has used (struct rusage_info_v0)
+(defstruct Usage [(id (array u8 16)) (user u64) (system u64) (more (array u64 8))])
+(defstruct Timebase [(up u32) (down u32)])
+(extern proc_pid_rusage :cc (cc/NativeCc::C) [i32 i32 (ptr Usage)] (-> i32))
+(extern mach_timebase_info :cc (cc/NativeCc::C) [(ptr Timebase)] (-> i32))
 (extern poll :cc (cc/NativeCc::C) [(ptr PollFd) u32 i32] (-> i32))
 
 (const PROGRAM 0)        ; the mailbox of the running program; the others have their own state
@@ -263,12 +268,29 @@
 
 (const DONE 0) (const DIED 1) (const LATE 2)
 
-;;; Waits until `n` is done, or `ms` have passed (-1: however long it takes).
+;;; Waits until `n` is done, or has worked for `ms` (-1: however long it takes). What counts is how
+;;; long it was at work, and not the time that went by: on a busy machine it may have to wait for
+;;; its turn, and is not to blame. But what does nothing at all is not waited for without end.
 (defn wait! [(q (ptr Processes)) (n i64) (ms i64)] (-> i64)
-  (let [fd (.done-in (get (.boxes q) n)) (mut x) (PollFd :fd fd :events (: 1 i16) :revents (: 0 i16))]
-    (if (= (poll (mut x) (: 1 u32) (cast i32 ms)) 0) LATE
-        (if (= (next-byte fd) (cast i64 #\K)) DONE
-            (do (set! (field q alive) n false) DIED)))))
+  (let [fd (.done-in (get (.boxes q) n)) half (if (< ms 0) -1 (max 1 (/ ms 2))) (mut x) (PollFd :fd fd :events (: 1 i16) :revents (: 0 i16)) (mut before) (: -1.0 f64) (mut waited) 0]
+    (block :waited
+      (while (= (poll (mut x) (: 1 u32) (cast i32 half)) 0)
+        (set! waited (+ waited half))
+        (let [now (worked (cast i32 (load-again (box-word (.w q) n PID))))]
+          (cond (< before 0.0) (set! before now)
+                (or (>= (- now before) (* 0.9 (cast f64 half))) (>= waited (* MOST-WAITED ms))) (return-from :waited LATE)
+                :else (do))))
+      (if (= (next-byte fd) (cast i64 #\K)) DONE
+          (do (set! (field q alive) n false) DIED)))))
+(const MOST-WAITED 30)
+;;; How many milliseconds a process has been at work; 0 if there is none.
+(defn worked [(pid i32)] (-> f64)
+  (let [(mut use) (Usage :id (zeroed (array u8 16)) :user (: 0 u64) :system (: 0 u64) :more (zeroed (array u64 8))) (mut base) (Timebase :up (: 1 u32) :down (: 1 u32))]
+    (if (or (= pid 0) (!= (proc_pid_rusage pid (: 0 i32) (mut use)) 0)) 0.0
+        (do
+          ; it is told in ticks of the clock
+          (mach_timebase_info (mut base))
+          (/ (* (cast f64 (+ (.user use) (.system use))) (/ (cast f64 (.up base)) (cast f64 (.down base)))) 1000000.0)))))
 
 ;;; Ends a process that takes too long, and waits until it has.
 (defn end! [(q (ptr Processes)) (n i64)] (-> void)

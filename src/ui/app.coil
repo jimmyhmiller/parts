@@ -108,18 +108,22 @@
 (const NOWHERE (: 1.0e7 f32))
 ;;; Where a new card has room, near the middle of what is seen: also for what will be typed in it,
 ;;; and beside it in those that are there.
-(const GROWS-W 420.0) (const GROWS-H 200.0) (const BESIDE-W 300.0) 
-(defn free-place [(w (ptr Window)) (is-wide f32) (is-high f32)] (-> d/Point)
-  (let [from (camera/screen-to-world (.cam w) 40.0 (+ TOP 34.0)) (mut best) from (mut most) (: 0.0 f32)]
+(const GROWS-W 420.0) (const GROWS-H 200.0) (const BESIDE-W 300.0)
+;;; How much wider a card gets by the values beside its lines, once the program runs.
+(const VALUES-W 130.0)
+(defn values-to-come [(w (ptr Window)) (p (ptr Part))] (-> f32)
+  (if (and (base/there? p) (and (= (.at (.g w)) 0) (or (= (base/root-kind p) k/FUNCTION) (= (base/root-kind p) k/TEST)))) VALUES-W 0.0))
+(defn free-place [(w (ptr Window)) (p (ptr Part)) (is-wide f32) (is-high f32)] (-> d/Point)
+  (let [from (camera/screen-to-world (.cam w) 40.0 (+ TOP 34.0)) (mut best) from (mut most) (: 0.0 f32) to-come (values-to-come w p)]
     (block :found
-      ; where it is all in sight, with room to grow or else without; if that is nowhere, where the
-      ; least has to be given up to see it
-      (for [roomy [true false]]
-        (let [width (if roomy (box/larger is-wide GROWS-W) is-wide) height (if roomy (box/larger is-high GROWS-H) is-high)]
+      ; where it is all in sight, with room for what will be typed, or else for the values that come,
+      ; or else as it is; if that is nowhere, where the least has to be given up to see it
+      (for [room [2 1 0]]
+        (let [width (case room 2 (box/larger (+ is-wide to-come) GROWS-W) 1 (+ is-wide to-come) is-wide) height (if (= room 2) (box/larger is-high GROWS-H) is-high)]
           (for [row (range 0 80)]
             (for [column (range 0 128)]
               (let [x (+ (.x from) (* 20.0 (cast f32 column))) y (+ (.y from) (* 20.0 (cast f32 row))) z (share w (+ x width) (+ y height))]
-                (when (and (> z most) (clear-at? w x y width height (if roomy BESIDE-W 0.0)))
+                (when (and (> z most) (clear-at? w x y width height (case room 2 BESIDE-W 1 1.0 0.0)))
                   (set! best (d/Point :x x :y y)) (set! most z)
                   (when (>= z 1.0) (return-from :found 0))))))))
       ; and below what is there if it would be too small to read
@@ -136,7 +140,7 @@
 (defn clear-at? [(w (ptr Window)) (x f32) (y f32) (width f32) (height f32) (beside f32)] (-> bool)
   (block :no
     (for [c (.cards w)]
-      (when (and (< x (+ (.x c) (box/larger (.w c) beside) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
+      (when (and (< x (+ (.x c) (if (> beside 0.0) (box/larger (+ (.w c) (values-to-come w (.part c))) beside) (.w c)) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
     true))
 
 (defn open-part! [(w (ptr Window)) (p (ptr Part))] (-> void)
@@ -146,7 +150,7 @@
     (build! w (.focus w))
     ; a new one goes where there is room for it
     (when (> (len (.cards w)) n)
-      (let [c (card-at w (.focus w)) q (free-place w (.w c) (.h c))] (set! (.x c) (.x q)) (set! (.y c) (.y q)))
+      (let [c (card-at w (.focus w)) q (free-place w p (.w c) (.h c))] (set! (.x c) (.x q)) (set! (.y c) (.y q)))
       (from-further! w (.focus w)))
     (into-sight! w (.focus w))
     (all-old! w)))
@@ -315,7 +319,7 @@
 ;;; Puts the program's picture where there is room for it, if it is not on the canvas.
 (defn open-picture! [(w (ptr Window))] (-> void)
   (when (< (picture-at w) 0)
-    (let [q (free-place w VIEW-W (+ VIEW-H VIEW-HEAD)) i (show! w (base/no-part) (.x q) (.y q))] (into-sight! w i)))
+    (let [q (free-place w (base/no-part) VIEW-W (+ VIEW-H VIEW-HEAD)) i (show! w (base/no-part) (.x q) (.y q))] (into-sight! w i)))
   (do))
 ;;; `cell lamp` asks for a new one of just that kind. The kind that a search begins with, or -1.
 (defn named-kind [(q String)] (-> i64)
@@ -431,6 +435,9 @@
     (clear! b) (push-str! b (sub s 0 n)) (String::free! (malloc-allocator) s)))
 
 (defn key-down! [(w (ptr Window)) (code i64) (char u32) (typed u32) (m Mods)] (-> void)
+  (unless (and (or (= code 56) (= code 60)) (or (< (.focus w) 0) (not (view? (card-at w (.focus w))))))   ; Shift by itself is for the program only
+    (key-went-down! w code char typed m)))
+(defn key-went-down! [(w (ptr Window)) (code i64) (char u32) (typed u32) (m Mods)] (-> void)
   (set! (.says w) "")
   (cond
     (.command m) (command! w code char m)
@@ -439,7 +446,7 @@
     (< (.focus w) 0) (case code 49 (play! w (not (.playing w))) 123 (to-frame! w (- (.at (.g w)) 2)) 124 (to-frame! w (.at (.g w))) 36 (find-from! w "") (match (rune-of typed) (Some [_] (do (find-from! w "") (typed! (field w query) typed) (search! w))) (None [] (do))))
     (view? (card-at w (.focus w)))
       (if (= code 53) (leave! w)
-          (let [b (| (inputs/key-bit code) (if (.shift m) inputs/SHIFT 0))] (when (= (& (.held w) b) 0) (set! (.pressed w) (| (.pressed w) b))) (set! (.held w) (| (.held w) b))))
+          (let [b (inputs/key-bit code)] (when (= (& (.held w) b) 0) (set! (.pressed w) (| (.pressed w) b))) (set! (.held w) (| (.held w) b))))
     :else (edit-key! w code typed m)))
 
 (defn command! [(w (ptr Window)) (code i64) (c u32) (m Mods)] (-> void)
@@ -725,14 +732,13 @@
   (do))
 (defn on-canvas? [(w (ptr Window)) (p (ptr Part))] (-> bool)
   (block :yes (for [i (range 0 (len (.cards w)))] (when (= (.part (card-at w i)) p) (return-from :yes true))) false))
-;;; Puts a part where all of it is in sight; if that is nowhere, it is not put there, but for
+;;; Puts a part where all of it is in sight, and the values it will show cover nothing; if that is nowhere, it is not put there, but for
 ;;; the first, which goes below. Gives whether it is there.
 (defn put-in-sight! [(w (ptr Window)) (p (ptr Part))] (-> bool)
   (let [n (len (.cards w)) i (show! w p NOWHERE NOWHERE)]
     (build! w i)
-    (let [c (card-at w i) q (free-place w (.w c) (.h c))]
-      (set! (.x c) (.x q)) (set! (.y c) (.y q))
-      (if (or (= n 1) (>= (share w (+ (.x q) (.w c)) (+ (.y q) (.h c))) 1.0)) true
+    (let [c (card-at w i) q (free-place w p (.w c) (.h c)) wide (+ (.w c) (values-to-come w p))]
+      (if (or (= n 1) (and (>= (share w (+ (.x q) (.w c)) (+ (.y q) (.h c))) 1.0) (clear-at? w (.x q) (.y q) wide (.h c) 1.0))) (do (set! (.x c) (.x q)) (set! (.y c) (.y q)) true)
           (do (take-off! w i) false)))))
 
 ;;; ---- drawing ----------------------------------------------------------------------------------------------------
@@ -818,7 +824,7 @@
   (box/line! s 0.0 0.0 (.w w) TOP (hue 0xfbfaf7))
   (box/line! s 0.0 (- TOP 1.0) (.w w) 1.0 (hue 0xd8d3c7))
   (let [g (.g w) a (malloc-allocator) folder (.folder (.b (.e w))) x (+ 18.0 (say! w s (last-of folder) box/BOLD 14.0 18.0 28.0 card/INK))
-        state (cond (.any (.stop g)) (format a "stopped in frame {}" (.at g)) (.playing w) (format a "running, frame {}, {:.0} µs" (.at g) (.time g)) :else (format a "paused at frame {}" (.at g)))
+        state (cond (.any (.stop g)) (format a "stopped in frame {}" (program/frame-number g)) (.playing w) (format a "running, frame {}, {:.0} µs" (program/frame-number g) (.time g)) :else (format a "paused at frame {}" (program/frame-number g)))
         y (+ 18.0 (say! w s state box/SANS 13.0 x 28.0 (cond (.any (.stop g)) card/WRONG (.playing w) card/GOOD :else card/DIM)))]
     (say! w s (.says w) box/SANS 13.0 y 28.0 card/WRONG)
     (String::free! a state)
@@ -1022,9 +1028,11 @@
             (starts-with? s "shift-") (do (set! (.shift m) true) (set! s (sub s 6 (len s))))
             (starts-with? s "alt-") (do (set! (.option m) true) (set! s (sub s 4 (len s))))
             :else (set! more false)))
-    (let [code (cond (= s "enter") 36 (= s "tab") 48 (= s "back") 51 (= s "delete") 117 (= s "escape") 53 (= s "left") 123 (= s "right") 124 (= s "down") 125 (= s "up") 126 (= s "space") 49 (= (len s) 1) -1
+    (let [code (cond (= s "enter") 36 (= s "tab") 48 (= s "back") 51 (= s "delete") 117 (= s "escape") 53 (= s "left") 123 (= s "right") 124 (= s "down") 125 (= s "up") 126 (= s "space") 49 (= s "shift") 56
+                     ; those that games are played with, by where they are
+                     (= s "a") 0 (= s "s") 1 (= s "d") 2 (= s "x") 7 (= s "w") 13 (= (len s) 1) -1
                      :else (panic "there is no key `{}`" s))
-          c (cast u32 (if (= code -1) (get s 0) (: 0 u8)))]
+          c (cast u32 (if (= (len s) 1) (get s 0) (: 0 u8)))]
       (if down (push! l (KeyDown :code code :char c :typed c :mods m)) (push! l (KeyUp :code code))))))
 
 ;;; Does `n` things at random in the window, as a hand could, and then looks whether every part
@@ -1048,7 +1056,7 @@
     (for [c (.cards w)]
       (when (base/there? (.part c))
         (let [t (.tree (.ed c)) says (edit/trouble t (.root t) false)] (when (> (len says) 0) (println "  {}: {}" (.name (.part c)) says) (set! wrong (+ wrong 1))))))
-    (println "hand {}: {} things done, {} parts, {} cards, {} wrong; frame {}" seed (len l) (len (.parts (.b e))) (len (.cards w)) wrong (.at (.g w)))
+    (println "hand {}: {} things done, {} parts, {} cards, {} wrong; frame {}" seed (len l) (len (.parts (.b e))) (len (.cards w)) wrong (program/frame-number (.g w)))
     (engine/close! e)
     wrong))
 (defn roll! [(x (ptr i64)) (n i64)] (-> i64)

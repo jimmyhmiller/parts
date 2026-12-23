@@ -114,7 +114,7 @@
     (let [g (cast (ptr Game) (mut self))]
       (fit! g frame)
       (match event
-        (KeyDown [code char typed mods] (press! g (| (inputs/key-bit code) (if (.shift mods) inputs/SHIFT 0))))
+        (KeyDown [code char typed mods] (press! g (inputs/key-bit code)))
         (KeyUp [code] (set! (.held g) (& (.held g) (^ (inputs/key-bit code) 63))))
         (PointerDown [x y button clicks mods] (do (point! g x y) (press! g 16)))
         (PointerUp [x y button mods] (do (point! g x y) (set! (.held g) (& (.held g) 47))))

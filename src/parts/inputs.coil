@@ -15,11 +15,10 @@
 (defstruct Input [(held i64) (pressed i64) (x f32) (y f32) (passed f64)
    (now f64)])          ; the time it is in the frame; whoever makes one leaves it 0
 
-(def KEY-CODES [123 0 124 2 126 13 125 1 49 36 7])
-(def KEY-BITS [1 1 2 2 4 4 8 8 16 16 32])
-;;; The key with this number on the keyboard: arrows or WASD, space or return, and X; 0 for others.
+(def KEY-CODES [123 0 124 2 126 13 125 1 49 36 7 56 60])
+(def KEY-BITS [1 1 2 2 4 4 8 8 16 16 32 32 32])
+;;; The key with this number on the keyboard: arrows or WASD, space or return, and X or Shift; 0 for others.
 (defn key-bit [(code i64)] (-> i64) (block :found (for [i (range 0 (len KEY-CODES))] (when (= (get KEY-CODES i) code) (return-from :found (get KEY-BITS i)))) 0))
-(const SHIFT 32)
 
 ;;; The cells themselves.
 (defstruct Cells [(now (ptr Home)) (passed (ptr Home)) (held (ptr Home)) (pressed (ptr Home)) (pointer (ptr Home))])
