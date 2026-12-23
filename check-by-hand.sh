@@ -40,10 +40,19 @@ by wider play '(function nothing (do (set score 1) (set score 3)))' "$counts" $c
 by signs play '(function nothing (do (var x 3) (set x (mod x 2)) (let y (or (and (!= x 4) (not (= x 5))) (> x (mod (neg x) 3))))))' type:play key:enter 'type:var x = 3' key:enter 'type:x %= 2' key:enter 'type:let y = x != 4 && !(x == 5) || x > -x % 3' key:escape &
 by expect grows '(test (expect (+ (grow 2) 1) 6))' 'type:function grow' key:enter 'type:x: number' key:tab type:number key:tab 'type:x * 2 + 1' key:enter key:escape 'type:test grows' key:enter 'type:assert grow(2) + 1 == 6' key:enter key:escape &
 by states Door '(machine (change d Ball) (state Closed#1 (on knock (to Open)) (on push (to Open))) (state Open#2 (after 2 (to Closed))) (state Broken#3))' 'type:shape Ball' key:enter 'type:n: whole' key:enter key:escape 'type:machine Door' key:enter type:d key:tab type:Ball key:tab 'type:Closed on knock Open' key:enter 'type:on push Open' key:enter 'type:Open after 2 Closed' key:enter 'type:state Broken' key:escape &
+by one-line play '(function nothing (do (if (> score 1) (set score 0) (set score 9)) (if (> score 2) (do (set score (- score 1)) (set score (* score 3)))) (set score 3)))' "$counts" $cell type:play key:enter 'type:if score > 1 then score = 0' key:enter 'type:else score = 9' key:enter 'type:if score > 2 then' key:enter 'type:score -= 1' key:enter 'type:score *= 3' key:enter key:enter 'type:score = 3' key:escape &
+by either f '(function (params (param x number)) number (if (> x 1) 2 3))' 'type:function f' key:enter 'type:x: number' key:tab type:number key:tab 'type:if x > 1 then 2' key:enter type:3 key:escape &
+# a whole small game: catch what falls
+by game play '(function nothing (do (if (. held left) (set basket (- basket 6))) (if (. held right) (set basket (+ basket 6))) (pipe (from d drops) (each (set (. (. d at) y) (+ (. (. d at) y) (. d speed))) (if (and (> (. (. d at) y) 370) (< (abs (- (. (. d at) x) basket)) 50)) (set score (+ score 1))) (if (> (. (. d at) y) 400) (set (. d at) (at (between 0 640) 0))) (draw-disc (. d at) 10 (rgb 0.3 0.6 1)))) (draw-box (at (- basket 50) 380) (at 100 12) (rgb 1 1 1)) (draw-number (at 20 20) 24 score (rgb 1 1 1))))' \
+  'type:cell score' key:enter type:number key:tab type:0 key:escape 'type:cell basket' key:enter type:number key:tab type:400 key:escape \
+  'type:rows drops' key:enter 'type:at = at(100, 0), speed = 3' key:enter 'type:at(300, -100), 4' key:enter key:enter key:escape type:play key:enter \
+  'type:if held.left then basket -= 6' key:enter 'type:if held.right then basket += 6' key:enter 'type:for d in drops' key:enter type:each key:enter 'type:d.at.y += d.speed' key:enter \
+  'type:if d.at.y > 370 && abs(d.at.x - basket) < 50 then score += 1' key:enter 'type:if d.at.y > 400 then d.at = at(random(0, 640), 0)' key:enter 'type:draw-disc(d.at, 10, rgb(0.3,0.6,1))' key:enter key:enter \
+  'type:draw-box(at(basket - 50, 380), at(100, 12), rgb(1,1,1))' key:enter 'type:draw-number(at(20,20), 24, score, rgb(1,1,1))' key:escape key:cmd-p frames:60 &
 near() {   # cards that are opened one after another are beside each other, also large ones
   mkdir "$t/near"; $p "$t/near" put < examples/curve.parts
   $p "$t/near" shot "${PICTURES:-$t}/near.png" type:hearing key:enter key:escape type:knob key:enter key:escape type:Dial key:enter key:escape > "$t/near.out" 2>&1
   far=$(awk '$1 != "view" {n++; if ($2>3000||$2<-3000||$3>3000||$3<-3000) f++} END{print n+0, f+0}' "$t/near/.canvas")
   if [ "$far" = "3 0" ]; then echo "near: ok"; else echo "near: wrong"; echo "  cards, and how many are far away: $far"; fi; }
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 29 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 32 ok"

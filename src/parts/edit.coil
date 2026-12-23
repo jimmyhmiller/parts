@@ -35,13 +35,14 @@
    (most i64)                               ; the highest number a member ever had
    (d Draft) (cur i64) (atom bool)          ; during a key: the draft, and where it is in it
    (dirty bool)
+   (lines (ArrayList i64))                  ; what goes on in the line it began in, by a word such as `then`: Enter ends it
    (waits bool)                         ; a space came after a word that `=` may follow, which would make it a field
    (said i64)])                             ; the uid of what a space was typed after just now, or -1
 
 (defn edit [(b (ptr Base)) (t (ptr Tree))] (-> (ptr Edit))
   (let [a (malloc-allocator)
         e (alloc/box! a Edit
-            (Edit :b b :tree t :at (Spot :uid (.uid (tree/node t (.root t))) :atom false) :writing false :word (StringBuilder::new a) :open (ArrayList::new [i64] a)
+            (Edit :b b :tree t :at (Spot :uid (.uid (tree/node t (.root t))) :atom false) :writing false :word (StringBuilder::new a) :open (ArrayList::new [i64] a) :lines (ArrayList::new [i64] a)
                   :past (ArrayList::new [Moment] a) :future (ArrayList::new [Moment] a) :most 0
                   :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :said -1 :waits false :dirty false))]
     (first-place! e)
@@ -561,6 +562,7 @@
               (take-line! e i)
               (land! e to)
               (set! (.atom e) atom)
+              (in-its-line! e)
               true)
             false))))
 ;;; The word that is meant by `w` at the hole `i`: another language's, if it is nothing here.
@@ -634,7 +636,10 @@
 (defn leads-on! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
   (let [(mut from) i (mut x) i (mut done) false]
     (while (and (not done) (!= x tree/NONE))
-      (set! done (or (follow! e x from w) (append! e x from w)))
+      (when (follow! e x from w)
+        (set! done true)
+        (in-its-line! e))
+      (unless done (set! done (append! e x from w)))
       (set! from x)
       (set! x (up e x)))
     done))
@@ -1098,7 +1103,26 @@
   (let [wrote (and (.writing e) (> (len (word e)) 0))]
     (commit! e false)
     ; a word that brought holes of its own is gone on with in the first of them
-    (unless (and wrote (hole-here? e)) (new-line! e))))
+    ; `then` and Enter: its lines begin here
+    (cond (and (hole-here? e) (or wrote (and (!= (up e (.cur e)) tree/NONE) (in-line? e (up e (.cur e)))))) (when (= (slot-of e (.cur e)) "s") (clear! (field e lines)))
+          (and (or wrote (!= (kind e (.cur e)) k/HOLE)) (end-lines! e)) (do)
+          :else (do (clear! (field e lines)) (new-line! e)))))
+;;; `if a then b`, Enter: what comes is another line after all of it. With an Enter after `then`, or
+;;; before it, it has lines of its own, and is gone on with. True if something in it is still to be
+;;; said, and the cursor there.
+(defn end-lines! [(e (ptr Edit))] (-> bool)
+  (let [(mut x) (.cur e) (mut out) tree/NONE (mut going) true]
+    (while (and going (!= x tree/NONE))
+      (cond (in-line? e x) (set! out x)
+            (or (line? e x) (= (kind e x) k/DO)) (set! going false)
+            :else (do))
+      (set! x (up e x)))
+    (if (= out tree/NONE) false
+        (or (next-gap! e out) (do (land! e out) false)))))
+;;; What the cursor is in, at a step that a word led to, is said in one line until Enter.
+(defn in-its-line! [(e (ptr Edit))] (-> void)
+  (when (= (slot-of e (.cur e)) "s") (push! (field e lines) (.uid (node e (up e (.cur e)))))))
+(defn in-line? [(e (ptr Edit)) (i i64)] (-> bool) (block :yes (for [u (.lines e)] (when (= u (.uid (node e i))) (return-from :yes true))) false))
 (defn new-line! [(e (ptr Edit))] (-> void)
   ; a cell that Tab or `,` added, with nothing said in it, does not stay
   (let [i (.cur e) p (up e i)]
@@ -1106,6 +1130,9 @@
       (take-out! e i) (land! e p)))
   (let [at (.cur e) case (empty-case e at) i (if (= case tree/NONE) at case) empty (or (!= case tree/NONE) (and (= (kind e i) k/HOLE) (line? e i)))
         (mut x) (if empty (leave! e i) (line-of e i))]
+    ; nothing comes after what each row does: with its lines, the pipeline ends too
+    (when (and empty (and (!= x tree/NONE) (and (= (kind e x) k/EACH) (and (!= (up e x) tree/NONE) (= (kind e (up e x)) k/PIPE)))))
+      (set! x (line-of e (up e x))))
     (cond
       ; something that is a list with nothing in it yet gets its first
       (and (not (.atom e)) (and (= (kid-count e i) 0) (and (!= (kind e i) k/HOLE) (looks/lines-at? (kind e i) LAST)))) (own-line! e)

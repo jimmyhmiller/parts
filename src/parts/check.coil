@@ -75,6 +75,17 @@
 ;;; (wrong c i "…" args…): `wrong!` with what is said put together.
 (defn wrong [(c Code) (i Code) (text Code) & (args Code)] (-> Code) `(wrong! ~c ~i (format (malloc-allocator) ~text ~@args)))
 
+;;; That a part is no value; of a type, which ones the library has of it, as those are always there.
+(defn no-value [(c (ptr C)) (p (ptr base/Part))] (-> String)
+  (let [a (malloc-allocator) (mut out) (StringBuilder::new a) (mut n) 0]
+    (for [q (.parts (.b c))]
+      (when (and (.library q) (= (base/root-kind q) k/CELL))
+        (let [t (.tree q) of (tree/node t (tree/kid t (base/root q) 0))]
+          (when (and (= (.kind of) k/REF) (= (.part of) (.id p)))
+            (push-str! (mut out) (if (= n 0) "" ", "))
+            (format! (mut out) "`{}`" (.name q))
+            (set! n (+ n 1))))))
+    (if (= n 0) (format a "`{}` is no value" (.name p)) (format a "`{}` is a type; there {} {}" (.name p) (if (= n 1) "is" "are") (as-str out)))))
 (defn called [(c (ptr C)) (t Type)] (-> String) (ty/type-name (.b c) t))
 
 ;;; ---- what names are -----------------------------------------------------------------------
@@ -220,7 +231,7 @@
                 k/COLLECTION (do (ty/note! (reads-of c) (.id p) ty/FORM) (Type :tag ty/TABLE :of (.id p) :m -1))
                 k/REGION (Type :tag ty/REGION :of (.id p) :m -1)
                 k/FUNCTION (wrong c i "`{}` is a function: `({} …)` uses it" (.name p) (.name p))
-                (wrong c i "`{}` is no value" (.name p))))))))
+                (wrong! c i (no-value c p))))))))
 
 (defn visible? [(c (ptr C)) (b i64) (from i64)] (-> bool)
   (let [(mut scope) (ArrayList::new [i64] (malloc-allocator))]
@@ -650,7 +661,7 @@
                       (set! (field (.out c) types) s (ty/simple ty/WHOLE)) 0)
           k/WHERE (do (expr! c (kid c s 0) (ty/simple ty/YES-NO)) 0)
           k/LET (do (named! c s) (set! (field (.out c) types) s (nothing)) 0)
-          (if (not last) (do (wrong c s "`{}` can only end a pipeline" (k/kind-name (kind c s))) 0)
+          (if (not last) (do (wrong c s "`{}` can only end a pipeline" (if (= (kind c s) k/CALL) (.name (tree/node (.t c) s)) (k/kind-name (kind c s)))) 0)
               (do
                 (set! result
                   (case (kind c s)

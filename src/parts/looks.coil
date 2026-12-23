@@ -28,7 +28,7 @@
 ;;; can be meant, such a word is taken for it.
 (defstruct Other [(word String) (here String)])
 (def OTHERS [(Other :word "true" :here "yes") (Other :word "false" :here "no") (Other :word "const" :here "let") (Other :word "for" :here "from")
-             (Other :word "filter" :here "where") (Other :word "delete" :here "remove") (Other :word "assert" :here "expect")
+             (Other :word "filter" :here "where") (Other :word "delete" :here "remove") (Other :word "assert" :here "expect") (Other :word "random" :here "between")
              (Other :word "int" :here "whole") (Other :word "integer" :here "whole") (Other :word "float" :here "number") (Other :word "double" :here "number")
              (Other :word "bool" :here "yes-no") (Other :word "boolean" :here "yes-no") (Other :word "string" :here "text") (Other :word "void" :here "nothing")
              (Other :word "struct" :here "shape") (Other :word "class" :here "shape") (Other :word "enum" :here "choice")

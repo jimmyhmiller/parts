@@ -111,6 +111,7 @@
 (part held 0000000000001051 (one keys forever (keys)))       ; the keys that are down
 (part pressed 0000000000001052 (one keys frame (keys)))      ; those that went down since the last frame
 (part pointer 0000000000001053 (one point forever (point)))  ; where the mouse is
+(part picture-size 0000000000001054 (function (params) point (at 640.0 400.0)))  ; how far the picture goes to the right and down
 
 ; ---- machines
 ; A state machine: states with data of their own, what they can be told, and moves between them.

@@ -754,6 +754,14 @@
 (defn say! [(w (ptr Window)) (s (ptr Scene)) (words String) (face i64) (size f32) (x f32) (y f32) (c i64)] (-> f32)
   (if (= (len words) 0) x
       (do (box/paint-text! (.t w) s words face size x y (hue c)) (+ x (.width (box/shaped (.t w) words face size))))))
+;;; As much of `words` as there is room for, with … after it if that is not all.
+(defn fitting [(w (ptr Window)) (words String) (size f32) (room f32)] (-> String)
+  (let [(mut n) (len words) (mut out) words]
+    (while (and (> n 0) (> (.width (box/shaped (.t w) out box/SANS size)) room))
+      (set! n (- n 1))
+      (while (not (char-boundary? words n)) (set! n (- n 1)))
+      (set! out (format (malloc-allocator) "{}…" (sub words 0 n))))
+    out))
 (defn panel! [(s (ptr Scene)) (x f32) (y f32) (w f32) (h f32) (fill i64) (edge i64)] (-> void)
   (d/scene-shadow! (mut s) (d/rect x y w h) 0.0 3.0 9.0 0.0 7.0 (d/rgba 0.0 0.0 0.0 0.10) (: 0 i32))
   (d/scene-rounded-rect! (mut s) (d/rect x y w h) (hue fill) 7.0 1.0 (hue edge) (: 0 i32))
@@ -808,11 +816,15 @@
     (panel! s (.x c) (.y c) (.w c) (.h c) 0xffffff (if focus card/AT-EDGE card/EDGE))
     (say! w s (if focus "the program: keys go to it, Escape leaves" "the program: click to play") box/SANS 12.5 (+ x 13.0) (+ (.y c) 21.0) card/DIM)
     (say! w s "×" box/SANS 14.0 (- (+ x (.w c)) 22.0) (+ (.y c) 21.0) card/DIM)
+    ; how far places go, as `picture-size()` says it
+    (let [size (format (malloc-allocator) "{:.0} × {:.0}" picture/WIDE picture/HIGH)]
+      (say! w s size box/SANS 12.5 (- (+ x (.w c)) (+ 40.0 (.width (box/shaped (.t w) size box/SANS 12.5)))) (+ (.y c) 21.0) card/DIM)
+      (String::free! (malloc-allocator) size))
     (picture/paint! (.t w) s h x y)
     (when (.any (.stop g))
       (let [says (show/stop (.e w) (.stop g))]
         (box/line! s x (- (+ y VIEW-H) 30.0) VIEW-W 30.0 (hue card/HOLE-FILL))
-        (say! w s says box/SANS 13.0 (+ x 12.0) (- (+ y VIEW-H) 10.0) card/WRONG)
+        (say! w s (fitting w says 13.0 (- VIEW-W 24.0)) box/SANS 13.0 (+ x 12.0) (- (+ y VIEW-H) 10.0) card/WRONG)
         (String::free! (malloc-allocator) says)))
     (do)))
 

@@ -20,7 +20,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 |---|---|
 | Canvas | type or Enter or ⌘K: find or make a part. Drag: move about. ⌘0: size 1. Space or ⌘P: run and stop. ⌘R: from the beginning |
 | Searching | `cell lamp`, `rows balls`, `test bounces`, `machine Light`: a new one of that kind. Or by name, or by what it takes and gives (`point -> number`); `program` puts the picture back |
-| A card | type what should be there. Enter or Tab takes what is offered; Tab goes to the next thing to fill in; Enter also makes another line, and on an empty line leaves the list. Escape leaves the card, with what was typed, and takes an empty last line along |
+| A card | type what should be there. Enter or Tab takes what is offered; Tab goes to the next thing to fill in; Enter also makes another line, and on an empty line leaves the list. After `if a then b` in one line it goes on after the `if`; with Enter after `then`, the `if` has lines of its own. Escape leaves the card, with what was typed, and takes an empty last line along |
 | A function | its inputs first, `x: number, y: number` with or without brackets, then what it gives. In what is only done, `score = 0` sets, `score = 0` elsewhere compares, and `else` is there once it is typed, also on a line of its own. `score += 1` works too, and so do `==`, `&&`, `\|\|`, `!` and `%` |
 | A word from another language | `true`, `for`, `struct`, `int`, `delete` … become what they are called here |
 | | Delete: what the cursor is at goes; again, and so does what it was in, and then the line. ⇧↑: all of what the cursor is in. ⌥↑, ⌥↓: moves the line |
