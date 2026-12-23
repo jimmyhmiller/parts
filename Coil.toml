@@ -1,0 +1,19 @@
+[package]
+name = "parts"
+entry = "src/main.coil"
+source-roots = ["src"]
+
+[link]
+frameworks = ["AppKit", "QuartzCore", "CoreGraphics", "CoreText", "CoreVideo", "ImageIO", "CoreFoundation", "Metal"]
+libs = ["objc"]
+
+[test]
+roots = ["tests"]
+suffixes = ["_test.coil"]
+
+# Stogir compiles every function. It is a worktree of its own, branch `parts`, off the
+# branch with the JIT layer.
+[dependencies]
+# The window, Metal drawing and text; its branch `coil-string` builds with today's Coil.
+vl = { path = "../visual-lang/.worktrees/coil-string" }
+native-backend = { path = "../coil-stogir-declarative/.worktrees/parts" }

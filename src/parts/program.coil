@@ -1,0 +1,367 @@
+;;; A program that runs while it is edited.
+;;;
+;;; It lives in a process of its own and does one frame at a time: what lives in the region
+;;; `frame` begins anew, the world's clock and the player's keys are put in their cells, and the
+;;; function `play` runs. Between frames it does nothing, and that is when functions are
+;;; exchanged and state is carried over to the form it has now.
+;;;
+;;; Every frame begins from a state that was saved. If one stops, at a hole or at a mistake,
+;;; its process ends, and the frame begins again from there once something was edited.
+(module parts.program)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.libc" :as libc)
+(import "coil.time" :as time)
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree)
+(import "parts.types" :as ty)
+(import "parts.base" :as base :use [Part])
+(import "parts.world" :as world :use [Home])
+(import "parts.run" :as run)
+(import "parts.inputs" :as inputs :use [Input Cells])
+(import "parts.state" :as state :use [Saved Kept Schema])
+(import "parts.engine" :as engine :use [Engine])
+
+(defstruct Stop [(any bool) (why i64) (part u64) (node i64) (signal i64) (leaves (ArrayList i64))])
+
+;;; A thing that went to another state: row `row` of `part`, in frame `frame`, to state number
+;;; `to` of `tracked`, the choice that its kind makes of it.
+(defstruct Mark [(frame i64) (part u64) (row i64) (tracked u64) (to i64)])
+
+(defstruct Program
+  [(e (ptr Engine))
+   (running bool)                      ; its process has the state
+   (stop Stop)
+   (past (ArrayList (ptr Saved)))      ; the state before each frame, the oldest first
+   (inputs (ArrayList Input))          ; and what was done in it
+   (at i64)                            ; which of them is next
+   (most i64)                          ; how many are kept
+   (marks (ArrayList Mark))            ; what changed its state, in the order of the frames
+   (picked u64) (picked-row i64)       ; the one row that is looked at; 0 for none
+   (carried i64)                       ; rows that were carried over to another form
+   (time f64)])                        ; how long the last frame took, in microseconds
+
+(defn program [(e (ptr Engine))] (-> (ptr Program))
+  (alloc/box! (malloc-allocator) Program
+    (Program :e e :running false :stop (Stop :any false :why 0 :part 0 :node 0 :signal 0 :leaves (ArrayList::new [i64] (malloc-allocator)))
+             :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :marks (ArrayList::new [Mark] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
+
+(const FRAME-TIME 1000)      ; milliseconds a frame may take before it counts as one without end
+
+;;; Has the program's process run one function; false if that ended it, and why is known.
+(defn do! [(p (ptr Program)) (slot i64) (how i64)] (-> bool)
+  (let [e (.e p) w (.w e) q (.q e)]
+    (store! (world/word w world/STOP-WHY) world/FINE)
+    (store! (world/word w world/STOP-LEAVES) 0)
+    (store! (run/box-word* w run/PROGRAM run/SLOT) slot)
+    (store! (run/box-word* w run/PROGRAM run/HOW) how)
+    (run/tell! q run/PROGRAM run/RUN)
+    (let [r (run/wait! q run/PROGRAM FRAME-TIME)]
+      (if (= r run/DONE) true
+          (do
+            (when (= r run/LATE) (run/end! q run/PROGRAM))
+            (clear! (mut (.leaves (.stop p))))
+            (set! (.any (.stop p)) true)
+            (set! (.why (.stop p)) (load (world/word w world/STOP-WHY)))
+            (set! (.part (.stop p)) (cast u64 (load (world/word w world/STOP-PART))))
+            (set! (.node (.stop p)) (load (world/word w world/STOP-NODE)))
+            (set! (.signal (.stop p)) (if (= r run/LATE) -1 (if (= (.why (.stop p)) world/FINE) (run/ended-by q run/PROGRAM) 0)))
+            false)))))
+
+(defn run-part! [(p (ptr Program)) (id u64) (which i64) (how i64)] (-> bool)
+  (let [e (.e p) slot (world/slot! (.w e) id which)]
+    (engine/ready! e slot how)
+    (do! p slot how)))
+
+;;; ---- the state --------------------------------------------------------------------------------
+
+(defn schema-of [(h (ptr Home))] (-> (ptr Schema)) (cast (ptr Schema) (.schema h)))
+(defn held? [(q (ptr Part))] (-> bool) (and (not (.gone q)) (or (= (base/root-kind q) k/CELL) (= (base/root-kind q) k/COLLECTION))))
+
+(defn save [(p (ptr Program))] (-> (ptr Saved))
+  (let [n (len (.past p)) before (if (= n 0) (cast (ptr Saved) 0) (get (.past p) (- n 1)))
+        s (alloc/box! (malloc-allocator) Saved (Saved :all (ArrayList::new [Kept] (malloc-allocator)) :own 0))]
+    (for [q (.parts (.b (.e p)))]
+      (when (and (held? q) (!= (world/home-of q) (world/no-home)) (!= (.id q) inputs/DRAWING))
+        (let [one (state/save-one (.id q) (world/home-of q) (schema-of (world/home-of q)) before)]
+          (when (= (.held (.bytes one)) 1) (set! (.own s) (+ (.own s) (.size (.bytes one)))))
+          (push! (field s all) one))))
+    s))
+
+;;; What a new row of this part is, as the shapes say now. Its process tells.
+(defn fresh! [(p (ptr Program)) (q (ptr Part)) (out (ptr (ArrayList u64)))] (-> void)
+  (let [n (len (.spots (world/home-of q))) at (cast (ptr u64) (+ (.at (.w (.e p))) world/RESULTS))]
+    (for [i (range 0 n)] (store! (index at i) (: 0 u64)))
+    (run-part! p (.id q) world/FRESH world/PLAIN)          ; if it cannot be told, what is not known is nothing
+    (for [i (range 0 n)] (push! out (load (index at i))))))
+
+;;; Carries what is at `old` over to where the part is now.
+(defn carry! [(p (ptr Program)) (q (ptr Part)) (old (ptr Home)) (s (ptr Schema))] (-> void)
+  (let [(mut fresh) (ArrayList::new [u64] (malloc-allocator)) stop (.stop p)]
+    (fresh! p q (mut fresh))
+    (set! (.stop p) stop)
+    (state/move! old s (world/home-of q) (schema-of (world/home-of q)) (mut fresh))
+    (when (state/begun? (world/home-of q)) (set! (.carried p) (+ (.carried p) (if (= (.header (world/home-of q)) 0) 1 (- (state/header (world/home-of q) 0) (state/header (world/home-of q) 1))))))
+    (free! (mut fresh))))
+
+;;; Brings back a state that was saved, whatever the form it had.
+(defn bring-back! [(p (ptr Program)) (s (ptr Saved))] (-> void)
+  (for [i (range 0 (len (.all s)))]
+    (let [one (elem (field s all) i) q (base/find-id (.b (.e p)) (.part one))]
+      (when (and (base/there? q) (held? q))
+        (let [h (world/home-of q)]
+          (cond (= h (world/no-home)) (do)
+                (= (.begun h) (.begun (.home one))) (state/put-back! one h)
+                :else (let [(mut old) (state/as-home one)]
+                        (carry! p q (mut old) (.schema one))
+                        (free! (mut (.spots old))))))))))
+
+;;; Has the program be as the codebase is now: functions compiled, state where and as it
+;;; should be, and what is new begun.
+(defn follow! [(p (ptr Program))] (-> void)
+  (let [e (.e p)]
+    (engine/settle! e)
+    (let [play (base/find-name (.b e) "play")]
+      (for [q (.parts (.b e))]
+        (when (held? q) (engine/ready! e (world/slot! (.w e) (.id q) world/BEGIN) world/PLAIN)))
+      (engine/refresh! e)
+      (when (and (base/there? play) (= (base/root-kind play) k/FUNCTION)) (engine/ready! e (world/slot! (.w e) (.id play) world/MAIN) world/FAST)))
+    (for [m (.moved e)]
+      (let [q (base/find-id (.b e) (.part m))]
+        (when (and (base/there? q) (held? q) (!= (world/home-of q) (world/no-home)) (not (state/begun? (world/home-of q))))
+          (carry! p q (.old m) (schema-of (.old m))))
+        (world/leave! (.w e) (.old m))))
+    (clear! (field e moved))
+    (for [q (.parts (.b e))]
+      (when (and (held? q) (!= (world/home-of q) (world/no-home)) (not (state/begun? (world/home-of q))) (not (.any (.stop p))))
+        (store! (cast (ptr u8) (.begun (world/home-of q))) (: 0 u8))
+        (run-part! p (.id q) world/BEGIN world/PLAIN)
+        ; what nothing uses yet cannot hold up the program: it is being made
+        (when (and (.any (.stop p)) (not (used? (.b e) q)))
+          (set! (.any (.stop p)) false)
+          (store! (cast (ptr u8) (.begun (world/home-of q))) (: 0 u8)))
+        0)))
+  (do))
+(defn used? [(b (ptr base/Base)) (p (ptr Part))] (-> bool)
+  (block :yes
+    (for [q (.parts b)] (when (and (!= p q) (not (.gone q))) (for [n (.nodes (.tree q))] (when (= (.part n) (.id p)) (return-from :yes true)))))
+    false))
+
+;;; ---- frames ------------------------------------------------------------------------------------
+
+(defn cells [(p (ptr Program))] (-> Cells)
+  (Cells :now (cell p inputs/NOW) :passed (cell p inputs/PASSED) :held (cell p inputs/HELD) :pressed (cell p inputs/PRESSED) :pointer (cell p inputs/POINTER)))
+(defn cell [(p (ptr Program)) (id u64)] (-> (ptr Home)) (world/home-of (base/find-id (.b (.e p)) id)))
+(defn now [(p (ptr Program))] (-> f64) (inputs/now (cells p)))
+
+;;; Does one frame, for this input; false if the program stopped in it, or before.
+(defn frame! [(p (ptr Program)) (input Input)] (-> bool)
+  (let [e (.e p)]
+    (when (not (.any (.stop p)))
+      (follow! p)
+      ; what comes after is another future
+      (while (> (len (.past p)) (.at p))
+        (state/free-saved! (get (.past p) (- (len (.past p)) 1)))
+        (pop! (field p past)) (pop! (field p inputs)))
+      (while (and (> (len (.marks p)) 0) (>= (.frame (get (.marks p) (- (len (.marks p)) 1))) (.at p))) (pop! (field p marks)))
+      (when (>= (len (.past p)) (.most p)) (forget! p (/ (.most p) 4)))
+      (let [s (save p) (mut in) input]
+        (set! (.now in) (+ (now p) (.passed input)))
+        (push! (field p past) s)
+        (push! (field p inputs) in)
+        (set! (.at p) (len (.past p)))
+        (play! p in)
+        (mark! p (- (.at p) 1))))
+    (not (.any (.stop p)))))
+
+(defn play! [(p (ptr Program)) (input Input)] (-> void)
+  (let [e (.e p) play (base/find-name (.b e) "play")]
+    (when (run-part! p inputs/FRAME world/BEGIN world/FAST)
+      (inputs/give! (cells p) input)
+      (when (and (base/there? play) (= (base/root-kind play) k/FUNCTION) (= (tree/kid-count (.tree play) (tree/kid (.tree play) (base/root play) 0)) 0))
+        (let [t (time/Instant::now)]
+          (run-part! p (.id play) world/MAIN world/FAST)
+          (set! (.time p) (/ (cast f64 (time/Duration::as-nanos (time/Instant::elapsed t))) 1000.0)))
+        0)))
+  (do))
+
+(defn forget! [(p (ptr Program)) (n i64)] (-> void)
+  (let [(mut kept) (ArrayList::new [(ptr Saved)] (malloc-allocator)) (mut inputs) (ArrayList::new [Input] (malloc-allocator))]
+    (for [i (range 0 (len (.past p)))]
+      (if (< i n) (state/free-saved! (get (.past p) i)) (do (push! (mut kept) (get (.past p) i)) (push! (mut inputs) (get (.inputs p) i)))))
+    (free! (field p past)) (free! (field p inputs))
+    (set! (.past p) kept) (set! (.inputs p) inputs)
+    (let [(mut left) (ArrayList::new [Mark] (malloc-allocator))]
+      (for [m (.marks p)] (when (>= (.frame m) n) (let [(mut x) m] (set! (.frame x) (- (.frame m) n)) (push! (mut left) x))))
+      (free! (field p marks)) (set! (.marks p) left))
+    (set! (.at p) (- (.at p) n))))
+
+;;; ---- what went to another state ------------------------------------------------------------------
+
+(const MARKED 4096)        ; of a collection with more rows than this nothing is marked
+
+;;; Whether a thing is one of several things because of its kind, and where the first of them is among its
+;;; leaves; -1 if not.
+(defn tracked-leaf [(s (ptr Schema))] (-> i64)
+  (block :at (for [f (.forms s)] (when (.tracked f) (return-from :at (get (.leaves f) 0)))) -1))
+(defn tracked-in [(s (ptr Schema))] (-> u64)
+  (block :at (for [f (.forms s)] (when (.tracked f) (return-from :at (.of f)))) (: 0 u64)))
+(defn leaf-at [(h (ptr Home)) (leaf i64) (row i64)] (-> u64)
+  (let [spot (get (.spots h) leaf)] (state/read-leaf (.type spot) (+ (.base spot) (* row (.stride spot))))))
+
+;;; Compares what is with what was before frame `n`, and has the marks of that frame say it.
+(defn mark! [(p (ptr Program)) (n i64)] (-> void)
+  (let [before (get (.past p) n) (mut new) (ArrayList::new [Mark] (malloc-allocator))]
+    (for [i (range 0 (len (.all before)))]
+      (let [one (elem (field before all) i) q (base/find-id (.b (.e p)) (.part one))]
+        (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.begun (world/home-of q)) (.begun (.home one))))))
+          (let [h (world/home-of q) s (schema-of h) leaf (tracked-leaf s)]
+            (when (and (>= leaf 0) (and (state/begun? h) (<= (state/rows-in h) MARKED)))
+              (let [(mut old) (state/as-home one) was (state/rows-in (mut old))]
+                (for [row (range 0 (state/rows-in h))]
+                  (when (and (< row was) (and (state/alive? h row) (or (= (.header h) 0) (= (state/generation h row) (state/generation (mut old) row)))))
+                    (let [now (leaf-at h leaf row)] (when (!= now (leaf-at (mut old) leaf row)) (push! (mut new) (Mark :frame n :part (.id q) :row row :tracked (tracked-in s) :to (cast i64 now)))))))
+                (free! (mut (.spots old)))))))))
+    ; in their place among the others, instead of what was said of this frame before
+    (let [(mut all) (ArrayList::new [Mark] (malloc-allocator)) (mut put) false]
+      (if (or (= (len (.marks p)) 0) (< (.frame (get (.marks p) (- (len (.marks p)) 1))) n)) (for [m new] (push! (field p marks) m))
+          (do
+            (for [m (.marks p)]
+              (when (and (not put) (>= (.frame m) n)) (set! put true) (for [x new] (push! (mut all) x)))
+              (when (!= (.frame m) n) (push! (mut all) m)))
+            (free! (field p marks))
+            (set! (.marks p) all)
+            (do))))
+    (free! (mut new)))
+  (do))
+
+;;; Does the next of the frames that are known again, with what was done in it then; false if
+;;; there is none, or the program stopped.
+(defn replay! [(p (ptr Program))] (-> bool)
+  (if (or (.any (.stop p)) (>= (.at p) (len (.past p)))) false
+      (let [i (.at p)]
+        (follow! p)
+        (let [s (save p)] (state/free-saved! (get (.past p) i)) (set! (field p past) i s))
+        (set! (.at p) (+ i 1))
+        (play! p (get (.inputs p) i))
+        (mark! p i)
+        (not (.any (.stop p))))))
+
+;;; After an edit: a program that had stopped does the frame it stopped in again.
+(defn again! [(p (ptr Program))] (-> void)
+  (when (.any (.stop p))
+    (set! (.any (.stop p)) false)
+    (follow! p)
+    (when (> (.at p) 0)
+      (bring-back! p (get (.past p) (- (.at p) 1)))
+      (play! p (get (.inputs p) (- (.at p) 1)))
+      (mark! p (- (.at p) 1)))))
+
+;;; Goes to just after frame `n` of those that are known, as the program is now: from the
+;;; state before frame `from` on, with the inputs there were. If `from` is `n`, that is only
+;;; the frame itself; from the first one, all that has been is done again.
+(defn go-to! [(p (ptr Program)) (from i64) (n i64)] (-> void)
+  (set! (.any (.stop p)) false)
+  (follow! p)
+  (bring-back! p (get (.past p) from))
+  (let [(mut i) from]
+    (while (and (<= i n) (not (.any (.stop p))))
+      (when (> i from) (let [s (save p)] (state/free-saved! (get (.past p) i)) (set! (field p past) i s)))
+      (play! p (get (.inputs p) i))
+      (mark! p i)
+      (set! i (+ i 1)))
+    (set! (.at p) i)))
+
+;;; Begins the program from nothing.
+(defn restart! [(p (ptr Program))] (-> void)
+  (for [s (.past p)] (state/free-saved! s))
+  (clear! (field p past)) (clear! (field p inputs)) (clear! (field p marks))
+  (set! (.at p) 0)
+  (set! (.any (.stop p)) false)
+  (for [q (.parts (.b (.e p)))]
+    (when (and (held? q) (!= (world/home-of q) (world/no-home)))
+      (let [h (world/home-of q)]
+        (when (!= (.header h) 0) (run/emptied (cast (ptr i64) (.header h)) (cast (ptr u32) (.generations h))))
+        (store! (cast (ptr u8) (.begun h)) (: 0 u8)))))
+  (follow! p))
+
+;;; ---- watching ------------------------------------------------------------------------------------
+
+(const WATCHER 8)          ; the mailbox of the process that does it
+(const WATCH-TIME 1000)
+
+;;; Has every part that is watched be seen at work: in the last frame there was, done again by
+;;; a process with a state of its own, or, if a part does nothing there, in a test that enters it.
+(defn watch! [(p (ptr Program))] (-> void)
+  (let [e (.e p) play (base/find-name (.b e) "play")]
+    (for [q (.parts (.b e))]
+      (when (engine/watched? e q)
+        (let [at (engine/room-for! e q)] (libc/memset (cast (ptr i8) at) (: 0 i32) (* (tree/size (.tree q)) 8 world/WATCHED)) (do))))
+    (when (and (> (.at p) 0) (and (base/there? play) (= (base/root-kind play) k/FUNCTION)))
+      (let [slot (world/slot! (.w e) (.id play) world/MAIN) frame (world/slot! (.w e) inputs/FRAME world/BEGIN)]
+        (engine/ready! e slot world/PLAIN)
+        (engine/ready! e frame world/PLAIN)
+        (begins-ready! e)
+        (give-frame! p (- (.at p) 1))
+        (store! (run/box-word* (.w e) WATCHER run/FROM) frame)
+        (watcher! e slot run/TAKE-UP-FRAME)))
+    (for [q (.parts (.b e))]
+      (when (and (engine/watched? e q) (not (.gone q)))
+        (when (= (times e q) 0)
+          (block :found
+            (for [t (.parts (.b e))]
+              (when (and (= (base/root-kind t) k/TEST) (not (.gone t)))
+                (let [o (engine/outcome-of e (.id t))]
+                  (when (or (= (.id t) (.id q)) (block :in (for [s (.entered o)] (when (= (.part (get (.named (.w e)) s)) (.id q)) (return-from :in true))) false))
+                    (let [slot (world/slot! (.w e) (.id t) world/MAIN)]
+                      (engine/ready! e slot world/PLAIN)
+                      (begins-ready! e)
+                      (store! (cast (ptr i64) (+ (.at (.w e)) world/SAVED)) 0)
+                      (watcher! e slot run/TAKE-UP)
+                      (return-from :found 0))))))
+            0)))))
+  (do))
+(defn begins-ready! [(e (ptr Engine))] (-> void)
+  (for [q (.parts (.b e))] (when (held? q) (engine/ready! e (world/slot! (.w e) (.id q) world/BEGIN) world/PLAIN))))
+(defn watcher! [(e (ptr Engine)) (slot i64) (todo i64)] (-> void)
+  (store! (run/box-word* (.w e) WATCHER run/SLOT) slot)
+  (store! (run/box-word* (.w e) WATCHER run/HOW) world/PLAIN)
+  (run/tell! (.q e) WATCHER todo)
+  (when (= (run/wait! (.q e) WATCHER WATCH-TIME) run/LATE) (run/end! (.q e) WATCHER))
+  (do))
+
+;;; Lays out what frame `n` began with, and then its input, for a process to take up.
+(defn give-frame! [(p (ptr Program)) (n i64)] (-> void)
+  (let [e (.e p) (mut at) (+ (.at (.w e)) world/SAVED) s (get (.past p) n)]
+    (for [i (range 0 (len (.all s)))]
+      (let [one (elem (field s all) i) q (base/find-id (.b e) (.part one))]
+        ; only what is where it was: the rest begins anew
+        (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.begun (world/home-of q)) (.begun (.home one))))))
+          (let [(mut from) (cast i64 (.at (.bytes one))) (mut pieces) (ArrayList::new [world/Piece] (malloc-allocator))]
+            (state/kept-pieces! one (mut pieces))
+            (for [x pieces]
+              (store! (cast (ptr i64) at) (.at x))
+              (store! (cast (ptr i64) (+ at 8)) (.size x))
+              (libc/memcpy (cast (ptr i8) (+ at 16)) (cast (ptr i8) from) (.size x))
+              (set! from (+ from (.size x)))
+              (set! at (+ at 16 (& (+ (.size x) 7) -8))))
+            (free! (mut pieces))))))
+    (store! (cast (ptr i64) at) 0)
+    (set! at (+ at 8))
+    (let [(mut l) (inputs/writes (cells p) (get (.inputs p) n))]
+      (for [x l]
+        (store! (cast (ptr i64) at) (.at x))
+        (store! (cast (ptr i64) (+ at 8)) (ty/leaf-size (.type x)))
+        (state/write-leaf! (.type x) (+ at 16) (.v x))
+        (set! at (+ at 24)))
+      (free! (mut l)))
+    (store! (cast (ptr i64) at) 0)))
+
+;;; How often node `i` of a watched part was come to, and leaf `n` of what it was the last time.
+(defn seen [(e (ptr Engine)) (p (ptr Part)) (i i64) (n i64)] (-> i64)
+  (match (get (.rooms e) (.id p))
+    (Some [r] (if (or (= (.at r) 0) (>= i (.nodes r))) 0 (load (cast (ptr i64) (+ (.at r) (* (+ (* i world/WATCHED) n) 8))))))
+    (None [] 0)))
+;;; How often anything in a part was come to.
+(defn times [(e (ptr Engine)) (p (ptr Part))] (-> i64)
+  (let [(mut most) 0] (for [i (range 0 (tree/size (.tree p)))] (let [n (seen e p i 0)] (when (> n most) (set! most n)))) most))

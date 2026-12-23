@@ -1,0 +1,331 @@
+;;; Trees: what is in a part.
+;;;
+;;; A tree is built once, from the leaves up, and never changed afterwards: an edit makes
+;;; another. Its nodes are numbered in the order they were built, children before parents.
+;;; Every node also has an identity, `uid`, which edits carry over, so that a cursor, a watched
+;;; value or a reference still finds it. Below MEMBERS they are those of a part's members (a
+;;; shape's fields, a machine's states), which are saved with it and which other parts refer to.
+(module parts.tree)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.iter" :use [Range])
+(import "parts.kinds" :as k)
+(import "coil.primitive" :as primitive)
+
+(const NONE -1)
+(const MEMBERS 1000)
+
+(defstruct Node
+  [(kind i64)
+   (uid i64)
+   (parent i64)
+   (name String)      ; of a binder, a reference as it was written, text, a word
+   (part u64)         ; what a reference is to: a part, 0 for something in this tree
+   (member i64)       ; and which member of it, or which node here (its uid); -1 while not known
+   (num f64)
+   (whole i64)        ; a whole number; which operator
+   (from i64)         ; of a node that a kind made: the uid of what it was at in the part; -1 of others
+   (kids-at i64)
+   (kids i64)])
+
+;;; `forms` is how often forms had changed when what is in it was put in them.
+(defstruct Tree [(nodes (ArrayList Node)) (kids (ArrayList i64)) (root i64) (next-uid i64) (forms i64)])
+
+(defn blank [(kind i64)] (-> Node)
+  (Node :kind kind :uid -1 :parent NONE :name "" :part 0 :member -1 :num 0.0 :whole 0 :from -1 :kids-at 0 :kids 0))
+
+(defn new-tree [] (-> (ptr Tree))
+  (alloc/box! (malloc-allocator) Tree
+    (Tree :nodes (ArrayList::new [Node] (malloc-allocator)) :kids (ArrayList::new [i64] (malloc-allocator)) :root NONE :next-uid MEMBERS :forms (k/changes))))
+
+;;; Another tree that is the same.
+(defn same-tree [(t (ptr Tree))] (-> (ptr Tree))
+  (let [n (new-tree)]
+    (for [x (.nodes t)] (push! (field n nodes) x))
+    (for [x (.kids t)] (push! (field n kids) x))
+    (set! (.root n) (.root t)) (set! (.next-uid n) (.next-uid t)) (set! (.forms n) (.forms t))
+    n))
+(defn free-tree! [(t (ptr Tree))] (-> void)
+  (free! (field t nodes))
+  (free! (field t kids))
+  (alloc/destroy (malloc-allocator) t))
+
+;;; A node where it lies, to be changed while the tree is being made.
+(defn live [(t (ptr Tree)) (i i64)] (-> (ptr Node)) (elem (field t nodes) i))
+(defn node [(t (ptr Tree)) (i i64)] (-> Node) (get (.nodes t) i))
+(defn kind-of [(t (ptr Tree)) (i i64)] (-> i64) (.kind (get (.nodes t) i)))
+(defn size [(t (ptr Tree))] (-> i64) (len (.nodes t)))
+(defn kid-count [(t (ptr Tree)) (i i64)] (-> i64) (.kids (get (.nodes t) i)))
+(defn kid [(t (ptr Tree)) (i i64) (n i64)] (-> i64)
+  (let [x (get (.nodes t) i)]
+    (when (or (< n 0) (>= n (.kids x))) (panic "a `{}` has no child {}" (k/kind-name (.kind x)) n))
+    (get (.kids t) (+ (.kids-at x) n))))
+(defn parent [(t (ptr Tree)) (i i64)] (-> i64) (.parent (get (.nodes t) i)))
+
+;;; Which child of its parent a node is.
+(defn place-in-parent [(t (ptr Tree)) (i i64)] (-> i64)
+  (let [p (parent t i)]
+    (block :found
+      (when (= p NONE) (return-from :found -1))
+      (for [n (range 0 (kid-count t p))] (when (= (kid t p n) i) (return-from :found n)))
+      (panic "a node is not among its parent's children"))))
+
+(defn fresh-uid! [(t (ptr Tree))] (-> i64)
+  (let [u (.next-uid t)]
+    (set! (.next-uid t) (+ u 1))
+    u))
+
+;;; Adds a node with these children, made before it. One without a uid is given one.
+(defn add! [(t (ptr Tree)) (what Node) (kids (slice i64))] (-> i64)
+  (let [(mut n) what
+        at (len (.nodes t))]
+    (if (< (.uid n) 0) (set! (.uid n) (fresh-uid! t))
+        (when (>= (.uid n) (.next-uid t)) (set! (.next-uid t) (+ (.uid n) 1))))
+    (set! (.kids-at n) (len (.kids t)))
+    (set! (.kids n) (len kids))
+    (set! (.parent n) NONE)
+    (for [c kids]
+      (push! (field t kids) c)
+      (set! (.parent (live t c)) at))
+    (push! (field t nodes) n)
+    at))
+
+(defn leaf! [(t (ptr Tree)) (kind i64)] (-> i64) (add! t (blank kind) []))
+
+;;; The node with this uid, or NONE.
+(defn find-uid [(t (ptr Tree)) (uid i64)] (-> i64)
+  (block :found
+    (for [i (range 0 (size t))] (when (= (.uid (get (.nodes t) i)) uid) (return-from :found i)))
+    NONE))
+
+;;; Copies node `i` of `from`, and what is in it, into `t`. `keep` says whether it stays the
+;;; same nodes, or are new ones: references within what is copied go to the copies.
+(defn copy! [(t (ptr Tree)) (from (ptr Tree)) (i i64) (keep bool)] (-> i64)
+  (if keep
+      (copy-as-is! t from i)
+      (let [(mut old) (ArrayList::new [i64] (malloc-allocator))
+            first (size t)
+            at (copy-anew! t from i (mut old))]
+        (for [j (range first (size t))]
+          (let [n (get (.nodes t) j)]
+            (when (and (= (.part n) 0) (>= (.member n) 0))
+              (for [o (range 0 (len old))]
+                (when (= (get old o) (.member n)) (set! (.member (live t j)) (.uid (get (.nodes t) (+ first o)))))))))
+        (free! (mut old))
+        at)))
+
+(defn copy-as-is! [(t (ptr Tree)) (from (ptr Tree)) (i i64)] (-> i64)
+  (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
+    (for [n (range 0 (kid-count from i))] (push! (mut kids) (copy-as-is! t from (kid from i n))))
+    (let [r (add! t (node from i) (slice kids))]
+      (free! (mut kids))
+      r)))
+
+(defn copy-anew! [(t (ptr Tree)) (from (ptr Tree)) (i i64) (old (ptr (ArrayList i64)))] (-> i64)
+  (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
+    (for [n (range 0 (kid-count from i))] (push! (mut kids) (copy-anew! t from (kid from i n) (mut old))))
+    (let [(mut n) (node from i)]
+      (push! (mut old) (.uid n))
+      (set! (.uid n) -1)
+      (let [r (add! t n (slice kids))]
+        (free! (mut kids))
+        r))))
+
+;;; ---- forms that change ------------------------------------------------------------------
+
+;;; Whether anything in the tree is of a form that holds something else since.
+(defn outdated? [(t (ptr Tree))] (-> bool)
+  (and (< (.forms t) (k/changes))
+       (block :found
+         (for [n (.nodes t)] (let [w (k/was-at (.kind n) (.forms t)) now (k/kind (.kind n))] (when (or (= (len (.name now)) 0) (or (!= (.atom w) (.atom now)) (!= (.slots w) (.slots now)))) (return-from :found true))))
+         false)))
+
+;;; Whether everything in forms that parts define is where one of its form can be.
+(defn in-place? [(t (ptr Tree))] (-> bool)
+  (block :all
+    (unless (k/part-kind? (kind-of t (.root t))) (return-from :all false))
+    (for [i (range 0 (size t))]
+      (let [n (node t i)]
+        (unless (k/built-in? (.kind n))
+          (for [c (range 0 (.kids n))]
+            (let [slot (k/slot-at (.kind n) c) x (kind-of t (kid t i c))]
+              (unless (or (= x k/HOLE) (can-be? x slot)) (return-from :all false)))))))
+    true))
+
+;;; What a tree is in the forms there are now: another tree, whose nodes are the same ones. None
+;;; if something that is in it has no place any more.
+(defn fitted [(t (ptr Tree))] (-> (Option (ptr Tree)))
+  (let [new (new-tree) (mut lost) false]
+    (set! (.next-uid new) (.next-uid t))
+    (let [root (fit! new t (.root t) (mut lost))]
+      (if lost (do (free-tree! new) (None))
+          (do (set! (.root new) root) (number-members! new) (Some new))))))
+
+(defn fit! [(new (ptr Tree)) (t (ptr Tree)) (i i64) (lost (ptr bool))] (-> i64)
+  (let [(mut n) (node t i) was (k/was-at (.kind n) (.forms t)) now (k/kind (.kind n)) (mut kids) (ArrayList::new [i64] (malloc-allocator))]
+    (when (= (len (.name now)) 0) (store! lost true))
+    (if (= (.slots was) (.slots now))
+        (for [c (range 0 (.kids n))] (push! (mut kids) (fit! new t (kid t i c) lost)))
+        (rearrange! new t i (k/slots-of (.slots was)) (k/slots-of (.slots now)) (mut kids) lost))
+    (when (!= (.atom was) (.atom now)) (set! n (renamed n (.atom was) (.atom now) lost)))
+    (let [at (add! new n (slice kids))] (free! (mut kids)) at)))
+
+;;; A node whose form has another sort of atom: a name stays a name, whatever it is one of.
+(defn renamed [(n Node) (was u8) (now u8) (lost (ptr bool))] (-> Node)
+  (let [(mut m) n counts (or (= was #\w) (= was #\n)) said (cond (= was #\-) false (= was #\w) (!= (.whole n) UNSAID) (= was #\n) (!= (.num n) 0.0) (= was #\t) (and (!= (.whole n) UNSAID) (> (len (.name n)) 0)) :else (!= (.name n) "?"))]
+    (when (and said (or counts (or (= now #\-) (or (= now #\w) (= now #\n))))) (store! lost true))
+    (set! (.part m) 0) (set! (.member m) -1) (set! (.num m) 0.0)
+    (set! (.whole m) (if (and (not said) (or (= now #\w) (= now #\t))) UNSAID 0))
+    (set! (.name m) (cond (or (= now #\-) (= now #\w)) "" said (.name n) (= now #\t) "" :else "?"))
+    m))
+
+;;; Puts what was in the slots of a node where it goes now: in the first slot that is written the
+;;; same, or else in the one at the same place, if it can be there.
+(defn rearrange! [(new (ptr Tree)) (t (ptr Tree)) (i i64) (was (ArrayList k/Slot)) (now (ArrayList k/Slot)) (kids (ptr (ArrayList i64))) (lost (ptr bool))] (-> void)
+  (let [(mut takes) (ArrayList::new [i64] (malloc-allocator)) (mut taken) (ArrayList::new [bool] (malloc-allocator)) count (kid-count t i)]
+    (for [_ was] (push! (mut taken) false))
+    (for [s now]
+      (let [(mut from) -1]
+        (for [j (range 0 (len was))] (when (and (< from 0) (and (not (get taken j)) (= (.what (get was j)) (.what s)))) (set! from j)))
+        (when (>= from 0) (set! (mut taken) from true))
+        (push! (mut takes) from)))
+    (for [j (range 0 (len now))]
+      (when (and (< (get takes j) 0) (and (< j (len was)) (not (get taken j))))
+        (when (block :all (for [c (kids-from was j count)] (unless (can-be? (kind-of t (kid t i c)) (.what (get now j))) (return-from :all false))) true)
+          (set! (mut taken) j true) (set! (mut takes) j j))))
+    ; what no slot takes must be nothing
+    (for [j (range 0 (len was))]
+      (unless (get taken j) (for [c (kids-from was j count)] (unless (blank? t (kid t i c)) (store! lost true)))))
+    (for [j (range 0 (len now))]
+      (let [s (get now j) from (get takes j) (mut some) 0]
+        (when (>= from 0)
+          (for [c (kids-from was from count)]
+            (let [x (kid t i c)]
+              (unless (and (or (.many s) (.maybe s)) (blank? t x)) (push! kids (fit! new t x lost)) (set! some (+ some 1))))))
+        (when (and (not (.many s)) (> some 1)) (store! lost true))
+        (when (and (= some 0) (and (not (.many s)) (not (.maybe s)))) (push! kids (nothing! new (.what s))))))
+    (free! (mut takes)) (free! (mut taken)))
+  (do))
+;;; The children that are in slot `j` of a node with so many.
+(defn kids-from [(slots (ArrayList k/Slot)) (j i64) (count i64)] (-> Range)
+  (let [s (get slots j)] (range (if (< j count) j count) (if (.many s) (if (< j count) count j) (if (< j count) (+ j 1) count)))))
+(defn can-be? [(kind i64) (slot String)] (-> bool)
+  (if (starts-with? slot "k:") (k/stands-for? kind (sub slot 2 (len slot)))
+      (or (= kind k/HOLE) (k/built-in? kind))))
+;;; Whether nothing is said yet in all of a node.
+(defn blank? [(t (ptr Tree)) (i i64)] (-> bool)
+  (let [n (node t i)]
+    (or (= (.kind n) k/HOLE)
+        (and (= (.kids n) 0) (k/can-be-empty? (.kind n)))
+        (and (not (k/built-in? (.kind n))) (or (= (.atom (k/kind (.kind n))) #\-) (unsaid? n))
+             (block :all (for [c (range 0 (.kids n))] (unless (blank? t (kid t i c)) (return-from :all false))) true)))))
+;;; What is in a slot before anything is: a hole, or a form with nothing said in it.
+(defn nothing! [(t (ptr Tree)) (slot String)] (-> i64)
+  (let [kind (if (starts-with? slot "k:") (k/kind-named (sub slot 2 (len slot))) -1)]
+    (if (< kind 0) (leaf! t k/HOLE)
+        (let [(mut n) (blank kind) (mut kids) (ArrayList::new [i64] (malloc-allocator)) a (.atom (k/kind kind))]
+          (cond (= a #\-) (do) (or (= a #\w) (= a #\t)) (set! (.whole n) UNSAID) :else (set! (.name n) "?"))
+          (for [s (k/slots-of (.slots (k/kind kind)))] (unless (or (.many s) (.maybe s)) (push! (mut kids) (nothing! t (.what s)))))
+          (let [at (add! t n (slice kids))] (free! (mut kids)) at)))))
+
+;;; ---- what is in scope -----------------------------------------------------------------
+
+;;; The binders that can be named at node `i`, the nearest first: their places in the tree.
+(defn in-scope! [(t (ptr Tree)) (i i64) (out (ptr (ArrayList i64)))] (-> void)
+  (let [(mut at) i
+        (mut up) (parent t i)]
+    (while (!= up NONE)
+      (let [c (place-in-parent t at)]
+        (for [r (k/rules-of (kind-of t up))]
+          (when (or (= c (.from r)) (and (.on r) (> c (.from r)))) (shown! t up c r (mut out)))))
+      (set! at up)
+      (set! up (parent t up)))))
+
+(defn shown! [(t (ptr Tree)) (up i64) (c i64) (r k/Rule) (out (ptr (ArrayList i64)))] (-> void)
+  (when (< (.of r) (kid-count t up))
+    (case (.what r)
+      #\@ (push! out up)
+      #\= (push! out (kid t up (.of r)))
+      #\* (all-kids! t (kid t up (.of r)) out)
+      #\~ (names-in! t (kid t up (.of r)) out)
+      #\< (if (< (.of r) 0) (earlier! t up c out) (let [g (kid t up (.of r))] (earlier! t g (kid-count t g) out)))
+      (panic "nothing is shown by this")))
+  (do))
+
+(defn all-kids! [(t (ptr Tree)) (of i64) (out (ptr (ArrayList i64)))] (-> void)
+  (for [n (range 0 (kid-count t of))] (push! (mut out) (kid t of n))))
+
+(defn earlier! [(t (ptr Tree)) (up i64) (before i64) (out (ptr (ArrayList i64)))] (-> void)
+  (for [back (range 0 before)]
+    (let [c (kid t up (- (- before back) 1))]
+      (when (k/names? (kind-of t c)) (push! (mut out) c)))))
+
+(defn names-in! [(t (ptr Tree)) (i i64) (out (ptr (ArrayList i64)))] (-> void)
+  (when (= (kind-of t i) k/AS) (push! (mut out) i))
+  (for [n (range 0 (kid-count t i))] (names-in! t (kid t i n) (mut out))))
+
+;;; Has each reference in the tree that is only a name so far find what it is, if that is
+;;; something in scope here.
+(defn resolve-here! [(t (ptr Tree))] (-> void)
+  (let [(mut scope) (ArrayList::new [i64] (malloc-allocator))]
+    (for [i (range 0 (size t))]
+      (let [n (node t i)]
+        (when (and (= (.kind n) k/REF) (= (.part n) 0) (< (.member n) 0))
+          (clear! (mut scope))
+          (in-scope! t i (mut scope))
+          (block :found
+            (for [b scope]
+              (when (= (.name (node t b)) (.name n))
+                (set! (.member (live t i)) (.uid (node t b)))
+                (return-from :found 0)))
+            0))))
+    (free! (mut scope))))
+
+;;; Gives each member (a field, a variant, a state, an event) that has no number of its own
+;;; yet the next one. To be done before references to it are resolved.
+(defn number-members! [(t (ptr Tree))] (-> void)
+  (let [(mut most) 0]
+    (for [n (.nodes t)] (when (and (member? (.kind n)) (< (.uid n) MEMBERS)) (when (> (.uid n) most) (set! most (.uid n)))))
+    (for [i (range 0 (size t))]
+      (when (and (member? (kind-of t i)) (>= (.uid (node t i)) MEMBERS))
+        (set! most (+ most 1))
+        (when (>= most MEMBERS) (panic "a part has more than {} members" (- MEMBERS 1)))
+        (set! (.uid (live t i)) most))))
+  (do))
+(defn member? [(kind i64)] (-> bool) (k/member? kind))
+
+;;; A number for what a tree says: the same for trees that say the same. Names of binders and
+;;; of what references are to are not in it, but what a tree gives a name to is by place.
+;;; Whether what a node names, says or counts is still to be filled in: `?` in its text.
+(const UNSAID -1)
+(defn unsaid? [(n Node)] (-> bool)
+  (case (.atom (k/kind (.kind n))) #\t (= (.whole n) UNSAID) #\w (and (!= (.kind n) k/INT) (= (.whole n) UNSAID)) (= (.name n) "?")))
+
+(defn digest [(t (ptr Tree)) (i i64)] (-> u64)
+  (let [n (node t i)
+        (mut h) (mix 0xcbf29ce484222325 (cast u64 (.kind n)))]
+    (case (.atom (k/kind (.kind n)))
+      #\n (set! h (mix h (bits-of (.num n))))
+      #\w (set! h (mix h (cast u64 (.whole n))))
+      #\o (set! h (mix h (cast u64 (.whole n))))
+      #\t (set! h (mix-text (mix h (cast u64 (.whole n))) (.name n)))
+      #\q (set! h (mix-text h (.name n)))
+      0)
+    (when (= (.atom (k/kind (.kind n))) #\r)
+      (set! h (mix h (.part n)))
+      (if (and (= (.part n) 0) (>= (.member n) 0))
+          (set! h (mix h (cast u64 (find-uid t (.member n)))))
+          (set! h (mix h (cast u64 (.member n)))))
+      (when (and (= (.part n) 0) (< (.member n) 0)) (set! h (mix-text h (.name n)))))
+    (when (and (k/binder? (.kind n)) (< (.uid n) MEMBERS)) (set! h (mix h (cast u64 (.uid n)))))
+    (for [c (range 0 (.kids n))] (set! h (mix h (digest t (kid t i c)))))
+    (mix h (cast u64 (.kids n)))))
+
+(defn mix [(h u64) (x u64)] (-> u64)
+  (let [y (primitive/imul (^ h x) (: 0x9E3779B97F4A7C15 u64))]
+    (primitive/imul (^ y (>> y 29)) (: 0xBF58476D1CE4E5B9 u64))))
+(defn mix-text [(h u64) (s String)] (-> u64)
+  (let [(mut x) (mix h (cast u64 (len s)))]
+    (for [b (bytes s)] (set! x (mix x (cast u64 b))))
+    x))
+(defn bits-of [(x f64)] (-> u64) (let [(mut y) x] (load (cast (ptr u64) (mut y)))))

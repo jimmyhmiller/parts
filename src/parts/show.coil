@@ -1,0 +1,238 @@
+;;; Parts, outcomes and state in words, for the command line and for the editor's cards.
+(module parts.show)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.string" :use [StringBuilder format format!])
+(import "parts.base" :as base :use [Base Part])
+(import "parts.check" :as check)
+(import "parts.engine" :as engine :use [Engine])
+(import "parts.kinds" :as k)
+(import "parts.program" :as program)
+(import "parts.state" :as state :use [Schema])
+(import "parts.text" :as text)
+(import "parts.tree" :as tree)
+(import "parts.types" :as ty)
+(import "parts.world" :as world)
+
+;;; A node of a part on one line, cut short if it is long.
+(defn line [(b (ptr Base)) (p (ptr Part)) (i i64)] (-> String)
+  (if (or (< i 0) (>= i (tree/size (.tree p)))) (.name p)
+      (let [s (do (base/refresh-names! b p) (text/to-text (.tree p) i)) (mut out) (StringBuilder::new (malloc-allocator)) (mut space) false (mut n) 0]
+        (for [c (bytes s)]
+          (if (or (= c #\space) (= c #\newline)) (set! space true)
+              (when (< n 100)
+                (when space (push! (mut out) #\space) (set! space false))
+                (push! (mut out) c) (set! n (+ n 1)))))
+        (when (>= n 100) (push-str! (mut out) " …"))
+        (finish! (mut out)))))
+
+;;; ---- values ----------------------------------------------------------------------------------
+
+;;; A value in words: node `i` of a schema, its leaves in `v`.
+(defn write-value! [(b (ptr StringBuilder)) (base (ptr Base)) (s (ptr Schema)) (i i64) (v (ptr (ArrayList u64))) (of u64)] (-> void)
+  (let [f (get (.forms s) i)]
+    (cond
+      (= (.kind f) state/PLAIN-LEAF)
+        (if (= (len (.leaves f)) 0) (push-str! b "?")
+          (let [w (get v (get (.leaves f) 0))]
+            (case (.type f)
+              ty/YES-NO (push-str! b (if (= w 0) "no" "yes"))
+              ty/WORDS (let [n (cast i64 (get v (get (.leaves f) 1))) at (cast (ptr u8) w)] (push! b #\") (for [j (range 0 n)] (push! b (load (index at j)))) (push! b #\"))
+              ty/ROW (if (= w 0) (push-str! b "none") (format! b "row {}" (& w 0xffffffff)))
+              (text/write-short! b (state/as-number (.type f) w)))))
+      (= (.kind f) state/FIELDS)
+        (do (push! b #\()
+            (write-fields! b base s (field (elem (field s forms) i) kids) v (.of f))
+            (push! b #\)))
+      :else
+        (let [tag (cast i64 (get v (get (.leaves f) 0)))]
+          (if (or (< tag 0) (>= tag (len (.kids f)))) (push-str! b "?")
+              (let [one (get (.forms s) (get (.kids f) tag)) p (base/find-id base (.of f))]
+                (push-str! b (if (base/there? p) (base/member-name p (.uid one)) "?"))
+                (when (> (len (.kids one)) 0) (push! b #\space) (write-fields! b base s (field (elem (field s forms) (get (.kids f) tag)) kids) v (.of f)))))))
+    (do)))
+(defn write-fields! [(b (ptr StringBuilder)) (base (ptr Base)) (s (ptr Schema)) (kids (ptr (ArrayList i64))) (v (ptr (ArrayList u64))) (of u64)] (-> void)
+  (let [p (base/find-id base of) (mut first) true
+        ; a point is (100, 80): what is only a few numbers needs no names
+        plain (and (= (len (load kids)) 2) (block :all (for [c (load kids)] (let [f (get (.forms s) c)] (when (or (!= (.kind f) state/PLAIN-LEAF) (not (state/number? (.type f)))) (return-from :all false)))) true))]
+    (for [c kids]
+      (unless first (push-str! b (if plain ", " " ")))
+      (set! first false)
+      (when (and (base/there? p) (not plain)) (format! b "{} " (base/member-name p (.uid (get (.forms s) c)))))
+      (write-value! b base s c v of)))
+  (do))
+
+;;; What is in row `row` of a cell or a collection, now.
+(defn row-text [(b (ptr Base)) (p (ptr Part)) (row i64)] (-> String)
+  (let [h (world/home-of p) s (program/schema-of h) (mut v) (ArrayList::new [u64] (malloc-allocator)) (mut out) (StringBuilder::new (malloc-allocator))]
+    (state/read-row! h row (mut v))
+    (write-value! (mut out) b s (.root s) (mut v) 0)
+    (free! (mut v))
+    (finish! (mut out))))
+
+(defn state! [(e (ptr Engine))] (-> void)
+  (for [p (.parts (.b e))]
+    (when (and (program/held? p) (not (.library p)) (!= (world/home-of p) (world/no-home)) (state/begun? (world/home-of p)))
+      (let [h (world/home-of p)]
+        (if (= (.header h) 0) (println "{} = {}" (.name p) (row-text (.b e) p 0))
+            (let [(mut said) 0]
+              (println "{}: {} rows" (.name p) (- (state/header h 0) (state/header h 1)))
+              (for [r (range 0 (state/header h 0))]
+                (when (and (state/alive? h r) (< said 8)) (set! said (+ said 1)) (println "  {}: {}" r (row-text (.b e) p r))))))))))
+
+;;; ---- outcomes ----------------------------------------------------------------------------------
+
+;;; The leaves of an expectation that did not hold, or as much of them as there is, in words.
+(defn sides [(e (ptr Engine)) (part u64) (node i64) (leaves (ptr (ArrayList i64)))] (-> String)
+  (let [p (base/find-id (.b e) part) (mut out) (StringBuilder::new (malloc-allocator)) n (/ (len leaves) 2)]
+    (when (and (base/there? p) (> n 0) (< node (tree/size (.tree p))))
+      (let [t (get (.types (engine/check-of p)) (tree/kid (.tree p) node 0)) (mut r) (ty/reads (.b e) (fnptr-of engine/say)) s (state/schema (mut r) t)
+            (mut a) (ArrayList::new [u64] (malloc-allocator)) (mut b) (ArrayList::new [u64] (malloc-allocator))]
+        (when (= (.count s) n)
+          (for [i (range 0 n)] (push! (mut a) (cast u64 (get leaves i))) (push! (mut b) (cast u64 (get leaves (+ n i)))))
+          (write-value! (mut out) (.b e) s (.root s) (mut a) 0)
+          (push-str! (mut out) " is not ")
+          (write-value! (mut out) (.b e) s (.root s) (mut b) 0))
+        (state/free-schema! s)
+        (free! (mut (.all r))) (free! (mut a)) (free! (mut b))))
+    (finish! (mut out))))
+
+;;; The text is the caller's to free.
+(defn trouble [(e (ptr Engine)) (why i64) (part u64) (node i64) (signal i64) (leaves (ptr (ArrayList i64)))] (-> String)
+  (let [a (malloc-allocator) p (base/find-id (.b e) part)]
+    (cond (= signal -1) (text/copy "it did not come to an end")
+          (!= signal 0) (format a "it crashed ({})" (case signal 11 "bad memory, or calls without end" 10 "bad memory, or calls without end" "by signal"))
+          (not (base/there? p)) (text/copy (world/stop-text why))
+          :else
+            (let [s (cond (= why world/UNEQUAL) (sides e part node leaves)
+                          (and (= why world/SAID) (< node (tree/size (.tree p)))) (.name (tree/node (.tree p) node))
+                          :else "")
+                  w (written (.b e) p node)]
+              (format a "{}, in {}: {}" (if (> (len s) 0) s (world/stop-text why)) (.name (.part w)) (line (.b e) (.part w) (.node w)))))))
+
+;;; Where in what somebody wrote a node is. In a part that is some of the meaning of another,
+;;; it is the node of that one that it was taken from, or that the kind was at when it made it.
+(defstruct Written [(part (ptr Part)) (node i64)])
+(defn written [(b (ptr base/Base)) (p (ptr Part)) (node i64)] (-> Written)
+  (let [q (if (= (.made-by p) 0) (base/no-part) (base/find-id b (.made-by p)))]
+    (if (or (not (base/there? q)) (>= node (tree/size (.tree p)))) (Written :part p :node node)
+        (let [(mut i) node]
+          (block :found
+            (while (!= i tree/NONE)
+              (let [n (tree/node (.tree p) i) own (tree/find-uid (.tree q) (.uid n)) at (if (= own tree/NONE) (tree/find-uid (.tree q) (.from n)) own)]
+                (when (!= at tree/NONE) (return-from :found (Written :part q :node at))))
+              (set! i (tree/parent (.tree p) i)))
+            (Written :part q :node (base/root q)))))))
+(defn outcome [(e (ptr Engine)) (o (ptr engine/Outcome))] (-> String) (trouble e (.why o) (.part o) (.node o) (.signal o) (field o leaves)))
+(defn stop [(e (ptr Engine)) (s0 program/Stop)] (-> String) (let [(mut s) s0] (trouble e (.why s) (.part s) (.node s) (.signal s) (mut (.leaves s)))))
+
+;;; Outcomes are kept beside the parts, so that a test does not run again after a new start.
+(defn outcomes-file [(e (ptr Engine))] (-> String) (format (malloc-allocator) "{}/.outcomes" (.folder (.b e))))
+(const OUTCOMES 2)     ; which way of writing them this is, and of compiling
+
+(defn save-outcomes! [(e (ptr Engine))] (-> void)
+  (when (> (len (.folder (.b e))) 0)
+    (let [(mut s) (StringBuilder::new (malloc-allocator))]
+      (format! (mut s) "{}\n" OUTCOMES)
+      (for [p (.parts (.b e))]
+        (when (and (= (base/root-kind p) k/TEST) (not (.gone p)))
+          (let [o (engine/outcome-of e (.id p))]
+            (when (engine/passed? o)
+              (format! (mut s) "{:016x}" (.id p))
+              (for [i (range 0 (len (.entered o)))]
+                (let [slot (get (.named (.w e)) (get (.entered o) i))] (format! (mut s) " {:016x} {} {:016x}" (.part slot) (.which slot) (get (.keys o) i))))
+              (push-str! (mut s) "\n")))))
+      (match (fs/write-file (malloc-allocator) (outcomes-file e) (as-str s)) (Ok [_] 0) (Err [_] (panic "{} cannot be written" (outcomes-file e))))
+      (free! (mut s))))
+  (do))
+
+;;; Reads them again. A key that is not what a function's is now means only that the test runs.
+(defn load-outcomes! [(e (ptr Engine))] (-> void)
+  (match (base/read-file (outcomes-file e))
+    (None [] (do))
+    (Some [s]
+      (let [(mut first) true]
+        (block :all
+          (for [l (split s "\n")]
+            (if first (do (set! first false) (when (!= l (format (malloc-allocator) "{}" OUTCOMES)) (return-from :all 0)))
+              (when (> (len l) 0)
+                (let [(mut w) (ArrayList::new [String] (malloc-allocator))]
+                  (for [x (split l " ")] (push! (mut w) x))
+                  (let [p (base/find-id (.b e) (base/from-hex (get w 0)))]
+                    (when (and (base/there? p) (= (base/root-kind p) k/TEST) (= (% (len w) 3) 1))
+                      (let [o (engine/outcome-of e (.id p))]
+                        (set! (.known o) true) (set! (.why o) world/FINE)
+                        (for [i (range 0 (/ (len w) 3))]
+                          (let [q (base/from-hex (get w (+ 1 (* 3 i)))) which (match (parse-int (get w (+ 2 (* 3 i)))) (Some [n] n) (None [] 0))]
+                            (push! (field o entered) (world/slot! (.w e) q which))
+                            (push! (field o keys) (base/from-hex (get w (+ 3 (* 3 i))))))))))
+                  (free! (mut w))))))
+          0)
+        (do)))))
+
+;;; ---- finding -------------------------------------------------------------------------------------
+
+;;; What a part takes and gives, or what it is of, in words.
+(defn signature [(b (ptr Base)) (p (ptr Part))] (-> String)
+  (base/refresh-names! b p)
+  (let [t (.tree p) root (base/root p) (mut s) (StringBuilder::new (malloc-allocator))]
+    (case (base/root-kind p)
+      k/FUNCTION (let [ps (tree/kid t root 0)]
+                   (for [i (range 0 (tree/kid-count t ps))] (when (> i 0) (push-str! (mut s) ", ")) (push-str! (mut s) (text/to-text t (tree/kid t (tree/kid t ps i) 0))))
+                   (push-str! (mut s) " -> ")
+                   (push-str! (mut s) (text/to-text t (tree/kid t root 1))))
+      k/CELL (push-str! (mut s) (text/to-text t (tree/kid t root 0)))
+      k/COLLECTION (push-str! (mut s) (text/to-text t (tree/kid t root 0)))
+      (let [(mut n) 0]
+        (for [i (range 0 (tree/size t))]
+          (when (and (tree/member? (tree/kind-of t i)) (< n 6) (or (= (tree/parent t i) root) (and (not (k/built-in? (base/root-kind p))) (= (tree/parent t (tree/parent t i)) root))))
+            (when (> n 0) (push! (mut s) #\space)) (push-str! (mut s) (.name (tree/node t i))) (set! n (+ n 1))))))
+    (finish! (mut s))))
+(defn kind-word [(p (ptr Part))] (-> String) (let [kind (base/root-kind p)] (if (= kind k/CELL) "cell" (k/kind-name kind))))
+
+;;; How well a part answers what is looked for: 0 not at all. Every word must be somewhere in
+;;; its name, its kind, or what it takes and gives; best at the beginning of its name.
+(defn score [(b (ptr Base)) (p (ptr Part)) (words (ptr (ArrayList String)))] (-> i64)
+  (if (.gone p) 0
+    (let [(mut s) 1 sig (signature b p)]
+      (block :no
+        (for [w words]
+          (when (> (len w) 0)
+            (let [at (find-any (.name p) w)]
+              (cond (= (.name p) w) (set! s (+ s 1000))
+                    (= at 0) (set! s (+ s 100 (- 40 (if (< (len (.name p)) 40) (len (.name p)) 40))))
+                    (> at 0) (set! s (+ s 40))
+                    (= w "->") (do)
+                    (>= (find-any sig w) 0) (set! s (+ s 20))
+                    (>= (find-any (kind-word p) w) 0) (set! s (+ s 10))
+                    :else (return-from :no 0)))))
+        (if (.library p) s (+ s 5))))))
+(defn lower [(c u8)] (-> u8) (if (and (>= c #\A) (<= c #\Z)) (+ c 32) c))
+(defn find-any [(s String) (w String)] (-> i64)
+  (block :found
+    (for [i (range 0 (+ 1 (- (len s) (len w))))]
+      (when (block :same (for [j (range 0 (len w))] (when (!= (lower (get s (+ i j))) (lower (get w j))) (return-from :same false))) true) (return-from :found i)))
+    -1))
+
+(defn find! [(e (ptr Engine)) (words (ptr (ArrayList String)))] (-> i64)
+  (let [(mut said) 0 (mut best) 1000000]
+    (while (and (> best 0) (< said 40))
+      (let [(mut next) 0]
+        (for [p (.parts (.b e))]
+          (let [s (score (.b e) p words)]
+            (when (and (= s best) (> s 0)) (set! said (+ said 1)) (println "{:<10} {:<24} {}" (kind-word p) (.name p) (signature (.b e) p)))
+            (when (and (< s best) (> s next)) (set! next s))))
+        (set! best next)))
+    (if (= said 0) 1 0)))
+
+;;; Whether part `p` refers to `id`.
+(defn uses? [(p (ptr Part)) (id u64)] (-> bool)
+  (block :yes (for [n (.nodes (.tree p))] (when (= (.part n) id) (return-from :yes true))) false))
+
+(defn part! [(e (ptr Engine)) (p (ptr Part))] (-> i64)
+  (println "{}" (base/part-text (.b e) p))
+  (print "used by:")
+  (for [q (.parts (.b e))] (when (and (!= p q) (not (.gone q)) (uses? q (.id p))) (print " {}" (.name q))))
+  (println "")
+  0)

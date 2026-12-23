@@ -1,0 +1,187 @@
+;;; A program as an ordinary executable.
+;;;
+;;; What `play` does, and all it can come to, is compiled as one: functions call each other
+;;; directly and there are no slots. Stogir writes them to an object file, with the program's
+;;; texts and a table that says where everything is (parts.packed), and the system's linker puts
+;;; the player to it (src/player.coil), which run.sh compiles once.
+(module parts.export)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.libc" :as libc)
+(import "coil.string" :as str :use [format])
+(import "coil.subprocess" :as subprocess :use [Child])
+(import "native.cir" :as cir)
+(import "native-backend.a64.macho" :as macho)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.machine" :as machine)
+(import "native-backend.rt.image" :as image :use [Image])
+(import "parts.base" :as base :use [Part])
+(import "parts.emit" :as emit :use [Whole])
+(import "parts.engine" :as engine :use [Engine])
+(import "parts.inputs" :as inputs)
+(import "parts.kinds" :as k)
+(import "parts.library" :as library)
+(import "parts.packed" :as packed :use [Stored])
+(import "parts.program" :as program)
+(import "parts.show" :as show)
+(import "parts.state" :as state)
+(import "parts.tree" :as tree)
+(import "parts.types" :as ty)
+(import "parts.world" :as world)
+
+(const LEVEL 2)
+(const MACOS (<< 14 16))        ; the oldest system it runs on
+
+;;; What has state in the exported program: every cell and collection, but for those that nothing
+;;; uses yet and that are not finished; in the editor, too, the program goes on without them.
+(defn kept? [(e (ptr Engine)) (q (ptr Part))] (-> bool)
+  (and (program/held? q) (or (program/used? (.b e) q) (= (len (.problems (engine/check-of q))) 0))))
+
+;;; Where all of it is, with the leaves marked that say where a text is.
+(defn stored [(e (ptr Engine))] (-> (ArrayList Stored))
+  (let [(mut all) (ArrayList::new [Stored] (malloc-allocator))]
+    (for [q (.parts (.b e))]
+      (when (and (kept? e q) (!= (world/home-of q) (world/no-home)))
+        (let [h (world/home-of q) copy (p/cast (ptr world/Home) (box-home h))]
+          (for [f (.forms (program/schema-of h))]
+            (when (and (= (.kind f) state/PLAIN-LEAF) (and (= (.type f) ty/WORDS) (= (len (.leaves f)) 2)))
+              (let [i (get (.leaves f) 0) (mut s) (get (.spots h) i)]
+                (set! (.type s) packed/TEXT-AT)
+                (set! (field copy spots) i s))))
+          (push! (mut all) (Stored :part (.id q) :home copy)))))
+    all))
+(import "coil.alloc" :as alloc)
+(defn box-home [(h (ptr world/Home))] (-> (ptr world/Home))
+  (let [(mut spots) (ArrayList::new [world/Spot] (malloc-allocator)) (mut new) (load h)]
+    (for [s (.spots h)] (push! (mut spots) s))
+    (set! (.spots new) spots)
+    (alloc/box! (malloc-allocator) world/Home new)))
+
+;;; ---- the functions ---------------------------------------------------------------------
+
+(defstruct Due [(slot i64) (how i64)])
+(defstruct Export [(e (ptr Engine)) (whole (ptr Whole)) (im Image) (due (ArrayList Due)) (seen (HashMap i64 bool))])
+
+(defn name-of [(x (ptr Export)) (d Due)] (-> String)
+  (let [named (get (.named (.w (.e x))) (.slot d)) (mut none) (ty/reads (.b (.e x)) (fnptr-of engine/say))
+        (mut m) (engine/emitter (.e x) (p/cast (ptr cir/Func) 0) (cast (ptr ty/Reads) (mut none)) (.how d) 0 (.whole x))]
+    (emit/function-name (mut m) (.part named) (.which named) (.how d))))
+
+;;; Has a function be in the file; gives its name there.
+(defn want! [(x (ptr Export)) (slot i64) (how i64)] (-> String)
+  (let [d (Due :slot slot :how how) key (+ (* 2 slot) how)]
+    (match (get (.seen x) key) (Some [_] 0) (None [] (do (set! (field x seen) key true) (push! (field x due) d) 0)))
+    (name-of x d)))
+(defn want-part! [(x (ptr Export)) (id u64) (which i64) (how i64)] (-> String) (want! x (world/slot! (.w (.e x)) id which) how))
+
+(defn compile! [(x (ptr Export)) (d Due)] (-> void)
+  (let [e (.e x) named (get (.named (.w e)) (.slot d)) part (base/find-id (.b e) (.part named)) maker (.maker (.whole x))
+        (mut f) (cir/Func::new) fp (p/cast (ptr cir/Func) (mut f)) (mut settled) true (mut r) (ty/reads (.b e) (fnptr-of engine/say))]
+    (engine/check! e part (mut settled))
+    (let [(mut m) (engine/emitter e fp (cast (ptr ty/Reads) (mut r)) (.how d) 0 (.whole x))]
+      (set! (.rounds m) (code/tests! maker fp))
+      (engine/emit-it! (mut m) part (.which named))
+      (engine/rounds! (mut m))
+      (code/mapping! maker fp LEVEL)
+      (add! x (name-of x d) (code/compile! maker fp LEVEL))
+      (for [slot (.called m)] (want! x slot (.how d)))
+      (free! (mut (.places m))) (free! (mut (.within m))) (free! (mut (.called m))))
+    (cir/func-free! fp))
+  (do))
+
+;;; Puts a compiled function in the file, and what it calls by name.
+(defn add! [(x (ptr Export)) (name String) (made (ptr machine/Compiled))] (-> void)
+  (let [heap (malloc-allocator) self (image/symbol! (mut (.im x)) name) (mut symbols) (ArrayList::new [i64] heap) (mut ops) (ArrayList::new [i64] heap)]
+    (for [i (range 0 (len (.reloc-at made)))]
+      (let [s (get (.reloc-symbol made) i)]
+        (push! (mut symbols)
+          (cond (>= s machine/RUNTIME) (image/symbol! (mut (.im x)) (machine/routine-name (- s machine/RUNTIME)))
+                (= s 0) self
+                :else (image/symbol! (mut (.im x)) (get (.names (.whole x)) s))))
+        (push! (mut ops) (code/patched-by (get (.reloc-kind made) i)))))
+    (image/add-function! (mut (.im x)) self (slice (.code made)) (slice (.reloc-at made)) (slice symbols) (slice ops) (if (.by-line made) 64 16))
+    (free! (mut symbols)) (free! (mut ops)))
+  (do))
+
+;;; ---- the file --------------------------------------------------------------------------
+
+;;; Why there can be no file of this program; "" if there can.
+(defn hindrance [(e (ptr Engine))] (-> String)
+  (let [play (base/find-name (.b e) "play")]
+    (cond (or (not (base/there? play)) (!= (base/root-kind play) k/FUNCTION)) "there is no function `play`, which is what a program does in each frame"
+          (!= (tree/kid-count (.tree play) (tree/kid (.tree play) (base/root play) 0)) 0) "`play` has inputs, and there is nobody to give them"
+          :else "")))
+
+(defn data! [(x (ptr Export)) (name String) (bytes (slice u8))] (-> i64)
+  (image/add-data! (mut (.im x)) (image/symbol! (mut (.im x)) name) bytes 8))
+
+;;; The object file. What it can stop at is put in `stops`.
+(defn object [(e (ptr Engine)) (stops (ptr (ArrayList String)))] (-> (ArrayList u8))
+  (let [heap (malloc-allocator) (mut out) (packed/writer) w (.w e)
+        (mut x0) (Export :e e :whole (emit/whole) :im (image/create heap) :due (ArrayList::new [Due] heap) :seen (HashMap::new [i64 bool] heap))
+        x (cast (ptr Export) (mut x0)) (mut begins) (ArrayList::new [String] heap)
+        play (want-part! x (.id (base/find-name (.b e) "play")) world/MAIN world/FAST)
+        frame (want-part! x inputs/FRAME world/BEGIN world/FAST)]
+    ; first values see to it that what they read has its own, so they are of the plain kind
+    (for [q (.parts (.b e))] (when (kept? e q) (push! (mut begins) (want-part! x (.id q) world/BEGIN world/PLAIN))))
+    (let [(mut at) 0] (while (< at (len (.due x))) (compile! x (get (.due x) at)) (set! at (+ at 1))))
+    (let [(mut all) (stored e) (mut none) (ArrayList::new [i64] heap)]
+      (when (!= (len all) (len begins)) (panic "there are {} places in memory for {} first values" (len all) (len begins)))
+      (packed/put! (mut out) (cast i64 packed/MAGIC))
+      (packed/put-address! (mut out) "parts_texts") (packed/put! (mut out) (.texts-end w))
+      (packed/put-address! (mut out) "parts_words")
+      (packed/put-address! (mut out) play)
+      (packed/put-address! (mut out) frame)
+      (packed/put! (mut out) (len begins))
+      (for [i (range 0 (len begins))] (packed/put-address! (mut out) (get begins i)) (packed/put! (mut out) (.begun (.home (get all i)))))
+      (packed/put! (mut out) (len (.stops (.whole x))))
+      (for [s (.stops (.whole x))]
+        (let [says (show/trouble e (.why s) (.part s) (.node s) 0 (mut none))]
+          (packed/put! (mut out) (.why s)) (packed/put! (mut out) (cast i64 (.part s))) (packed/put! (mut out) (.node s))
+          (packed/put-words! (mut out) says)
+          (when (= (.why s) world/UNFINISHED) (push! stops says))))
+      (packed/put! (mut out) (len all))
+      (for [s all] (packed/put-home! (mut out) s)))
+    (data! x "parts_texts" (slice::new (cast (ptr u8) (+ (.at w) world/TEXTS)) (.texts-end w)))
+    (data! x "parts_words" (cast (slice u8) (as-str (.words out))))
+    (let [at (data! x "parts_table" (slice::new (cast (ptr u8) (elem (field out row) 0)) (* 8 (len (.row out)))))]
+      (for [q (.pointers out)] (image/add-pointer! (mut (.im x)) (+ at (* 8 (.at q))) (image/symbol! (mut (.im x)) (.symbol q)))))
+    (let [(mut bindings) (ArrayList::new [i64] heap) (mut info) (zeroed image/Metadata)]
+      ; only the table is for others
+      (for [i (range 0 (len (.names (.im x))))] (push! (mut bindings) (if (or (< (get (.defined (.im x)) i) 0) (= (get (.names (.im x)) i) "parts_table")) 0 1)))
+      (set! (.bindings info) (slice bindings))
+      (set! (.min-os info) MACOS)
+      (macho/write-with (.im x) info heap))))
+
+(def FRAMEWORKS ["AppKit" "QuartzCore" "CoreGraphics" "CoreText" "CoreVideo" "ImageIO" "CoreFoundation" "Metal"])
+
+;;; Writes the program to `path`; false if that cannot be, and why has been said.
+(defn export! [(e (ptr Engine)) (path String)] (-> bool)
+  (engine/settle! e)
+  (let [a (malloc-allocator) why (hindrance e) player (format a "{}/build/player.o" (library/home-folder)) file (format a "{}.o" path)]
+    (cond
+      (> (len why) 0) (do (println "{}" why) false)
+      (= (len path) 0) (do (println "the file to write is not named") false)
+      :else
+        (let [(mut stops) (ArrayList::new [String] a) (mut bytes) (object e (mut stops))]
+          (for [s stops] (println "it will stop if it comes here: {}" s))
+          (match (fs/write-file-bytes a file (slice bytes))
+            (Err [_] (do (println "{} cannot be written" file) false))
+            (Ok [_]
+              (let [(mut args) (ArrayList::new [String] a)]
+                (for [s ["-o" path file player "-lobjc" "-Wl,-dead_strip"]] (push! (mut args) s))
+                (for [s FRAMEWORKS] (push! (mut args) "-framework") (push! (mut args) s))
+                (let [ok (link! (slice args))]
+                  (libc/unlink (str/to-cstr a file))
+                  ok))))))))
+
+(defn link! [(args (slice String))] (-> bool)
+  (let [(mut child) (zeroed Child) keep (subprocess/inherit-stdio)]
+    (match (Child::spawn (malloc-allocator) (mut child) "/usr/bin/cc" args keep keep keep)
+      (Err [w] (do (println "the linker did not start: {}" w) false))
+      (Ok [c] (match (Child::wait c)
+        (Ok [s] (match s (Exited [n] (= n 0)) (Signaled [_] false)))
+        (Err [w] (do (println "the linker did not end: {}" w) false)))))))

@@ -1,0 +1,557 @@
+;;; Cards: how a part looks on the canvas.
+;;;
+;;; What each kind of node looks like comes from `parts.looks`, as what can be typed does. Here
+;;; are only the forms that are more than words in rows: what is written as in mathematics,
+;;; tables, the steps of a pipeline, and the values that a program has in them as it runs.
+(module ui.card)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "vl.platform.display" :use [Color])
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree :use [Tree])
+(import "parts.text" :as text)
+(import "parts.types" :as ty)
+(import "parts.base" :as base :use [Part])
+(import "parts.check" :as check)
+(import "parts.engine" :as engine :use [Engine])
+(import "parts.world" :as world)
+(import "parts.state" :as state)
+(import "parts.program" :as program :use [Program])
+(import "parts.show" :as show)
+(import "parts.looks" :as looks :use [Piece Spot])
+(import "parts.edit" :as edit :use [Edit])
+(import "ui.box" :as box :use [Boxes Box])
+
+(const INK 0x23262b) (const DIM 0x7a7c80) (const KEYWORD 0x5b6470) (const TYPE 0x2f5f9e) (const LIVE 0xa2540a) (const GOOD 0x2c7a4b)
+(const WRONG 0x9b3524) (const HOLE-FILL 0xfbe3df) (const HOLE-EDGE 0xbb4a37) (const RULE 0xeeebe3) (const EDGE 0xcfcabd) (const PAPER 0xffffff)
+(const AT-FILL 0xdbe7f8) (const AT-EDGE 0x3f76c4) (const LIT 0xfff3df) (const HEAD 0xfaf8f3)
+
+; what a click does
+(const ROW-ACT 100)      ; and the number of the row
+(const TITLE 1) (const CLOSE 2) (const USERS 3) (const USES 4) (const TESTS 5) (const STORE 6)
+
+;;; What is needed to draw a card. `size` is that of formulas, less in fractions.
+(defstruct Pen [(b (ptr Boxes)) (p (ptr Part)) (g (ptr Program)) (ed (ptr Edit)) (t (ptr Tree)) (focus bool) (size f32) (title String)])
+
+(defn e-of [(c (ptr Pen))] (-> (ptr Engine)) (.e (.g c)))
+(defn words! [(c (ptr Pen)) (s String) (face i64) (size f32) (hex i64)] (-> i64) (box/write! (.b c) s face size (box/color hex)))
+(defn at? [(c (ptr Pen)) (uid i64) (atom bool)] (-> bool) (and (.focus c) (and (= (.uid (.at (.ed c))) uid) (= (.atom (.at (.ed c))) atom))))
+;;; Text made for this card, which goes when its boxes do.
+(defn own [(c (ptr Pen)) (s String)] (-> String) (box/own! (.b c) s))
+
+(defn mark-at! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [q (box/box (.b c) i)]
+    (set! (.fill q) (box/color AT-FILL)) (set! (.radius q) 3.0)))
+
+;;; The word that is being typed, with the cursor after it.
+(defn writing! [(c (ptr Pen))] (-> void)
+  (let [b (.b c) r (box/open! b box/ROW 0.0)]
+    (set! (.fill (box/box b r)) (box/color AT-FILL)) (set! (.radius (box/box b r)) 3.0)
+    (words! c (edit/word (.ed c)) box/ITALIC (.size c) INK)
+    (caret! c)
+    (box/close! b)))
+(defn caret! [(c (ptr Pen))] (-> void)
+  (let [b (.b c) s (box/space! b 1.6 (* (.size c) 0.95))] (set! (.fill (box/box b s)) (box/color AT-EDGE)) (set! (.caret b) s) (do)))
+
+;;; ---- values of the program as it runs ------------------------------------------------------------------
+
+;;; What node `uid` was the last time, in words; "" if it was not come to, or gives nothing.
+(defn live [(c (ptr Pen)) (uid i64)] (-> String)
+  (let [e (e-of c) p (.p c) i (tree/find-uid (.tree p) uid)]
+    (if (or (= i tree/NONE) (or (not (engine/watched? e p)) (= (program/seen e p i 0) 0))) ""
+        (let [t (type-at c i)]
+          (if (or (not (ty/known? t)) (= (.tag t) ty/NOTHING)) ""
+              (let [(mut r) (ty/reads (.b e) (fnptr-of engine/say)) s (state/schema (mut r) t) (mut v) (ArrayList::new [u64] (malloc-allocator)) (mut out) (StringBuilder::new (malloc-allocator))]
+                (for [j (range 0 (.count s))] (push! (mut v) (if (< (+ j 1) world/WATCHED) (cast u64 (program/seen e p i (+ j 1))) (: 0 u64))))
+                (when (<= (.count s) (- world/WATCHED 1)) (show/write-value! (mut out) (.b e) s (.root s) (mut v) 0))
+                (state/free-schema! s) (free! (mut v)) (free! (mut (.all r)))
+                (own c (finish! (mut out)))))))))
+(defn type-at [(c (ptr Pen)) (i i64)] (-> ty/Type)
+  (let [k (engine/check-of (.p c))]
+    (if (and (= (tree/kind-of (.tree (.p c)) i) k/PARAM) true)
+        (let [(mut r) (ty/reads (.b (e-of c)) (fnptr-of engine/say)) t (ty/type-at (.tree (.p c)) (tree/kid (.tree (.p c)) i 0) (mut r))] (free! (mut (.all r))) t)
+        (get (.types k) i))))
+(defn came [(c (ptr Pen)) (uid i64)] (-> i64)
+  (let [i (tree/find-uid (.tree (.p c)) uid)] (if (or (= i tree/NONE) (not (engine/watched? (e-of c) (.p c)))) -1 (program/seen (e-of c) (.p c) i 0))))
+
+;;; The value that is worth showing beside a line.
+(defn beside-line [(c (ptr Pen)) (i i64)] (-> String)
+  (let [t (.t c) n (tree/node t i)]
+    (case (.kind n)
+      k/LET (live c (.uid (tree/node t (tree/kid t i 0))))
+      k/VAR (live c (.uid (tree/node t (tree/kid t i 0))))
+      k/ALIAS (live c (.uid (tree/node t (tree/kid t i 0))))
+      k/SET (live c (.uid (tree/node t (tree/kid t i 1))))
+      k/EXPECT (live c (.uid (tree/node t (tree/kid t i 0))))
+      k/FROM (rows c (.uid n)) k/RANGE (rows c (.uid n))
+      k/WHERE (let [(mut next) (+ (tree/place-in-parent t i) 1) p (tree/parent t i)] (if (< next (tree/kid-count t p)) (rows c (.uid (tree/node t (tree/kid t p next)))) ""))
+      k/EACH (rows c (.uid n))
+      k/COUNT (live c (.uid (tree/node t (tree/parent t i)))) k/SUM (live c (.uid (tree/node t (tree/parent t i)))) k/SOME (live c (.uid (tree/node t (tree/parent t i))))
+      k/LEAST (live c (.uid (tree/node t (tree/parent t i)))) k/GREATEST (live c (.uid (tree/node t (tree/parent t i))))
+      k/PIPE "" k/HOLE "" k/DO "" k/TABLE (live c (.uid n)) k/IF (live c (.uid n))
+      (live c (.uid n)))))
+(defn rows [(c (ptr Pen)) (uid i64)] (-> String)
+  (let [n (came c uid)] (cond (< n 0) "" (= n 1) "1 row" :else (own c (format (malloc-allocator) "{} rows" n)))))
+
+;;; ---- a node ----------------------------------------------------------------------------------------------
+
+(defn problem? [(c (ptr Pen)) (uid i64)] (-> bool)
+  (block :yes
+    (for [q (.problems (engine/check-of (.p c)))] (when (and (= (.uid q) uid) (not (.gap q))) (return-from :yes true)))
+    false))
+
+(defn node! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [b (.b c) n (tree/node (.t c) i) r (box/open! b box/ROW 0.0)]
+    (set! (.uid (box/box b r)) (.uid n))
+    (inner! c i)
+    (when (problem? c (.uid n)) (set! (.fill (box/box b r)) (box/color HOLE-FILL)) (set! (.radius (box/box b r)) 3.0))
+    (when (at? c (.uid n) false)
+      (mark-at! c r)
+      (when (.writing (.ed c)) (when (!= (.kind n) k/HOLE) (box/space! b 4.0 0.0) (writing! c)))
+      (unless (.writing (.ed c)) (when (!= (.kind n) k/HOLE) (caret! c))))
+    (box/close! b)))
+
+(defn hole! [(c (ptr Pen)) (n tree/Node)] (-> void)
+  (if (and (at? c (.uid n) false) (.writing (.ed c))) (writing! c)
+      (let [b (.b c) r (box/open! b box/ROW 0.0) q (box/box b r)]
+        (box/pad! b r 6.0 0.0)
+        (set! (.fill q) (box/color HOLE-FILL)) (set! (.border q) (box/color HOLE-EDGE)) (set! (.border-width q) 1.0) (set! (.radius q) 4.0)
+        (words! c "?" box/SANS (* (.size c) 0.85) WRONG)
+        (box/close! b))))
+
+;;; The name a node gives, or goes by.
+(defn atom! [(c (ptr Pen)) (n tree/Node) (face i64) (hex i64)] (-> void)
+  (let [b (.b c)]
+    (if (at? c (.uid n) true)
+        (if (.writing (.ed c)) (writing! c)
+            (let [r (box/open! b box/ROW 0.0)] (words! c (.name n) face (.size c) hex) (mark-at! c r) (box/close! b)))
+        (let [w (words! c (.name n) face (.size c) (if (= (.name n) "?") WRONG hex)) q (box/box b w)]
+          (set! (.uid q) (.uid n)) (set! (.atom q) true)))
+    (do)))
+
+;;; A node whose name is what its atom says, whatever that is.
+(defn said-atom [(c (ptr Pen)) (n tree/Node)] (-> tree/Node)
+  (let [(mut m) n a (.atom (k/kind (.kind n)))]
+    (cond (tree/unsaid? n) (set! (.name m) "?")
+          (= a #\w) (set! (.name m) (own c (format (malloc-allocator) "{}" (.whole n))))
+          (= a #\t) (set! (.name m) (own c (format (malloc-allocator) "“{}”" (.name n))))
+          :else (do))
+    m))
+
+(defn name-color [(c (ptr Pen)) (n tree/Node)] (-> i64)
+  (if (= (.part n) 0) (if (< (.member n) 0) WRONG INK)
+      (if (< (.part n) 7) TYPE
+          (let [p (base/find-id (.b (e-of c)) (.part n))]
+            (if (or (not (base/there? p)) (.gone p)) WRONG
+                (if (base/type? (.b (e-of c)) p) TYPE INK))))))
+
+(defn sign! [(c (ptr Pen)) (s String)] (-> void) (words! c s box/SERIF (.size c) INK) (do))
+(defn keyword! [(c (ptr Pen)) (s String)] (-> void) (words! c s box/MEDIUM (* (.size c) 0.82) KEYWORD) (do))
+
+(defn inner! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [b (.b c) t (.t c) n (tree/node t i) size (.size c)]
+    (case (.kind n)
+      k/HOLE (hole! c n)
+      k/NUM (do (words! c (own c (text/to-text t i)) box/SERIF size INK) (do))
+      k/INT (do (words! c (own c (text/to-text t i)) box/SERIF size INK) (do))
+      k/TEXT (do (words! c (own c (format (malloc-allocator) "“{}”" (.name n))) box/SERIF size GOOD) (do))
+      k/REF (do (words! c (.name n) (if (= (.part n) 0) box/ITALIC box/SERIF) size (name-color c n)) (do))
+      k/YES (do (words! c "yes" box/SERIF size INK) (do))
+      k/NO (do (words! c "no" box/SERIF size INK) (do))
+      k/ANY (do (words! c "any" box/SERIF size DIM) (do))
+      k/OP (operator! c i)
+      k/CALL (do (atom! c n box/SERIF (name-color c n)) (arguments! c i 0))
+      k/MAKE (do (atom! c n box/SERIF TYPE) (arguments! c i 0))
+      k/GET (do (operand! c (tree/kid t i 0) (edit/spread? (tree/kind-of t (tree/kid t i 0)))) (sign! c ".") (atom! c n box/SERIF INK))
+      k/TABLE (table! c i)
+      k/PIPE (lines! c i 0 true)
+      k/DO (lines! c i 0 false)
+      k/STORED (stored! c n)
+      k/ROWS (examples! c i)
+      (pieces! c i))))
+
+;;; Both ways to store a collection, the one that is not chosen to be pressed.
+(defn stored! [(c (ptr Pen)) (n tree/Node)] (-> void)
+  (if (and (at? c (.uid n) true) (.writing (.ed c))) (writing! c)
+      (let [b (.b c)]
+        (for [way ["rows" "columns"]]
+          (let [r (box/open! b box/ROW 0.0) q (box/box b r) mine (= way (.name n))]
+            (box/pad! b r 8.0 1.0)
+            (set! (.radius q) 4.0) (set! (.border-width q) 1.0) (set! (.border q) (box/color (if mine AT-EDGE EDGE)))
+            (when mine (set! (.fill q) (box/color LIT)) (set! (.uid q) (.uid n)) (set! (.atom q) true) (when (at? c (.uid n) true) (mark-at! c r)))
+            (unless mine (set! (.act q) STORE))
+            (words! c way box/SANS 12.5 (if mine INK DIM))
+            (box/close! b))))))
+
+;;; The rows a collection begins with, a column for each field of their shape. What a row says
+;;; beyond that is at its end.
+(defn examples! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [b (.b c) t (.t c) of (base/find-id (.b (e-of c)) (.part (tree/node t (tree/kid t (.root t) 0)))) g (box/open! b box/GRID 0.0) q (box/box b g)]
+    (if (or (not (base/there? of)) (!= (base/root-kind of) k/SHAPE)) (for [j (range 0 (tree/kid-count t i))] (node! c (tree/kid t i j)))
+        (let [st (.tree of) (mut fields) (ArrayList::new [tree/Node] (malloc-allocator))]
+          (for [f (range 0 (tree/kid-count st (.root st)))]
+            (let [n (tree/node st (tree/kid st (.root st) f))]
+              ; only what some row says something of
+              (when (block :said (for [j (range 0 (tree/kid-count t i))] (when (>= (given t (tree/kid t i j) (.uid n)) 0) (return-from :said true))) false) (push! (mut fields) n))))
+          (set! (.border q) (box/color EDGE)) (set! (.border-width q) 1.0) (set! (.radius q) 4.0)
+          (let [r (box/open! b box/ROW 16.0)]
+            (box/pad! b r 9.0 3.0) (set! (.fill (box/box b r)) (box/color HEAD))
+            (words! c "" box/SANS 12.0 DIM)
+            (for [f fields] (words! c (.name f) box/SANS 12.0 DIM))
+            (words! c "" box/SANS 12.0 DIM)
+            (box/close! b))
+          (for [j (range 0 (tree/kid-count t i))]
+            (let [x (tree/kid t i j) n (tree/node t x) r (box/open! b box/ROW 16.0)]
+              (box/pad! b r 9.0 3.0) (set! (.line (box/box b r)) (box/color RULE))
+              (if (!= (.kind n) k/MAKE) (do (words! c "" box/SANS 12.0 DIM) (node! c x))
+                  (do
+                    (set! (.uid (box/box b r)) (.uid n))
+                    (let [here (at? c (.uid n) false)]
+                      (when here (mark-at! c r))
+                      (cond
+                        (at? c (.uid n) true) (atom! c n box/SERIF TYPE)
+                        (and here (.writing (.ed c))) (writing! c)
+                        :else (let [z (words! c (own c (format (malloc-allocator) "{}" (+ j 1))) box/SANS 12.0 DIM)] (set! (.uid (box/box b z)) (.uid n)) (set! (.atom (box/box b z)) true))))
+                    (for [f fields]
+                      (let [v (given t x (.uid f))]
+                        (cond (< v 0) (do (words! c "" box/SANS 12.0 DIM) (do))
+                              (or (at? c (.uid (tree/node t v)) true) (at? c (.uid (tree/node t v)) false)) (node! c v)
+                              :else (node! c (tree/kid t v 0)))))
+                    (box/open! b box/ROW 8.0)
+                    (for [m (range 0 (.kids n))]
+                      (let [v (tree/kid t x m)]
+                        (unless (block :field (for [f fields] (when (= (given t x (.uid f)) v) (return-from :field true))) false) (node! c v))))
+                    (box/close! b)))
+              (box/close! b)))
+          (free! (mut fields))))
+    (box/close! b)))
+;;; What row `x` gives a field; -1 if nothing.
+(defn given [(t (ptr Tree)) (x i64) (field i64)] (-> i64)
+  (block :at
+    (when (= (tree/kind-of t x) k/MAKE)
+      (for [m (range 0 (tree/kid-count t x))] (let [v (tree/kid t x m)] (when (and (= (tree/kind-of t v) k/GIVE) (= (.member (tree/node t v)) field)) (return-from :at v)))))
+    -1))
+
+(defn arguments! [(c (ptr Pen)) (i i64) (from i64)] (-> void)
+  (sign! c "(") (beside! c i from) (sign! c ")"))
+(defn beside! [(c (ptr Pen)) (i i64) (from i64)] (-> void)
+  (for [j (range from (tree/kid-count (.t c) i))]
+    (when (> j from) (sign! c ", "))
+    (node! c (tree/kid (.t c) i j)))
+  (do))
+(defn operand! [(c (ptr Pen)) (i i64) (brackets bool)] (-> void)
+  (when brackets (sign! c "(")) (node! c i) (when brackets (sign! c ")")) (do))
+
+(defn operator! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [b (.b c) t (.t c) n (tree/node t i) op (.whole n) o (ops/op op) form (looks/op-form op) size (.size c)]
+    (cond
+      (= op ops/DIVIDE)
+        (let [f (box/open! b box/FRACTION 0.0)]
+          (set! (.size (box/box b f)) size) (set! (.color (box/box b f)) (box/color INK))
+          (set! (.size c) (box/larger 11.0 (* size 0.88)))
+          (node! c (tree/kid t i 0)) (node! c (tree/kid t i 1))
+          (set! (.size c) size)
+          (box/close! b))
+      (= form looks/INFIX)
+        (do
+          (operand! c (tree/kid t i 0) (needs? t i 0))
+          (if (or (= op ops/AND) (or (= op ops/OR) (= op ops/REST))) (do (box/space! b 5.0 0.0) (keyword! c (.shown o)) (box/space! b 5.0 0.0) (do))
+              (sign! c (own c (format (malloc-allocator) " {} " (.shown o)))))
+          (operand! c (tree/kid t i 1) (needs? t i 1)))
+      (= form looks/PREFIX) (do (if (= op ops/NOT) (do (keyword! c "not") (box/space! b 5.0 0.0) (do)) (sign! c (.shown o))) (operand! c (tree/kid t i 0) (needs? t i 0)))
+      (= op ops/ROOT)
+        (let [r (box/open! b box/ROOT 0.0)] (set! (.color (box/box b r)) (box/color INK)) (node! c (tree/kid t i 0)) (box/close! b))
+      (or (= op ops/ABS) (= op ops/LENGTH)) (do (sign! c "|") (node! c (tree/kid t i 0)) (sign! c "|"))
+      :else (do (sign! c (.shown o)) (arguments! c i 0)))
+    (do)))
+(defn needs? [(t (ptr Tree)) (i i64) (j i64)] (-> bool)
+  (let [x (tree/node t (tree/kid t i j))] (edit/brackets? (.whole (tree/node t i)) j (.kind x) (if (= (.kind x) k/OP) (.whole x) -1))))
+
+;;; Lines below each other, each with what it came to beside it.
+(defn lines! [(c (ptr Pen)) (i i64) (from i64) (pipe bool)] (-> void)
+  (let [b (.b c) t (.t c) g (box/open! b box/GRID 5.0)]
+    (when pipe (set! (.border (box/box b g)) (box/color EDGE)) (set! (.border-width (box/box b g)) 1.0) (set! (.radius (box/box b g)) 5.0) (box/pad! b g 9.0 5.0))
+    (for [j (range from (tree/kid-count t i))]
+      (box/open! b box/ROW 22.0)
+      (let [x (tree/kid t i j) says (beside-line c x)]
+        (node! c x)
+        (words! c says box/SANS 13.0 LIVE))
+      (box/close! b))
+    (box/close! b)))
+
+(defn table! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [b (.b c) t (.t c) asked (tree/kid t i 0) g (box/open! b box/GRID 0.0) q (box/box b g)]
+    (set! (.border q) (box/color EDGE)) (set! (.border-width q) 1.0) (set! (.radius q) 4.0)
+    (let [r (box/open! b box/ROW 18.0)]
+      (box/pad! b r 10.0 4.0)
+      (set! (.fill (box/box b r)) (box/color HEAD)) (set! (.uid (box/box b r)) (.uid (tree/node t asked)))
+      (for [j (range 0 (tree/kid-count t asked))] (node! c (tree/kid t asked j)))
+      (words! c "" box/SANS 13.0 DIM)
+      (box/close! b))
+    (for [j (range 1 (tree/kid-count t i))]
+      (let [x (tree/kid t i j) r (box/open! b box/ROW 18.0)]
+        (box/pad! b r 10.0 4.0)
+        (set! (.line (box/box b r)) (box/color RULE)) (set! (.uid (box/box b r)) (.uid (tree/node t x)))
+        (if (= (tree/kind-of t x) k/HOLE) (node! c x)
+            (let [cells (tree/kid t x 0) result (tree/kid t x 1)]
+              (when (> (came c (.uid (tree/node t result))) 0) (set! (.fill (box/box b r)) (box/color LIT)))
+              (when (at? c (.uid (tree/node t x)) false) (mark-at! c r))
+              (for [m (range 0 (tree/kid-count t cells))] (node! c (tree/kid t cells m)))
+              (node! c result)))
+        (box/close! b)))
+    (box/close! b)))
+
+;;; Whatever else there is, by its look.
+(defn pieces! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [b (.b c) t (.t c) n (tree/node t i) pieces (looks/pieces-of t i) (mut skip) false (mut many) false (mut first) true (mut used) false]
+    (for [p pieces] (when (or (= (.what p) looks/BREAK) (= (.what p) looks/LINES)) (set! many true)))
+    (when many (box/open! b box/COLUMN 4.0) (do))
+    (box/open! b box/ROW 5.0)
+    (for [p pieces]
+      (case (.what p)
+        looks/OPEN (set! skip (not (looks/there? t i (.kid p))))
+        looks/CLOSE (set! skip false)
+        looks/BREAK (when used (box/close! b) (box/open! b box/ROW 5.0) (set! used false))
+        looks/INDENT (set! (.left (box/box b (.at b))) 18.0)
+        (unless skip
+          (set! used true)
+          (case (.what p)
+            looks/WORD (if (symbol? (.word p)) (sign! c (.word p)) (keyword! c (.word p)))
+            looks/ATOM (atom! c (said-atom c n) (if (k/binder? (.kind n)) (if (tree/member? (.kind n)) box/SERIF box/ITALIC) box/SERIF) INK)
+            looks/KID (when (< (.kid p) (.kids n)) (let [x (tree/kid t i (.kid p))] (unless (looks/nothing-in? t x) (node! c x))))
+            looks/LINES (when (< (.kid p) (.kids n)) (if (variants-at? c i (.kid p)) (variants! c i (.kid p)) (lines! c i (.kid p) false)))
+            looks/BESIDE (when (< (.kid p) (.kids n)) (box/open! b box/ROW 0.0) (beside! c i (.kid p)) (box/close! b))
+            (do)))))
+    (box/close! b)
+    (when many (box/close! b))
+    (do)))
+(defn symbol? [(w String)] (-> bool) (not (edit/letter? (get w 0))))
+
+;;; ---- a card ------------------------------------------------------------------------------------------------
+
+;;; Its boxes, laid out. `t` is the tree as it is being edited.
+(defn card [(texts (ptr box/Texts)) (g (ptr Program)) (p (ptr Part)) (ed (ptr Edit)) (focus bool) (title String)] (-> Boxes)
+  (let [(mut bs) (box/boxes texts) b (cast (ptr Boxes) (mut bs)) (mut c) (Pen :b b :p p :g g :ed ed :t (.tree ed) :focus focus :size 16.0 :title title) cp (cast (ptr Pen) (mut c))
+        top (box/open! b box/COLUMN 0.0) q (box/box b top) kind (base/root-kind p)]
+    (set! (.fill q) (box/color PAPER)) (set! (.border q) (box/color (if focus AT-EDGE EDGE))) (set! (.border-width q) 1.0) (set! (.radius q) 7.0) (set! (.shadow q) 7.0)
+    (set! (.stretch q) true) (set! (.min-w q) 220.0)
+    (header! cp)
+    (let [r (box/open! b box/COLUMN 9.0)]
+      (box/pad! b r 14.0 11.0)
+      (set! (.uid (box/box b r)) (.uid (tree/node (.t c) (.root (.t c)))))
+      (body! cp kind)
+      (troubles! cp)
+      (box/close! b))
+    (box/close! b)
+    (box/lay-out! b)
+    bs))
+
+(defn header! [(c (ptr Pen))] (-> void)
+  (let [b (.b c) p (.p c) r (box/open! b box/ROW 9.0) q (box/box b r)]
+    (box/pad! b r 13.0 8.0)
+    (set! (.act q) TITLE) (set! (.apart q) true)
+    (words! c (if (> (len (.title c)) 0) (.title c) (.name p)) box/BOLD 14.0 INK)
+    (words! c (what-it-is c) box/SANS 12.5 DIM)
+    (box/open! b box/ROW 9.0)
+    (box/space! b 14.0 0.0)
+    (said-of! c)
+    (let [x (words! c "×" box/SANS 14.0 DIM)] (set! (.act (box/box b x)) CLOSE))
+    (box/close! b)
+    (box/close! b)
+    (let [s (box/space! b 10.0 1.0)] (set! (.fill (box/box b s)) (box/color RULE)))
+    (do)))
+
+(defn what-it-is [(c (ptr Pen))] (-> String)
+  (let [p (.p c) kind (base/root-kind p)]
+    (if (= kind k/COLLECTION)
+        (let [h (world/home-of p)] (if (or (= h (world/no-home)) (not (state/begun? h))) "collection" (own c (format (malloc-allocator) "collection, {} rows" (- (state/header h 0) (state/header h 1))))))
+        (show/kind-word p))))
+
+;;; At the right of a header: how a test went, how big a shape is, how many use a part.
+(defn said-of! [(c (ptr Pen))] (-> void)
+  (let [b (.b c) p (.p c) e (e-of c) a (malloc-allocator) (mut users) 0 (mut tests) 0]
+    (for [q (.parts (.b e))] (when (and (!= p q) (and (not (.gone q)) (show/uses? q (.id p)))) (if (= (base/root-kind q) k/TEST) (set! tests (+ tests 1)) (set! users (+ users 1)))))
+    (if (= (base/root-kind p) k/TEST)
+        (let [o (engine/outcome-of e (.id p))]
+          (cond (not (.known o)) (words! c "not run" box/SANS 12.5 DIM) (engine/passed? o) (words! c "passes" box/SANS 12.5 GOOD) :else (words! c "fails" box/SANS 12.5 WRONG)))
+        (do
+          (when (= (base/root-kind p) k/SHAPE) (words! c (own c (format a "{} bytes" (bytes-of c))) box/SANS 12.5 DIM))
+          (when (> users 0) (let [x (words! c (own c (format a "used by {}" users)) box/SANS 12.5 DIM)] (set! (.act (box/box b x)) USERS)))
+          (when (> tests 0) (let [x (words! c (if (= tests 1) "1 test" (own c (format a "{} tests" tests))) box/SANS 12.5 DIM)] (set! (.act (box/box b x)) TESTS)))
+          0)))
+  (do))
+(defn bytes-of [(c (ptr Pen))] (-> i64)
+  (let [(mut r) (ty/reads (.b (e-of c)) (fnptr-of engine/say)) (mut l) (ArrayList::new [i64] (malloc-allocator)) (mut n) 0]
+    (ty/flat! (mut r) (ty/part-type (.id (.p c))) (mut l))
+    (for [x l] (set! n (+ n (ty/leaf-size x))))
+    (free! (mut (.all r))) (free! (mut l))
+    n))
+
+(defn body! [(c (ptr Pen)) (kind i64)] (-> void)
+  (let [b (.b c) t (.t c) root (.root t)]
+    (case kind
+      k/FUNCTION
+        (do
+          (signature! c root)
+          (stmt! c (tree/kid t root 2)))
+      k/TEST (do
+               (stmt! c (tree/kid t root 0))
+               (let [e (e-of c) o (engine/outcome-of e (.id (.p c)))]
+                 (when (and (.known o) (not (engine/passed? o))) (words! c (own c (show/outcome e o)) box/SANS 12.5 WRONG)) (do)))
+      k/SHAPE (fields! c root)
+      k/COLLECTION (do (pieces! c root) (rows! c))
+      k/CELL (do (pieces! c root)
+                 (let [h (world/home-of (.p c))]
+                   (when (and (!= h (world/no-home)) (state/begun? h)) (words! c (own c (format (malloc-allocator) "now {}" (own c (show/row-text (.b (e-of c)) (.p c) 0)))) box/SANS 13.0 LIVE)) (do)))
+      (if (and (= (tree/kid-count t root) 0) true) (do (words! c "Enter adds the first" box/SANS 12.5 DIM) (do)) (do (pieces! c root) (when (>= (picked-variant c) 0) (history! c)))))))
+
+;;; A step that stands alone has its value beside it as those in a list do.
+(defn stmt! [(c (ptr Pen)) (i i64)] (-> void)
+  (let [b (.b c) says (beside-line c i)]
+    (if (= (len says) 0) (node! c i)
+        (do (box/open! b box/ROW 22.0) (node! c i) (words! c says box/SANS 13.0 LIVE) (box/close! b)))))
+
+;;; What a function takes and gives, and what it was given last.
+(defn signature! [(c (ptr Pen)) (root i64)] (-> void)
+  (let [b (.b c) t (.t c) ps (tree/kid t root 0) size (.size c) r (box/open! b box/ROW 0.0)]
+    (set! (.size c) 14.0)
+    (when (at? c (.uid (tree/node t root)) false) (mark-at! c r))
+    (sign! c "(")
+    (for [j (range 0 (tree/kid-count t ps))]
+      (let [x (tree/kid t ps j) says (live c (.uid (tree/node t x)))]
+        (when (> j 0) (sign! c ", "))
+        (node! c x)
+        (when (> (len says) 0) (words! c (own c (format (malloc-allocator) " {}" says)) box/SANS 12.5 LIVE))))
+    (sign! c ") → ")
+    (node! c (tree/kid t root 1))
+    (set! (.size c) size)
+    (box/close! b)))
+
+(defn fields! [(c (ptr Pen)) (root i64)] (-> void)
+  (let [b (.b c) t (.t c)]
+    (if (= (tree/kid-count t root) 0) (do (words! c "no fields yet: Enter adds one" box/SANS 12.5 DIM) (do))
+        (do
+          (box/open! b box/GRID 5.0)
+          (for [j (range 0 (tree/kid-count t root))]
+            (let [x (tree/kid t root j) n (tree/node t x) r (box/open! b box/ROW 20.0)]
+              (set! (.uid (box/box b r)) (.uid n))
+              (if (= (.kind n) k/HOLE) (node! c x)
+                  (do
+                    (when (at? c (.uid n) false) (mark-at! c r))
+                    (atom! c n box/SERIF INK)
+                    (node! c (tree/kid t x 0))
+                    (if (> (.kids n) 1) (do (box/open! b box/ROW 4.0) (sign! c "=") (node! c (tree/kid t x 1)) (box/close! b)) (do (words! c "" box/SANS 13.0 DIM) (do)))))
+              (box/close! b)))
+          (box/close! b)))))
+
+;;; The rows that are in a collection now, a column for each field.
+(defn rows! [(c (ptr Pen))] (-> void)
+  (let [b (.b c) p (.p c) e (e-of c) h (world/home-of p)]
+    (when (and (!= h (world/no-home)) (state/begun? h))
+      (let [s (program/schema-of h) f (get (.forms s) (.root s)) high (state/header h 0) (mut said) 0 (mut left) 0]
+        (when (= (.kind f) state/FIELDS)
+          (let [g (box/open! b box/GRID 0.0) owner (base/find-id (.b e) (.of f))]
+            (set! (.border (box/box b g)) (box/color RULE)) (set! (.border-width (box/box b g)) 1.0) (set! (.radius (box/box b g)) 4.0)
+            (let [r (box/open! b box/ROW 18.0)]
+              (box/pad! b r 9.0 3.0) (set! (.fill (box/box b r)) (box/color HEAD))
+              (for [x (.kids f)] (words! c (if (base/there? owner) (base/member-name owner (.uid (get (.forms s) x))) "?") box/SANS 12.0 DIM))
+              (box/close! b))
+            (for [row (range 0 high)]
+              (when (state/alive? h row)
+                (if (>= said 8) (set! left (+ left 1))
+                    (let [r (box/open! b box/ROW 18.0) (mut v) (ArrayList::new [u64] (malloc-allocator))]
+                      (box/pad! b r 9.0 3.0) (set! (.line (box/box b r)) (box/color RULE))
+                      (set! (.act (box/box b r)) (+ ROW-ACT row))
+                      (when (and (= (.picked (.g c)) (.id p)) (= (.picked-row (.g c)) row)) (set! (.fill (box/box b r)) (box/color LIT)))
+                      (state/read-row! h row (mut v))
+                      (for [x (.kids f)]
+                        (let [(mut out) (StringBuilder::new (malloc-allocator))]
+                          (show/write-value! (mut out) (.b e) s x (mut v) (.of f))
+                          (words! c (short c (own c (finish! (mut out))) 34) box/SANS 12.5 LIVE)))
+                      (free! (mut v))
+                      (set! said (+ said 1))
+                      (box/close! b)))))
+            (box/close! b)
+            (when (> left 0) (words! c (own c (format (malloc-allocator) "and {} more" left)) box/SANS 12.5 DIM)))))))
+  (do))
+(defn short [(c (ptr Pen)) (s String) (n i64)] (-> String)
+  (if (<= (len s) n) s
+      (let [(mut at) n] (while (not (char-boundary? s at)) (set! at (- at 1))) (own c (format (malloc-allocator) "{}…" (sub s 0 at))))))
+
+;;; The type that the part of this card is, or that its kind has it mean, if values are one of
+;;; several things there. A child of the part that is one of those is drawn with what is that now.
+(defn choice-of [(c (ptr Pen))] (-> (ptr Part))
+  (if (k/built-in? (base/root-kind (.p c))) (base/no-part) (base/choice-of (.b (e-of c)) (.p c))))
+;;; Which variant child `x` of the part is; -1 if it is none.
+(defn variant-at [(c (ptr Pen)) (x i64)] (-> i64)
+  (let [q (choice-of c)] (if (base/there? q) (ty/variant-index (.tree q) (.uid (tree/node (.t c) x))) -1)))
+(defn variants-at? [(c (ptr Pen)) (i i64) (from i64)] (-> bool)
+  (and (= i (.root (.t c))) (>= (variant-at c (tree/kid (.t c) i from)) 0)))
+
+;;; A box for each of them, with how many are that now.
+(defn variants! [(c (ptr Pen)) (root i64) (from i64)] (-> void)
+  (let [b (.b c) t (.t c) (mut counts) (counts-now c) one (picked-variant c) column (box/open! b box/COLUMN 9.0)]
+    (set! (.stretch (box/box b column)) true)
+    (for [j (range from (tree/kid-count t root))]
+      (let [x (tree/kid t root j) v (variant-at c x) n (tree/node t x) r (box/open! b box/ROW 20.0) q (box/box b r) here (if (and (>= v 0) (< v (len counts))) (get counts v) 0) this (and (>= v 0) (= one v))]
+        (box/pad! b r 13.0 8.0)
+        (set! (.uid q) (.uid n)) (set! (.radius q) 14.0) (set! (.border-width q) 1.5) (set! (.apart q) true)
+        (set! (.border q) (box/color (if (> here 0) 0xc46a10 0x59616b)))
+        (when (> here 0) (set! (.fill q) (box/color LIT)))
+        (when (at? c (.uid n) false) (set! (.fill q) (box/color AT-FILL)))
+        (inner! c x)
+        (when this (set! (.border-width (box/box b r)) 3.0))
+        (words! c (cond this (own c (picked-says c here)) (> here 0) (own c (format (malloc-allocator) "{} here" here)) :else "") box/SANS 12.5 LIVE)
+        (box/close! b)))
+    (box/close! b)
+    (free! (mut counts))))
+
+;;; Which of them the row that is looked at is; -1 if there is no such row.
+(defn picked-variant [(c (ptr Pen))] (-> i64)
+  (let [g (.g c) p (base/find-id (.b (e-of c)) (.picked g)) q (choice-of c)]
+    (if (or (= (.picked g) 0) (not (base/there? q)) (not (base/there? p)) (not (program/held? p))) -1
+        (let [h (world/home-of p)]
+          (if (or (= h (world/no-home)) (or (not (state/begun? h)) (or (>= (.picked-row g) (state/rows-in h)) (or (not (state/alive? h (.picked-row g))) (!= (program/tracked-in (program/schema-of h)) (.id q)))))) -1
+              (cast i64 (program/leaf-at h (program/tracked-leaf (program/schema-of h)) (.picked-row g))))))))
+(defn picked-says [(c (ptr Pen)) (here i64)] (-> String)
+  (let [g (.g c) p (base/find-id (.b (e-of c)) (.picked g)) (mut since) -1]
+    (for [m (.marks g)] (when (and (= (.part m) (.picked g)) (and (= (.row m) (.picked-row g)) (< (.frame m) (.at g)))) (set! since (.frame m))))
+    (if (< since 0) (format (malloc-allocator) "{} here; {} {} from the beginning" here (.name p) (+ (.picked-row g) 1))
+        (format (malloc-allocator) "{} here; {} {} for {:.1} s" here (.name p) (+ (.picked-row g) 1) (/ (cast f64 (- (.at g) since)) 60.0)))))
+;;; Where it has been, the last few.
+(defn history! [(c (ptr Pen))] (-> void)
+  (let [b (.b c) g (.g c) (mut l) (ArrayList::new [program/Mark] (malloc-allocator))]
+    (for [m (.marks g)] (when (and (= (.part m) (.picked g)) (and (= (.row m) (.picked-row g)) (< (.frame m) (.at g)))) (push! (mut l) m)))
+    (for [i (range (if (> (len l) 5) (- (len l) 5) 0) (len l))] (words! c (own c (mark-text (.b (e-of c)) (get l i))) box/SANS 12.5 LIVE))
+    (free! (mut l))))
+(defn mark-text [(b (ptr base/Base)) (m program/Mark)] (-> String)
+  (let [p (base/find-id b (.part m)) q (base/find-id b (.tracked m)) state (if (and (base/there? q) (< (.to m) (ty/variant-count (.tree q)))) (.name (tree/node (.tree q) (ty/variant-node (.tree q) (.to m)))) "?")]
+    (format (malloc-allocator) "{} {} went {} in frame {}" (if (base/there? p) (.name p) "?") (+ (.row m) 1) state (+ (.frame m) 1))))
+
+;;; How many rows and cells of the program are each of them.
+(defn counts-now [(c (ptr Pen))] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (malloc-allocator)) q (choice-of c) me (.id q)]
+    (for [_ (range 0 (ty/variant-count (.tree q)))] (push! (mut out) 0))
+    (for [p (.parts (.b (e-of c)))]
+      (when (program/held? p)
+        (let [h (world/home-of p)]
+          (when (and (!= h (world/no-home)) (state/begun? h))
+            (let [s (program/schema-of h)]
+              (for [f (.forms s)]
+                (when (and (.tracked f) (= (.of f) me))
+                  (let [spot (get (.spots h) (get (.leaves f) 0))]
+                    (for [row (range 0 (state/rows-in h))]
+                      (when (state/alive? h row)
+                        (let [tag (cast i64 (state/read-leaf (.type spot) (+ (.base spot) (* row (.stride spot)))))]
+                          (when (and (>= tag 0) (< tag (len out))) (set! (mut out) tag (+ 1 (get out tag))) 0))))))))))))
+    out))
+
+(defn troubles! [(c (ptr Pen))] (-> void)
+  (let [(mut n) 0]
+    (for [q (.problems (engine/check-of (.p c)))]
+      (when (< n 5)
+        (set! n (+ n 1))
+        (words! c (.says q) box/SANS 12.5 (if (.gap q) DIM WRONG)))))
+  (do))

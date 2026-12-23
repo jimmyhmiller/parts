@@ -1,0 +1,242 @@
+;;; What a program knows: saved, brought back, and carried over to another form.
+;;;
+;;; A schema says what the leaves of a value are, by the identity of the fields they are in,
+;;; as things were when it was made. With the schema it had and the one it has now, a value
+;;; can be carried over: a field that is still there keeps its value, wherever it is now and
+;;; whatever it is called; a new one gets what the shape says it is. So state goes on living
+;;; when shapes change under it, and so can one that was saved long ago be brought back.
+(module parts.state)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.libc" :as libc)
+(import "coil.cc" :as cc)
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree)
+(import "parts.base" :as base)
+(import "parts.types" :as ty :use [Type])
+(import "parts.world" :as world :use [Home])
+
+(extern memory :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr i8)))
+(extern let-go :as "free" :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+
+(const PLAIN-LEAF 0)     ; one leaf (text: two)
+(const FIELDS 1)         ; a shape
+(const ONE-OF 2)         ; a choice; its first leaf says which
+
+;;; A schema, and all in it, by place in one list. `leaf` is where its leaves begin for
+;;; a plain leaf; the children of a node are its fields or variants.
+(defstruct Form
+  [(kind i64)
+   (uid i64)                  ; of the field or variant it is
+   (type i64) (of u64)        ; of a leaf: its type (parts.types), and for a row of what
+   (leaves (ArrayList i64))   ; which leaves of the whole it is
+   (kids (ArrayList i64))
+   (shared i64)               ; of a choice: how many leaves after the first all variants have
+   (tracked bool)])           ; of a choice: whether going from one variant to another is worth telling
+(defstruct Schema [(forms (ArrayList Form)) (root i64) (count i64) (types (ArrayList i64))])
+
+(defn numbers [] (-> (ArrayList i64)) (ArrayList::new [i64] (malloc-allocator)))
+
+(defn schema [(r (ptr ty/Reads)) (t Type)] (-> (ptr Schema))
+  (let [s (alloc/box! (malloc-allocator) Schema (Schema :forms (ArrayList::new [Form] (malloc-allocator)) :root 0 :count 0 :types (numbers)))
+        (mut all) (numbers)]
+    (ty/flat! r t (field s types))
+    (set! (.count s) (len (.types s)))
+    (for [i (range 0 (.count s))] (push! (mut all) i))
+    (set! (.root s) (form! s r t 0 (mut all)))
+    (free! (mut all))
+    s))
+
+(defn form! [(s (ptr Schema)) (r (ptr ty/Reads)) (t Type) (uid i64) (leaves (ptr (ArrayList i64)))] (-> i64)
+  (let [(mut f) (Form :kind PLAIN-LEAF :uid uid :type (.tag t) :of (.of t) :leaves (numbers) :kids (numbers) :shared 0 :tracked false)]
+    (for [l leaves] (push! (mut (.leaves f)) l))
+    (when (= (.tag t) ty/PART)
+      (let [tr (.tree (base/find-id (.b r) (.of t))) root (.root tr)]
+        (if (= (tree/kind-of tr root) k/SHAPE)
+            (do (set! (.kind f) FIELDS) (members! s r t tr root 0 (tree/kid-count tr root) leaves (mut (.kids f))))
+            (do
+              (set! (.kind f) ONE-OF)
+              ; what a kind means as a choice is what its parts can be in
+              (set! (.tracked f) (!= (.made-by (base/find-id (.b r) (.of t))) 0))
+              (set! (.shared f) (- (ty/before-slots r tr) 1))
+              (for [v (range 0 (ty/variant-count tr))]
+                (let [vn (ty/variant-node tr v) vt (Type :tag ty/VARIANT :of (.of t) :m (.uid (tree/node tr vn)))
+                      (mut one) (Form :kind FIELDS :uid (.m vt) :type 0 :of 0 :leaves (numbers) :kids (numbers) :shared 0 :tracked false)]
+                  ; what all variants have is carried over as each one's own is
+                  (members! s r t tr root 0 (ty/shared-count tr) leaves (mut (.kids one)))
+                  (members! s r vt tr vn 0 (tree/kid-count tr vn) leaves (mut (.kids one)))
+                  (push! (field s forms) one)
+                  (push! (mut (.kids f)) (- (len (.forms s)) 1))))))))
+    (push! (field s forms) f)
+    (- (len (.forms s)) 1)))
+
+(defn members! [(s (ptr Schema)) (r (ptr ty/Reads)) (t Type) (tr (ptr tree/Tree)) (at i64) (from i64) (to i64) (leaves (ptr (ArrayList i64))) (out (ptr (ArrayList i64)))] (-> void)
+  (for [c (range from to)]
+    (let [f (tree/kid tr at c) uid (.uid (tree/node tr f)) (mut mine) (numbers) (mut whole) (numbers)]
+      (ty/field-leaves! r t uid (mut mine))
+      (for [m mine] (push! (mut whole) (get leaves m)))
+      (push! out (form! s r (ty/type-at tr (tree/kid tr f 0) r) uid (mut whole)))
+      (free! (mut mine)) (free! (mut whole))))
+  (do))
+
+;;; A number for a schema: another when its fields are others, though its leaves be the same.
+(defn schema-digest [(s (ptr Schema))] (-> u64)
+  (let [(mut h) (: 9 u64)]
+    (for [f (.forms s)] (set! h (tree/mix (tree/mix h (cast u64 (+ (.kind f) (* 8 (.uid f))))) (tree/mix (.of f) (cast u64 (.type f)))))
+      (for [l (.leaves f)] (set! h (tree/mix h (cast u64 l)))))
+    h))
+
+(defn free-schema! [(s (ptr Schema))] (-> void)
+  (for [f (.forms s)] (let [(mut a) (.leaves f) (mut b) (.kids f)] (free! (mut a)) (free! (mut b))))
+  (free! (field s forms)) (free! (field s types))
+  (alloc/destroy (malloc-allocator) s))
+
+;;; ---- carrying a value over ---------------------------------------------------------------
+
+;;; Values are kept a word a leaf: a number as its bits, in the low half if it is a small one.
+(defn as-number [(type i64) (w u64)] (-> f64)
+  (let [(mut x) w]
+    (case type ty/NUMBER (cast f64 (load (cast (ptr f32) (mut x)))) ty/PRECISE (load (cast (ptr f64) (mut x))) (cast f64 (cast i64 w)))))
+(defn from-number [(type i64) (x f64)] (-> u64)
+  (case type
+    ty/NUMBER (let [(mut y) (cast f32 x)] (cast u64 (load (cast (ptr u32) (mut y)))))
+    ty/PRECISE (tree/bits-of x)
+    (cast u64 (cast i64 x))))
+(defn number? [(t i64)] (-> bool) (or (= t ty/NUMBER) (= t ty/PRECISE) (= t ty/WHOLE)))
+
+;;; Puts into `new`, which holds what a new value is, all that `old` has of it.
+(defn carry! [(a (ptr Schema)) (i i64) (old (ptr (ArrayList u64))) (b (ptr Schema)) (j i64) (new (ptr (ArrayList u64)))] (-> void)
+  (let [x (get (.forms a) i) y (get (.forms b) j)]
+    (cond
+      (!= (.kind x) (.kind y)) (do)
+      (= (.kind x) PLAIN-LEAF)
+        (cond (and (= (.type x) (.type y)) (= (.of x) (.of y))) (for [n (range 0 (len (.leaves y)))] (set! new (get (.leaves y) n) (get old (get (.leaves x) n))))
+              (and (number? (.type x)) (number? (.type y))) (set! new (get (.leaves y) 0) (from-number (.type y) (as-number (.type x) (get old (get (.leaves x) 0)))))
+              :else (do))
+      (= (.kind x) FIELDS)
+        (for [q (.kids y)]
+          (block :found
+            (for [p (.kids x)] (when (= (.uid (get (.forms a) p)) (.uid (get (.forms b) q))) (carry! a p old b q new) (return-from :found 0)))
+            0))
+      :else
+        (let [tag (cast i64 (get old (get (.leaves x) 0)))]
+          (when (and (>= tag 0) (< tag (len (.kids x))))
+            (block :found
+              (for [n (range 0 (len (.kids y)))]
+                (when (= (.uid (get (.forms b) (get (.kids y) n))) (.uid (get (.forms a) (get (.kids x) tag))))
+                  ; its slots begin empty: what `new` had there was another variant's
+                  (for [n (range 0 (len (.leaves y)))] (when (or (= n 0) (> n (.shared y))) (set! new (get (.leaves y) n) (: 0 u64))))
+                  (set! new (get (.leaves y) 0) (cast u64 n))
+                  (carry! a (get (.kids x) tag) old b (get (.kids y) n) new)
+                  (return-from :found 0)))
+              0))))
+    (do)))
+
+(defn read-row! [(h (ptr Home)) (row i64) (out (ptr (ArrayList u64)))] (-> void)
+  (clear! out)
+  (for [s (.spots h)] (push! out (read-leaf (.type s) (+ (.base s) (* row (.stride s)))))))
+(defn read-leaf [(type i64) (at i64)] (-> u64)
+  (case (ty/leaf-size type) 1 (cast u64 (load (cast (ptr u8) at))) 4 (cast u64 (load (cast (ptr u32) at))) (load (cast (ptr u64) at))))
+(defn write-row! [(h (ptr Home)) (row i64) (v (ptr (ArrayList u64)))] (-> void)
+  (for [i (range 0 (len (.spots h)))] (let [s (get (.spots h) i)] (write-leaf! (.type s) (+ (.base s) (* row (.stride s))) (get v i)))))
+(defn write-leaf! [(type i64) (at i64) (v u64)] (-> void)
+  (case (ty/leaf-size type) 1 (store! (cast (ptr u8) at) (cast u8 v)) 4 (store! (cast (ptr u32) at) (cast u32 (& v 0xffffffff))) (store! (cast (ptr u64) at) v)))
+
+(defn header [(h (ptr Home)) (n i64)] (-> i64) (if (= (.header h) 0) 0 (load (cast (ptr i64) (+ (.header h) (* 8 n))))))
+(defn rows-in [(h (ptr Home))] (-> i64) (if (= (.header h) 0) 1 (header h 0)))
+(defn generation [(h (ptr Home)) (row i64)] (-> i64) (cast i64 (load (cast (ptr u32) (+ (.generations h) (* row 8))))))
+(defn alive? [(h (ptr Home)) (row i64)] (-> bool) (or (= (.header h) 0) (= (& (generation h row) 1) 1)))
+(defn begun? [(h (ptr Home))] (-> bool) (= (load (cast (ptr u8) (.begun h))) (: 2 u8)))
+
+;;; Moves all that is at `old` to `new`, a place of another form; `fresh` is what a new row is.
+(defn move! [(old (ptr Home)) (a (ptr Schema)) (new (ptr Home)) (b (ptr Schema)) (fresh (ptr (ArrayList u64)))] (-> void)
+  (when (begun? old)
+    (let [(mut v) (ArrayList::new [u64] (malloc-allocator)) (mut w) (ArrayList::new [u64] (malloc-allocator)) n (rows-in old)]
+      (when (and (!= (.header old) 0) (!= (.header new) 0))
+        (libc/memcpy (cast (ptr i8) (.header new)) (cast (ptr i8) (.header old)) 24)
+        (libc/memcpy (cast (ptr i8) (.generations new)) (cast (ptr i8) (.generations old)) (* 8 n)))
+      (for [row (range 0 n)]
+        (read-row! old row (mut v))
+        (clear! (mut w))
+        (for [x fresh] (push! (mut w) x))
+        (carry! a (.root a) (mut v) b (.root b) (mut w))
+        (write-row! new row (mut w)))
+      (store! (cast (ptr u8) (.begun new)) (: 2 u8))
+      (free! (mut v)) (free! (mut w)))))
+
+;;; ---- saving it all -------------------------------------------------------------------------
+
+;;; What one cell or collection held: its own copy, or the same one as the time before.
+(defstruct Kept [(part u64) (home Home) (schema (ptr Schema)) (bytes (ptr Bytes))])
+(defstruct Bytes [(at (ptr i8)) (size i64) (held i64)])
+(defstruct Saved [(all (ArrayList Kept)) (own i64)])     ; `own`: how many bytes were not shared
+
+;;; The pieces of memory a cell or a collection is in, one after another.
+(defn pieces! [(h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void) (pieces-for! h (header h 0) out))
+;;; Those of what was kept, which had as many rows as its own header says.
+(defn kept-pieces! [(q (ptr Kept)) (out (ptr (ArrayList world/Piece)))] (-> void)
+  (pieces-for! (field q home) (if (= (.header (.home q)) 0) 0 (load (cast (ptr i64) (index (.at (.bytes q)) 8)))) out))
+(defn pieces-for! [(h (ptr Home)) (rows i64) (out (ptr (ArrayList world/Piece)))] (-> void)
+  (if (= (.header h) 0)
+      (push! out (world/Piece :at (.begun h) :size (.cell-size h)))
+      (let [n rows]
+        (push! out (world/Piece :at (.begun h) :size 32))
+        (push! out (world/Piece :at (.generations h) :size (* 8 n)))
+        (if (and (> (len (.spots h)) 1) (< (- (.base (get (.spots h) 1)) (.base (get (.spots h) 0))) world/CHUNK))
+            (push! out (world/Piece :at (.base (get (.spots h) 0)) :size (* n (row-size h))))
+            (for [s (.spots h)] (push! out (world/Piece :at (.base s) :size (* n (.stride s)))))))))
+(defn row-size [(h (ptr Home))] (-> i64) (.stride (get (.spots h) 0)))
+
+(defn save-one [(part u64) (h (ptr Home)) (s (ptr Schema)) (before (ptr Saved))] (-> Kept)
+  (let [(mut p) (ArrayList::new [world/Piece] (malloc-allocator)) (mut size) 0]
+    (pieces! h (mut p))
+    (for [x p] (set! size (+ size (.size x))))
+    (let [same (block :same
+                 (when (!= before (cast (ptr Saved) 0))
+                   (for [q (.all before)]
+                     (when (and (= (.part q) part) (= (.begun (.home q)) (.begun h)) (= (.size (.bytes q)) size))
+                       (let [(mut at) 0]
+                         (for [x p] (when (!= (libc/memcmp (index (.at (.bytes q)) at) (cast (ptr i8) (.at x)) (.size x)) 0) (return-from :same (cast (ptr Bytes) 0))) (set! at (+ at (.size x)))))
+                       (return-from :same (.bytes q)))))
+                 (cast (ptr Bytes) 0))
+          bytes (if (!= same (cast (ptr Bytes) 0)) (do (set! (.held same) (+ 1 (.held same))) same)
+                    (let [at (memory (+ size 1)) (mut to) 0]
+                      (for [x p] (libc/memcpy (index at to) (cast (ptr i8) (.at x)) (.size x)) (set! to (+ to (.size x))))
+                      (alloc/box! (malloc-allocator) Bytes (Bytes :at at :size size :held 1))))]
+      (free! (mut p))
+      (Kept :part part :home (load h) :schema s :bytes bytes))))
+
+(defn free-saved! [(s (ptr Saved))] (-> void)
+  (for [q (.all s)]
+    (let [b (.bytes q)]
+      (set! (.held b) (- (.held b) 1))
+      (when (= (.held b) 0) (let-go (.at b)) (alloc/destroy (malloc-allocator) b))))
+  (free! (field s all))
+  (alloc/destroy (malloc-allocator) s))
+
+;;; Puts back what was kept, where it is now of the same form.
+(defn put-back! [(q (ptr Kept)) (h (ptr Home))] (-> void)
+  (let [(mut p) (ArrayList::new [world/Piece] (malloc-allocator)) (mut at) 0 high (header h 0)]
+    ; the header comes first and says how many rows there are
+    (when (!= (.header h) 0) (libc/memcpy (cast (ptr i8) (.begun h)) (.at (.bytes q)) 32))
+    (pieces! h (mut p))
+    (for [x p] (libc/memcpy (cast (ptr i8) (.at x)) (index (.at (.bytes q)) at) (.size x)) (set! at (+ at (.size x))))
+    ; rows it did not have yet have never been
+    (when (> high (header h 0)) (libc/memset (cast (ptr i8) (+ (.generations h) (* 8 (header h 0)))) (: 0 i32) (* 8 (- high (header h 0)))) 0)
+    (free! (mut p))))
+
+;;; What was kept, as a place: where it lies now, for `move!` to another form.
+(defn as-home [(q (ptr Kept))] (-> Home)
+  (let [(mut h) (.home q) at (cast i64 (.at (.bytes q))) (mut spots) (ArrayList::new [world/Spot] (malloc-allocator)) old (.home q)]
+    (set! (.begun h) at)
+    (if (= (.header old) 0)
+        (for [s (.spots old)] (push! (mut spots) (world/Spot :base (+ at (- (.base s) (.begun old))) :stride 0 :type (.type s))))
+        (let [n (load (cast (ptr i64) (+ at 8))) (mut from) (+ at 32 (* 8 n))
+              together (and (> (len (.spots old)) 1) (< (- (.base (get (.spots old) 1)) (.base (get (.spots old) 0))) world/CHUNK))]
+          (set! (.header h) (+ at 8))
+          (set! (.generations h) (+ at 32))
+          (for [s (.spots old)]
+            (push! (mut spots) (world/Spot :base (if together (+ from (- (.base s) (.base (get (.spots old) 0)))) from) :stride (.stride s) :type (.type s)))
+            (unless together (set! from (+ from (* n (.stride s))))))))
+    (set! (.spots h) spots)
+    h))

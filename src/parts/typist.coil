@@ -1,0 +1,375 @@
+;;; Whether one can edit with a keyboard: two tests of `parts.edit`.
+;;;
+;;; `retype-all!` types every part that a codebase has, from nothing, as someone would who sees
+;;; what is on the screen; what comes out must say the same. `keys!` presses keys at random.
+;;; After each, everything in the tree must be where it can be and its text must read as the
+;;; same tree again; and at the end undoing must go back through every tree there was.
+(module parts.typist)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format format!])
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree :use [Tree])
+(import "parts.text" :as text)
+(import "parts.base" :as base :use [Base Part])
+(import "parts.looks" :as looks :use [Spot Piece])
+(import "parts.edit" :as edit :use [Edit])
+
+(defstruct Typist [(e (ptr Edit)) (t (ptr Tree)) (keys i64) (typed StringBuilder) (stuck String)])
+
+(defn stuck? [(y (ptr Typist))] (-> bool) (> (len (.stuck y)) 0))
+(defn press! [(y (ptr Typist)) (key i64)] (-> void)
+  (unless (stuck? y)
+    (set! (.keys y) (+ (.keys y) 1))
+    (format! (field y typed) "{}" (get ["" "⏎" "⇥" "⇤" "⌫" "←" "→" "↑" "⎋" "↶" "↷" "⇑" "⇓" "⌦"] key))
+    (edit/key! (.e y) key))
+  (do))
+(defn write! [(y (ptr Typist)) (s String)] (-> void)
+  (unless (stuck? y)
+    (set! (.keys y) (+ (.keys y) (len s)))
+    (push-str! (field y typed) s)
+    (for [c (bytes s)] (edit/type! (.e y) c)))
+  (do))
+(defn stuck! [(y (ptr Typist)) (what String)] (-> void)
+  (unless (stuck? y) (set! (.stuck y) what))
+  (do))
+
+(defn here [(y (ptr Typist))] (-> Spot) (.at (.e y)))
+(defn mine [(y (ptr Typist))] (-> (ptr Tree)) (.tree (.e y)))
+(defn child [(y (ptr Typist)) (uid i64) (n i64)] (-> i64)
+  (let [t (mine y) i (tree/find-uid t uid)]
+    (if (or (= i tree/NONE) (>= n (tree/kid-count t i))) -1 (.uid (tree/node t (tree/kid t i n))))))
+(defn hole-here? [(y (ptr Typist)) (uid i64) (n i64)] (-> bool)
+  (let [at (here y)] (and (not (.atom at)) (and (= (.uid at) (child y uid n)) (= (tree/kind-of (mine y) (tree/find-uid (mine y) (.uid at))) k/HOLE)))))
+;;; Whether it is at the name of that child, which is still to be said.
+(defn unnamed-here? [(y (ptr Typist)) (uid i64) (n i64)] (-> bool)
+  (let [at (here y)] (and (.atom at) (and (= (.uid at) (child y uid n)) (tree/unsaid? (tree/node (mine y) (tree/find-uid (mine y) (.uid at))))))))
+;;; Whether a node is the kind that is meant where it is, so that only its name is typed.
+(defn meant-there? [(t (ptr Tree)) (i i64)] (-> bool)
+  (let [p (tree/parent t i) slot (if (= p tree/NONE) "" (k/slot-at (tree/kind-of t p) (tree/place-in-parent t i))) kind (tree/kind-of t i)]
+    (and (starts-with? slot "k:") (and (!= (.atom (k/kind kind)) #\-) (= (k/first-for (sub slot 2 (len slot))) kind)))))
+
+;;; Presses a key until the cursor is at the hole that is child `n` of the node `uid`.
+(defn until! [(y (ptr Typist)) (key i64) (uid i64) (n i64)] (-> void)
+  (let [(mut left) 60]
+    (while (and (> left 0) (and (not (stuck? y)) (not (hole-here? y uid n)))) (press! y key) (set! left (- left 1)))
+    (when (= left 0) (stuck! y (format (malloc-allocator) "child {} of node {} cannot be got to" n uid)))))
+(defn to-atom! [(y (ptr Typist)) (key i64) (uid i64)] (-> void)
+  (let [(mut left) 60]
+    (while (and (> left 0) (and (not (stuck? y)) (not (and (.atom (here y)) (= (.uid (here y)) uid))))) (press! y key) (set! left (- left 1)))
+    (when (= left 0) (stuck! y (format (malloc-allocator) "the name of node {} cannot be got to" uid)))))
+
+;;; Goes out until all of a node is selected.
+(defn select! [(y (ptr Typist)) (uid i64)] (-> void)
+  (let [(mut left) 20]
+    (while (and (> left 0) (and (not (stuck? y)) (or (.atom (here y)) (!= (.uid (here y)) uid)))) (press! y edit/WIDER) (set! left (- left 1)))
+    (when (= left 0) (stuck! y (format (malloc-allocator) "node {} cannot be selected" uid)))))
+
+;;; Types node `i` of the target where the cursor is, at a hole.
+(defn fill! [(y (ptr Typist)) (i i64)] (-> void)
+  (let [t (.t y) n (tree/node t i) kind (.kind n) uid (.uid (here y)) typed (.typed (looks/look-of kind))]
+    (cond
+      (stuck? y) (do)
+      (= kind k/HOLE) (do)
+      (or (= kind k/NUM) (or (= kind k/INT) (or (= kind k/REF) (or (= kind k/YES) (= kind k/NO))))) (do (write! y (text/to-text t i)) (write! y " "))
+      (= kind k/TEXT) (write! y (text/to-text t i))
+      (= kind k/ANY) (write! y "any ")
+      (= kind k/IS) (do (write! y (.name n)) (write! y " ") (when (> (.kids n) 0) (write! y "as ") (fill! y (tree/kid t i 0))))
+      (= kind k/AS) (do (write! y (.name n)) (write! y " "))
+      (= kind k/OP) (operator! y i)
+      (= kind k/GET) (do (operand! y (tree/kid t i 0) (edit/spread? (tree/kind-of t (tree/kid t i 0)))) (write! y ".") (write! y (.name n)) (write! y " "))
+      (= kind k/IN) (do (operand! y (tree/kid t i 0) (edit/spread? (tree/kind-of t (tree/kid t i 0)))) (write! y " is ") (write! y (.name n)) (write! y " "))
+      (= kind k/CALL) (do (write! y (.name n)) (write! y "(") (beside! y i 0 uid) (write! y ")"))
+      (and (= kind k/MAKE) (= (.name n) "@")) (do (write! y "@(") (beside! y i 0 uid) (write! y ")"))
+      (= kind k/MAKE)
+        (do
+          (write! y (.name n)) (write! y "(")
+          ; what is put there for one, in the order of the shape, is typed in the order it has here
+          (let [(mut left) 60]
+            (while (and (> left 0) (and (not (stuck? y)) (>= (child y uid 0) 0))) (press! y edit/BACKSPACE) (set! left (- left 1))))
+          (again-make! y i uid))
+      (or (= kind k/GIVE) (or (= kind k/PARAM) (= kind k/FIELD)))
+        (do
+          (unless (or (= kind k/GIVE) (meant-there? t i)) (write! y typed) (write! y " "))
+          (write! y (.name n)) (write! y (if (= kind k/GIVE) "=" ":"))
+          (fill! y (tree/kid t i 0))
+          (when (> (.kids n) 1) (write! y "=") (fill! y (tree/kid t i 1))))
+      (= kind k/PIPE) (pipe! y i uid)
+      (= kind k/TABLE) (table! y i uid)
+      (= kind k/CASE) (do (write! y "case ") (case! y i uid))
+      (= kind k/SET) (do (operand! y (tree/kid t i 0) (edit/spread? (tree/kind-of t (tree/kid t i 0)))) (write! y ":") (fill! y (tree/kid t i 1)))
+      (k/part-kind? kind) (do (write! y typed) (write! y " ") (whole! y i uid))
+      (> (len typed) 0) (if (meant-there? t i) (pieces! y i uid)
+                            (do (write! y typed) (write! y " ") (pieces! y i uid)))
+      :else (stuck! y (format (malloc-allocator) "nobody knows how to type a `{}`" (k/kind-name kind))))
+    (do)))
+
+;;; The fields of something new: whatever is in its brackets already is given in another order.
+(defn again-make! [(y (ptr Typist)) (i i64) (uid i64)] (-> void)
+  (let [t (.t y) want (tree/kid-count t i)]
+    (cond
+      (= want 0) (write! y ")")
+      :else
+        (do
+          (for [n (range 0 want)]
+            (when (> n 0) (write! y ","))
+            (fill! y (tree/kid t i n)))
+          (write! y ")")))
+    (do)))
+
+(defn beside! [(y (ptr Typist)) (i i64) (from i64) (uid i64)] (-> void)
+  (let [t (.t y)]
+    (for [n (range from (tree/kid-count t i))]
+      (when (> n from) (write! y ","))
+      (unless (hole-here? y uid n) (stuck! y (format (malloc-allocator) "`,` does not lead to child {} of node {}, but to {}{}" n uid (if (.atom (here y)) "the name of " "") (text/to-text (mine y) (tree/find-uid (mine y) (.uid (here y)))))))
+      (fill! y (tree/kid t i n))))
+  (do))
+(defn lines! [(y (ptr Typist)) (i i64) (from i64) (uid i64)] (-> void)
+  (let [t (.t y)]
+    (for [n (range from (tree/kid-count t i))]
+      (cond
+        ; the first can be there already, with nothing said in it
+        (unnamed-here? y uid n) (pieces! y (tree/kid t i n) (child y uid n))
+        (and (= n from) (and (>= (child y uid n) 0) (!= (tree/kind-of (mine y) (tree/find-uid (mine y) (child y uid n))) k/HOLE))) (pieces! y (tree/kid t i n) (child y uid n))
+        :else (do (until! y edit/ENTER uid n) (fill! y (tree/kid t i n))))))
+  (do))
+
+(defn operand! [(y (ptr Typist)) (i i64) (brackets bool)] (-> void)
+  (when brackets (write! y "("))
+  (fill! y i)
+  (when brackets (write! y ")"))
+  (do))
+
+(defn operator! [(y (ptr Typist)) (i i64)] (-> void)
+  (let [t (.t y) n (tree/node t i) op (.whole n) name (.name (ops/op op)) form (looks/op-form op) uid (.uid (here y))]
+    (cond
+      (= form looks/INFIX)
+        (do
+          (operand! y (tree/kid t i 0) (needs? t i 0))
+          (write! y " ") (write! y name)
+          (when (edit/letter? (get name 0)) (write! y " "))
+          (operand! y (tree/kid t i 1) (needs? t i 1)))
+      (= op ops/NEGATE)
+        (let [c (tree/kid t i 0) kind (tree/kind-of t c)]
+          (write! y "-")
+          (operand! y c (or (needs? t i 0) (or (= kind k/NUM) (or (= kind k/INT) (= kind k/HOLE))))))
+      (= form looks/PREFIX) (do (write! y name) (write! y " ") (operand! y (tree/kid t i 0) (needs? t i 0)))
+      :else (do (write! y name) (write! y "(") (beside! y i 0 uid) (write! y ")")))
+    (do)))
+(defn needs? [(t (ptr Tree)) (i i64) (c i64)] (-> bool)
+  (let [x (tree/node t (tree/kid t i c))]
+    (edit/brackets? (.whole (tree/node t i)) c (.kind x) (if (= (.kind x) k/OP) (.whole x) -1))))
+
+(defn pipe! [(y (ptr Typist)) (i i64) (uid i64)] (-> void)
+  (let [t (.t y) first (tree/kid t i 0)]
+    (write! y (.typed (looks/look-of (tree/kind-of t first)))) (write! y " ")
+    (pieces! y first (child y uid 0))
+    (for [n (range 1 (tree/kid-count t i))]
+      (until! y edit/ENTER uid n)
+      (fill! y (tree/kid t i n))))
+  (do))
+
+;;; What must be so, and what there is then, of a case that is there.
+(defn case! [(y (ptr Typist)) (i i64) (uid i64)] (-> void)
+  (beside! y (tree/kid (.t y) i 0) 0 (child y uid 0))
+  (until! y edit/TAB uid 1)
+  (fill! y (tree/kid (.t y) i 1)))
+
+(defn table! [(y (ptr Typist)) (i i64) (uid i64)] (-> void)
+  (let [t (.t y)]
+    (write! y "table ")
+    (beside! y (tree/kid t i 0) 0 (child y uid 0))
+    (for [n (range 1 (tree/kid-count t i))]
+      (let [case (tree/kid t i n) (mut left) 60]
+        (when (= n 1) (press! y edit/TAB))
+        ; a new case is one that has a hole for what must be
+        (while (and (> n 1) (and (> left 0) (and (not (stuck? y)) (not (hole-here? y (child y (child y uid n) 0) 0))))) (press! y edit/ENTER) (set! left (- left 1)))
+        (when (= left 0) (stuck! y "Enter leads to no new case"))
+        (if (= (tree/kind-of t case) k/CASE)
+            (case! y case (child y uid n))
+            ; in a template, what makes the cases is put in place of one
+            (do (select! y (child y uid n)) (fill! y case))))))
+  (do))
+
+;;; Types what is in a node that is there already, piece by piece.
+(defn pieces! [(y (ptr Typist)) (i i64) (uid0 i64)] (-> void)
+  (let [t (.t y) (mut uid) uid0 at0 (tree/find-uid (mine y) uid0) up (if (= at0 tree/NONE) tree/NONE (tree/parent (mine y) at0))
+        up-uid (if (= up tree/NONE) -1 (.uid (tree/node (mine y) up))) place (if (= up tree/NONE) 0 (tree/place-in-parent (mine y) at0)) n (tree/node t i) pieces (looks/pieces-of t i) (mut done) -1 (mut trigger) ""]
+    (for [j (range 0 (len pieces))]
+      (let [p (get pieces j)]
+        (unless (stuck? y)
+          (cond
+            (= (.what p) looks/OPEN) (set! trigger (.word (get pieces (+ j 1))))
+            (= (.what p) looks/CLOSE) (set! trigger "")
+            (= (.what p) looks/ATOM)
+              ; a name, and what is in brackets after it
+              (let [list (bracketed (.kind n)) whose (if (= list 1) (tree/kid t i 0) i) has (and (>= list 0) (> (tree/kid-count t whose) 0))]
+                (unless (= (tree/kind-of (mine y) (tree/find-uid (mine y) uid)) k/HOLE) (to-atom! y (if (= (.kind n) k/STORED) edit/RIGHT edit/TAB) uid))
+                (write! y (atom-text n))
+                (if has
+                    (do (write! y "(") (beside! y whose 0 (around y)) (write! y ")") (set! done 0))
+                    (write! y " "))
+                ; what other parts can refer to has its own number once it has a name
+                (when (>= up-uid 0) (set! uid (child y up-uid place)))
+                (when (>= list 0) (set! done 0)))
+            (= (.kid p) done) (do)
+            (= (.what p) looks/KID) (piece! y i (.kid p) uid trigger)
+            (= (.what p) looks/LINES)
+              (when (> (tree/kid-count t i) (.kid p)) (when (< (child y uid (.kid p)) 0) (begin-lines! y i (.kid p) uid)) (lines! y i (.kid p) uid))
+            (= (.what p) looks/BESIDE)
+              (when (> (tree/kid-count t i) (.kid p))
+                (when (and (> (len trigger) 0) (< (child y uid (.kid p)) 0)) (write! y trigger) (write! y " "))
+                (beside! y i (.kid p) uid))
+            :else (do))
+          (do)))))
+  (do))
+;;; What is typed for the atom of a node.
+(defn atom-text [(n tree/Node)] (-> String)
+  (case (.atom (k/kind (.kind n)))
+    #\w (format (malloc-allocator) "{}" (.whole n))
+    #\t (let [(mut b) (StringBuilder::new (malloc-allocator))] (text/write-text! (mut b) (.name n)) (finish! (mut b)))
+    (.name n)))
+;;; What the cursor's node is in.
+(defn around [(y (ptr Typist))] (-> i64)
+  (let [t (mine y) p (tree/parent t (tree/find-uid t (.uid (here y))))] (if (= p tree/NONE) -1 (.uid (tree/node t p)))))
+;;; Whether what is in brackets after a name is in the node itself (0) or in its first child (1).
+(defn bracketed [(kind i64)] (-> i64) (looks/list-after kind false))
+
+;;; The first of a list of moves or states is made by the word for it.
+(defn begin-lines! [(y (ptr Typist)) (i i64) (from i64) (uid i64)] (-> void)
+  (let [t (.t y) first (tree/kid t i from)]
+    (write! y (.typed (looks/look-of (tree/kind-of t first)))) (write! y " ")
+    (press! y edit/UNDO)
+    (press! y edit/REDO)
+    (do)))
+
+(defn piece! [(y (ptr Typist)) (i i64) (n i64) (uid i64) (trigger String)] (-> void)
+  (let [t (.t y) wanted (and (< n (tree/kid-count t i)) (not (looks/nothing-in? t (tree/kid t i n)))) mine-uid (child y uid n)
+        mt (mine y) there (and (>= mine-uid 0) (not (looks/nothing-in? mt (tree/find-uid mt mine-uid))))]
+    (cond
+      (not wanted) (when there (until! y edit/TAB uid n) (press! y edit/BACKSPACE))
+      :else
+        (let [c (tree/kid t i n) kind (tree/kind-of t c)]
+          (unless there
+            (if (> (len trigger) 0) (do (write! y trigger) (write! y " ")) (stuck! y (format (malloc-allocator) "nothing leads to child {} of a `{}`" n (k/kind-name (tree/kind-of t i))))))
+          (let [now (child y uid n)]
+            (cond
+              (stuck? y) (do)
+              ; what must be there and has a name, is there
+              (and (starts-with? (k/slot-at (tree/kind-of t i) n) "k:") (!= (.atom (k/kind kind)) #\-)) (pieces! y c now)
+              (= kind k/ROWS) (beside! y c 0 now)
+              (and (k/can-be-empty? kind) (and (= (k/slot-at (tree/kind-of t i) n) (format (malloc-allocator) "k:{}" (k/kind-name kind))) (>= (looks/only-piece kind) 0)))
+                (case (looks/only-piece kind)
+                  looks/BESIDE (beside! y c 0 now)
+                  looks/LINES (lines! y c 0 now)
+                  looks/KID (fill! y (tree/kid t c 0))
+                  (pieces! y c now))
+              :else (do (until! y edit/TAB uid n) (fill! y c)))))))
+  (do))
+
+;;; Types what is in a part that is there, but for what is in it.
+(defn whole! [(y (ptr Typist)) (i i64) (uid i64)] (-> void)
+  (let [t (.t y) kind (tree/kind-of t i)]
+    (case kind
+      k/FUNCTION
+        (do
+          (press! y edit/WIDER)
+          (when (> (tree/kid-count t (tree/kid t i 0)) 0) (write! y "(") (beside! y (tree/kid t i 0) 0 (child y uid 0)) (write! y ")"))
+          (piece! y i 1 uid "") (piece! y i 2 uid ""))
+      k/SHAPE (lines! y i 0 uid)
+      k/CHOICE (lines! y i 0 uid)
+      k/REGION (piece! y i 0 uid "inside")
+      (pieces! y i uid))))
+
+;;; Types a whole part; "" if what comes out says the same, or what went wrong.
+(defn retype [(b (ptr Base)) (p (ptr Part)) (keys (ptr i64))] (-> String)
+  (base/refresh-names! b p)
+  (let [t (.tree p) root (base/root p) kind (base/root-kind p) a (malloc-allocator)
+        blank (match (text/tree-from (.fresh (looks/look-of kind))) (Ok [x] x) (Err [f] (panic "a new `{}` cannot be read: {}" (k/kind-name kind) (.says f))))
+        e (edit/edit b blank)
+        (mut y) (Typist :e e :t t :keys 0 :typed (StringBuilder::new a) :stuck "") yp (cast (ptr Typist) (mut y)) uid (.uid (tree/node blank (.root blank)))]
+    (whole! yp root uid)
+    (store! keys (+ (load keys) (.keys y)))
+    (let [mine (unnumbered (text/to-text (edit/shown e) (.root (edit/shown e)))) wanted (unnumbered (text/to-text t root))]
+      (cond (stuck? yp) (format a "{}\n   typed: {}\n   made: {}" (.stuck y) (as-str (.typed y)) mine)
+            (= mine wanted) ""
+            :else (format a "it says something else\n   typed: {}\n   made: {}\n   wanted: {}" (as-str (.typed y)) mine wanted)))))
+
+;;; A part's text without the numbers of its members, which go by the order in which they were
+;;; made, and on one line.
+(defn unnumbered [(s String)] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) (mut skip) false (mut space) false]
+    (for [c (bytes s)]
+      (cond (= c #\#) (set! skip true)
+            (and skip (edit/digit? c)) (do)
+            (or (= c #\space) (= c #\newline)) (do (set! skip false) (set! space true))
+            :else (do (set! skip false) (when space (push! (mut b) #\space) (set! space false)) (push! (mut b) c)))
+      (do))
+    (finish! (mut b))))
+
+(defn retype-all! [(b (ptr Base))] (-> i64)
+  (let [(mut bad) 0 (mut keys) 0 (mut n) 0]
+    (for [p (.parts b)]
+      (unless (or (.gone p) (!= (.made-by p) 0))      ; what a kind makes, nobody types
+        (set! n (+ n 1))
+        (let [s (retype b p (mut keys))] (when (> (len s) 0) (set! bad (+ bad 1)) (println "{}: {}" (.name p) s)))))
+    (println "{} parts typed again with {} keys, {} went wrong" n keys bad)
+    bad))
+
+;;; ---- keys at random ------------------------------------------------------------------------------
+
+(defstruct Dice [(x u64)])
+(defn roll! [(d (ptr Dice)) (n i64)] (-> i64)
+  (let [(mut x) (.x d)]
+    (set! x (^ x (<< x 13))) (set! x (^ x (>> x 7))) (set! x (^ x (<< x 17)))
+    (set! (.x d) x)
+    (cast i64 (% (>> x 11) (cast u64 n)))))
+
+(def WORDS ["a" "x" "if " "let " "from " "g" "roll" "point(" "and " "state " "on " "12" "1.5" "else " "table " "where " "sum " "do " "is " "not " "sqrt(" "Watch." "Guard(" "case " "\"hi\"" "=" "." "," "(" ")" "+" "-" "*" "/" "<" ">" ":" " " "!" "event " "with " "when " "go " "first " "during " "has " "told " "yes " "no " "any " "mix(" "distance(" "number" "?" "while " "tell " "row " "field " "as " "to "])
+
+;;; What is typed in a kind.
+(def KIND-WORDS ["form " "slots=" "looks=" "new=" "is=" "shows=" "typed=" "place=" "atom=" "refers=" "says=" "\"e\"" "\"e e\"" "\"e e e\"" "\"k:dot\"" "\"k:point-of*\"" "\"s*\"" "\"part\"" "\"0*\"" "\"at 0 : 1\"" "\"1+:*0\"" "\"b\"" "\"r\"" "\"\"" "the " "0 " "1 " "2 " "@" "itself " "within " "for-each " "only " "again " "from-root " "noted " "unless-noted " "matching " "check " "gap " "gives " "dot " "point-of " "curve " "function " "test " "+" "(" ")" "," "x" "if " "Curve " "?"])
+
+(defn keys! [(b (ptr Base)) (seed i64) (presses i64)] (-> i64)
+  (let [(mut d) (Dice :x (cast u64 (+ (* seed 7919) 12345))) (mut bad) 0 (mut all) 0]
+    (for [_ (range 0 200)] (roll! (mut d) 2))
+    (while (and (< all presses) (= bad 0))
+      (let [p (get (.parts b) (roll! (mut d) (len (.parts b)))) start (tree/new-tree) (mut typed) (StringBuilder::new (malloc-allocator))]
+        (set! (.root start) (tree/copy! start (.tree p) (base/root p) true))
+        (let [e (edit/edit b start) (mut trees) (ArrayList::new [u64] (malloc-allocator)) (mut last) (.tree e)]
+          (push! (mut trees) (tree/digest (.tree e) (.root (.tree e))))
+          (block :one
+            (for [_ (range 0 60)]
+              (set! all (+ all 1))
+              (if (= (roll! (mut d) 5) 0)
+                  (let [key (get [edit/ENTER edit/TAB edit/BACK-TAB edit/BACKSPACE edit/LEFT edit/RIGHT edit/WIDER edit/ESCAPE edit/EARLIER edit/LATER edit/DELETE edit/BACKSPACE edit/BACKSPACE edit/ENTER] (roll! (mut d) 14))]
+                    (format! (mut typed) "<{}>" key)
+                    (edit/key! e key))
+                  (let [w (get WORDS (roll! (mut d) (len WORDS)))]
+                    (push-str! (mut typed) w)
+                    (for [c (bytes w)]
+                      (edit/type! e c)
+                      (when (!= (.tree e) last) (push! (mut trees) (tree/digest (.tree e) (.root (.tree e)))) (set! last (.tree e))))))
+              (when (!= (.tree e) last) (push! (mut trees) (tree/digest (.tree e) (.root (.tree e)))) (set! last (.tree e)))
+              (let [t (.tree e) s (edit/shown e) (mut w) (edit/trouble t (.root t) false) says (text/to-text s (.root s))]
+                (when (= (tree/find-uid t (.uid (.at e))) tree/NONE) (set! w "the cursor is nowhere"))
+                (when (!= (len (.past e)) (- (len trees) 1)) (set! w "a key that changed nothing can be undone, or the other way round"))
+                (match (text/tree-from says)
+                  (Err [f] (set! w (.says f)))
+                  (Ok [o] (when (!= (text/to-text o (.root o)) says) (set! w (format (malloc-allocator) "its text reads as another tree:\n{}\nis read as\n{}\n" says (text/to-text o (.root o)))))))
+                (when (> (len w) 0)
+                  (println "seed {}, {}: {}\n  keys: {}\n  text: {}" seed (.name p) w (as-str typed) (text/to-text t (.root t)))
+                  (set! bad (+ bad 1))
+                  (return-from :one 0))))
+            ; back through all of it, and forward again
+            (edit/key! e edit/ESCAPE)
+            (for [j (range 1 (len trees))]
+              (edit/key! e edit/UNDO)
+              (when (!= (tree/digest (.tree e) (.root (.tree e))) (get trees (- (- (len trees) 1) j))) (println "seed {}: undoing {} steps gives another tree" seed j) (set! bad (+ bad 1)) (return-from :one 0)))
+            (for [j (range 1 (len trees))]
+              (edit/key! e edit/REDO)
+              (when (!= (tree/digest (.tree e) (.root (.tree e))) (get trees j)) (println "seed {}: doing {} steps again gives another tree" seed j) (set! bad (+ bad 1)) (return-from :one 0)))
+            0))))
+    (println "seed {}: {} keys pressed, {} went wrong" seed all bad)
+    bad))

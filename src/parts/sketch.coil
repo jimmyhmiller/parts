@@ -1,0 +1,93 @@
+;;; Shapes that are worked out from example rows.
+;;;
+;;; As long as nothing but one collection uses a shape, the rows of that collection say what the
+;;; shape is: a name given in a row that is no field yet becomes one, and a field whose type is
+;;; still to be said has the type of what the rows give it. Once anything else uses the shape,
+;;; a name that is no field is a mistake like any other.
+(module parts.sketch)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format])
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree :use [Tree])
+(import "parts.base" :as base :use [Base Part])
+(import "parts.types" :as ty :use [Type])
+(import "parts.engine" :as engine :use [Engine])
+(import "parts.show" :as show)
+(import "parts.edit" :as edit :use [Edit])
+
+;;; The shape that the rows of this part say; no part if there is none.
+(defn shape-of [(e (ptr Engine)) (p (ptr Part))] (-> (ptr Part))
+  (let [b (.b e) t (.tree p) root (.root t)]
+    (if (or (.library p) (!= (tree/kind-of t root) k/COLLECTION)) (base/no-part)
+        (let [s (base/find-id b (.part (tree/node t (tree/kid t root 0))))]
+          (if (or (not (base/there? s)) (or (.gone s) (or (.library s) (!= (base/root-kind s) k/SHAPE)))) (base/no-part)
+              (block :one
+                (for [q (.parts b)] (when (and (!= q p) (and (!= q s) (and (not (.gone q)) (show/uses? q (.id s))))) (return-from :one (base/no-part))))
+                s))))))
+
+;;; What the rows call for: a field that is not there, or the type of one that is.
+(defsum Lesson (Nothing) (NewField [(name String)]) (HasType [(field i64) (type String)]))
+
+(defn lesson [(e (ptr Engine)) (p (ptr Part)) (s (ptr Part)) (ed (ptr Edit))] (-> Lesson)
+  (let [t (.tree p) rows (tree/kid t (.root t) 3) st (.tree s) sr (.root st)]
+    (block :found
+      (for [i (range 0 (tree/kid-count t rows))]
+        (let [row (tree/kid t rows i)]
+          (when (and (= (tree/kind-of t row) k/MAKE) (= (.part (tree/node t row)) (.id s)))
+            (for [j (range 0 (tree/kid-count t row))]
+              (let [n (tree/node t (tree/kid t row j))]
+                ; not while its name is being typed
+                (when (and (= (.kind n) k/GIVE) (and (!= (.name n) "?") (not (and (.writing ed) (and (.atom (.at ed)) (= (.uid (.at ed)) (.uid n)))))))
+                  (when (< (field-named st (.name n)) 0) (return-from :found (NewField (.name n))))))))))
+      (for [f (range 0 (tree/kid-count st sr))]
+        (let [x (tree/kid st sr f) n (tree/node st x)]
+          (when (= (.kind n) k/FIELD)
+            (let [now (tree/node st (tree/kid st x 0)) says (type-given e p s (.uid n))]
+              (when (and (> (len says) 0) (or (= (.kind now) k/HOLE) (and (= (.name now) "whole") (= says "number")))) (return-from :found (HasType (.uid n) says)))))))
+      (Nothing))))
+
+(defn field-named [(st (ptr Tree)) (name String)] (-> i64)
+  (block :at
+    (for [f (range 0 (tree/kid-count st (.root st)))]
+      (let [n (tree/node st (tree/kid st (.root st) f))] (when (and (= (.kind n) k/FIELD) (= (.name n) name)) (return-from :at f))))
+    -1))
+
+;;; The name of the type of all that the rows give a field; a whole number is a number too.
+;;; "" if they give nothing yet, or things of several types.
+(defn type-given [(e (ptr Engine)) (p (ptr Part)) (s (ptr Part)) (field i64)] (-> String)
+  (let [t (.tree p) rows (tree/kid t (.root t) 3) c (engine/check-of p) (mut says) ""]
+    (block :mixed
+      (for [i (range 0 (tree/kid-count t rows))]
+        (let [row (tree/kid t rows i)]
+          (when (= (tree/kind-of t row) k/MAKE)
+            (for [j (range 0 (tree/kid-count t row))]
+              (let [g (tree/kid t row j)]
+                (when (and (= (tree/kind-of t g) k/GIVE) (= (.member (tree/node t g)) field))
+                  (let [v (tree/kid t g 0) one (value-type e t v (get (.types c) v))]
+                    (cond (= (len one) 0) (do)
+                          (or (= (len says) 0) (= says one)) (set! says one)
+                          (and (or (= says "whole") (= says "number")) (or (= one "whole") (= one "number"))) (set! says "number")
+                          :else (return-from :mixed "")))))))))
+      says)))
+(defn value-type [(e (ptr Engine)) (t (ptr Tree)) (v i64) (known Type)] (-> String)
+  ; a number says itself what it is: what was wanted there counts for nothing
+  (case (tree/kind-of t v)
+    k/INT "whole" k/NUM "number" k/TEXT "text" k/YES "yes-no" k/NO "yes-no" k/HOLE ""
+    (cond (= (.tag known) ty/PART) (base/name-of (.b e) (.of known))
+          (or (not (ty/known? known)) (or (= (.tag known) ty/NOTHING) (or (< (.tag known) 1) (>= (.tag known) (len base/BUILT-IN))))) ""
+          :else (get base/BUILT-IN (.tag known)))))
+
+;;; `guards` are each a `Guard`; a name that is taken gets `-row`.
+(defn name-of-one [(b (ptr Base)) (many String)] (-> String)
+  (let [a (malloc-allocator) n (len many) (mut out) (StringBuilder::new a) one (if (and (> n 2) (and (= (get many (- n 1)) #\s) (!= (get many (- n 2)) #\s))) (sub many 0 (- n 1)) many) c (get one 0)]
+    (push! (mut out) (if (and (>= c #\a) (<= c #\z)) (- c (: 32 u8)) c))
+    (push-str! (mut out) (sub one 1 (len one)))
+    (while (base/there? (base/find-name b (as-str out))) (push-str! (mut out) "-row"))
+    (finish! (mut out))))
+
+;;; The region that a sketch begins in: the first of the codebase's own, or else for ever.
+(defn first-region [(b (ptr Base))] (-> String)
+  (block :found
+    (for [q (.parts b)] (when (and (not (.gone q)) (and (not (.library q)) (= (base/root-kind q) k/REGION))) (return-from :found (.name q))))
+    "forever"))

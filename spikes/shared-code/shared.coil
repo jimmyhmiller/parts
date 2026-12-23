@@ -1,0 +1,57 @@
+;;; Can one process write code that another runs, from memory both have at one address?
+;;; The parent maps shared memory and forks; the child makes its view executable, the parent
+;;; writes a function there, the child calls it, the parent replaces it, the child calls again.
+(module spike.shared)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.atomic" :as atomic)
+
+(extern mmap :cc (cc/NativeCc::C) [(ptr i8) u64 i32 i32 i32 i64] (-> (ptr i8)))
+(extern mprotect :cc (cc/NativeCc::C) [(ptr i8) u64 i32] (-> i32))
+(extern fork :cc (cc/NativeCc::C) [] (-> i32))
+(extern waitpid :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern _exit :cc (cc/NativeCc::C) [i32] (-> never))
+(extern sys_icache_invalidate :cc (cc/NativeCc::C) [(ptr i8) u64] (-> void))
+
+(defn read-word [(a (ptr i64))] (-> i64) (atomic/read a))
+(defn write-word! [(a (ptr i64)) (v i64)] (-> void) (atomic/store a v))
+(defn wait-for [(a (ptr i64)) (v i64)] (-> void) (while (!= (read-word a) v) 0))
+
+;;; mov x0, #n ; ret
+(defn put-code! [(at (ptr i8)) (n i64)] (-> void)
+  (store! (cast (ptr u32) at) (cast u32 (| 0xD2800000 (<< n 5))))
+  (store! (index (cast (ptr u32) at) 1) (: 0xD65F03C0 u32))
+  (sys_icache_invalidate at 8))
+
+(defn isb! :cc (cc/NativeCc::C) [] (-> void) (p/machine-code (Aarch64) 0xdf 0x3f 0x03 0xd5))
+
+(defn main [] (-> i64)
+  (let [size (: 68719476736 u64)   ; 64 GB of addresses, touched only where used
+        base (mmap (cast (ptr i8) 0) size 3 (: 0x1001 i32) -1 0)
+        words (cast (ptr i64) base)
+        code (index base 0x10000000)]
+    (println "64 GB shared mapping at {}" (cast i64 base))
+    (let [child (fork)]
+      (if (= child 0)
+          (do
+            (let [r (mprotect code 0x100000 5)] (write-word! (index words 3) (+ 100 (cast i64 r))))
+            (let [f (cast (fnptr (cc/NativeCc::C) [] i64) code)]
+              (for [round (range 1 1001)]
+                (wait-for (index words 0) round)
+                (isb!)
+                (write-word! (index words 2) (f))
+                (write-word! (index words 1) round)))
+            (_exit 0))
+          (let [(mut wrong) 0 (mut status) (: 0 i32) start (time/Instant::now)]
+            (for [round (range 1 1001)]
+              (put-code! code round)
+              (write-word! (index words 0) round)
+              (block :w (loop
+                (when (= (read-word (index words 1)) round) (return-from :w 0))
+                (when (!= (waitpid child (mut status) 1) 0)
+                  (println "child ended, status {}, mprotect said {}" status (read-word (index words 3))) (return-from :w 1))))
+              (when (!= (read-word (index words 2)) round) (set! wrong (+ wrong 1))))
+            (println "1000 replacements, {} wrong, {} us each, mprotect {}" wrong
+              (/ (cast f64 (time/Duration::as-nanos (time/Instant::elapsed start))) 1000000.0) (- (read-word (index words 3)) 100))
+            0)))))

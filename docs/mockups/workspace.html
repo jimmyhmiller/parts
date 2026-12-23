@@ -1,0 +1,41 @@
+<!doctype html><link rel=stylesheet href=base.css><body>
+<div class="abs top"><b>Nightwatch</b><span class=dim>canvas: how guards see</span><span class=ok>running, frame 8,214</span><span style="margin-left:auto" class=dim>last edit: <b style="font-size:14px;color:#23262b">can see</b>, 1 part compiled, 3 of 212 tests ran, all pass</span></div>
+
+<div class=region style="left:34px;top:84px;width:760px;height:462px"><span>level &nbsp;(inside forever)</span></div>
+<div class=card style="left:58px;top:112px;width:712px"><h3>guards <span class=k>collection of Guard, 24 rows</span><span class=r>stored as: columns apart ▾</span></h3>
+<table><tr><th>at</th><th>facing</th><th>sight</th><th>brain</th><th>can see player</th></tr>
+<tr style="background:#fff3df"><td>(212, 96)</td><td>184°</td><td>90</td><td>Chasing, 1.2 s</td><td class=live>yes</td></tr>
+<tr><td>(40, 310)</td><td>90°</td><td>90</td><td>Patrolling, stop 3</td><td class=live>no</td></tr>
+<tr><td>(388, 52)</td><td>12°</td><td>140</td><td>Suspicious, 0.4 s</td><td class=live>no</td></tr>
+<tr><td class=dim colspan=5>21 more, or type a row to add one</td></tr></table></div>
+<div class=card style="left:58px;top:350px;width:330px"><h3>Guard <span class=k>shape</span><span class=r>32 bytes</span></h3>
+<table><tr><td>at</td><td class=t>point</td><td class=dim>0–7</td></tr><tr><td>facing</td><td class=t>angle</td><td class=dim>8–11</td></tr><tr><td>sight</td><td class=t>number</td><td class=dim>12–15</td></tr><tr><td>brain</td><td class=t>Watch</td><td class=dim>16–31</td></tr></table></div>
+<div class=card style="left:420px;top:350px;width:350px"><h3>player <span class=k>one Player</span></h3>
+<table><tr><td>at</td><td class=live>(168, 101)</td></tr><tr><td>sneaking</td><td class=live>no</td></tr><tr><td>coins</td><td class=live>7</td></tr></table></div>
+
+<div class=card style="left:852px;top:84px;width:830px"><h3>can see <span class=k>function &nbsp;<span class=t>Guard g, Player p → yes/no</span></span><span class=r>19 instructions, used by 2, 3 tests</span></h3>
+<div class=pad style="display:grid;grid-template-columns:1fr 250px;row-gap:15px;align-items:center">
+<div class=m><i>away</i> = <i>p</i>.at − <i>g</i>.at</div><div class=live>(−44, 5)</div>
+<div class=m><i>near</i> = |<i>away</i>| &lt; <i>g</i>.sight</div><div class=live>44.3 &lt; 90, yes</div>
+<div class=m><i>turn</i> = angle(<i>away</i>) − <i>g</i>.facing</div><div class=live>−10.5°</div></div>
+<div style="padding:4px 14px 14px"><table style="border:1px solid #dcd7cb"><tr><th><span class=m style="font-size:16px"><i>near</i></span></th><th><span class=m style="font-size:16px">|<i>turn</i>| &lt; 35°</span></th><th>p.sneaking</th><th>result</th></tr>
+<tr><td>no</td><td class=dim>any</td><td class=dim>any</td><td>no</td></tr>
+<tr style="background:#fff3df"><td>yes</td><td>yes</td><td class=dim>any</td><td><b>yes</b></td></tr>
+<tr><td>yes</td><td>no</td><td>yes</td><td>no</td></tr>
+<tr><td>yes</td><td>no</td><td>no</td><td><span class=hole>? yes/no</span></td></tr></table>
+<div class=dim style="margin-top:8px;font-size:13px">One case is unfinished. The game pauses only if a guard reaches it.</div></div></div>
+
+<div class=card style="left:852px;top:566px;width:830px"><h3>raise alarm <span class=k>function &nbsp;<span class=t>level → writes guards</span></span><span class=r>one loop, no allocation</span></h3>
+<div class=pad style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px">
+<div class=step><b>guards</b><br><span class=live>24 rows</span></div>
+<div class=step><b>where</b> can see (g, player)<br><span class=live>1 row</span><br><span class=live>(212, 96)</span></div>
+<div class=step><b>near</b> within 120 of g<br><span class=live>4 rows</span><br><span class=live>(188, 40) (251, 133)…</span></div>
+<div class=step><b>each</b> send <i>heard</i> to brain<br><span class=live>4 sent</span><br><span style="color:#9b3524">writes guards</span></div></div></div>
+
+<div class=card style="left:34px;top:600px;width:760px"><h3 style="font-weight:400;font-size:16px">Guard → number<span class=r>search: name, type, used by, changed</span></h3>
+<table><tr style="background:#e9eff7"><td><b>distance walked</b></td><td class=t>Guard g → number</td><td class=dim>changed 2 min ago</td></tr>
+<tr><td><b>boredom</b></td><td class=t>Guard g, time t → number</td><td class=dim>used by Watch</td></tr>
+<tr><td><b>hearing range</b></td><td class=t>Guard g → number</td><td class=dim>used by raise alarm</td></tr></table></div>
+
+<div class=card style="left:34px;top:838px;width:760px"><h3>seen from behind <span class=k>test of can see</span><span class=r><span class=ok>passes</span>, ran just now</span></h3><div class=pad>A guard facing <span class=t>0°</span> with the player at <span class=t>(−20, 0)</span>, sneaking: <b>can see</b> is <b>no</b></div></div>
+<div class=card style="left:852px;top:796px;width:830px"><h3>time <span class=k>last 20 seconds kept</span><span class=r>drag to go back, runs with today's code</span></h3><div class=pad style="height:74px;position:relative"><div style="height:8px;background:#e4dfd3;border-radius:4px;margin-top:12px"></div><div class=abs style="left:14px;top:24px;width:640px;height:8px;background:#8d99a8;border-radius:4px"></div><div class=abs style="left:648px;top:16px;width:4px;height:24px;background:#c46a10"></div><div class=abs style="left:590px;top:46px;font-size:12.5px;color:#a2540a">guard 1 starts chasing</div></div></div>

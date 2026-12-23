@@ -1,0 +1,147 @@
+;;; What a word that is being typed could become, the likeliest first.
+(module parts.complete)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [format])
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree)
+(import "parts.base" :as base :use [Part])
+(import "parts.types" :as ty :use [Type])
+(import "parts.engine" :as engine :use [Engine])
+(import "parts.looks" :as looks)
+(import "parts.show" :as show)
+(import "parts.edit" :as edit :use [Edit])
+
+(defstruct Candidate [(word String) (says String) (opens bool) (score i64)])     ; `opens`: a `(` goes after it
+
+(defn offer! [(out (ptr (ArrayList Candidate))) (typed String) (word String) (says String) (opens bool) (more i64)] (-> void)
+  (let [at (show/find-any word typed)]
+    (when (and (>= at 0) (text-name? word))
+      (block :once
+        (for [c out] (when (= (.word c) word) (return-from :once 0)))
+        (push! out (Candidate :word word :says says :opens opens :score (+ more (if (= word typed) 100000 0) (if (= at 0) 1000 0) (- 60 (if (< (len word) 60) (len word) 60)))))
+        0)))
+  (do))
+(defn text-name? [(w String)] (-> bool) (and (> (len w) 0) (!= w "?")))
+
+;;; Everything the cursor's word can be, for the part it is in. When nothing is typed yet only
+;;; what has the type that is wanted is offered.
+(defn candidates [(e (ptr Engine)) (p (ptr Part)) (ed (ptr Edit))] (-> (ArrayList Candidate))
+  (let [(mut l) (ArrayList::new [Candidate] (malloc-allocator)) out (cast (ptr (ArrayList Candidate)) (mut l)) t (.tree ed) at (.at ed) i (tree/find-uid t (.uid at)) n (tree/node t i) w (edit/word ed) b (.b e)]
+    (cond
+      (and (> (len w) 0) (= (get w 0) #\")) (do)
+      (.atom at) (names! e p ed i w out)
+      :else
+        (let [slot (if (= (.parent n) tree/NONE) "" (k/slot-at (tree/kind-of t (.parent n)) (tree/place-in-parent t i))) in (if (= (.parent n) tree/NONE) -1 (tree/kind-of t (.parent n)))
+              want (type-of p (.uid n)) hole (= (.kind n) k/HOLE)]
+          (cond
+            (= slot "k:give") (gives! b (tree/node t (.parent n)) w out)
+            (= slot "k:any") (variants! b w out)
+            (starts-with? slot "k:") (do)
+            :else
+              (do
+                (when (!= slot "y")
+                  (let [(mut scope) (ArrayList::new [i64] (malloc-allocator))]
+                    (tree/in-scope! t i (mut scope))
+                    (for [x scope] (let [q (tree/node t x)] (offer! out w (.name q) "here" false (+ 300 (bonus want (bound-type e p t x))))))
+                    (free! (mut scope))))
+                (for [q (.parts b)]
+                  (unless (.gone q) (part! e q w slot want out)))
+                (when (= slot "y") (for [x base/BUILT-IN] (offer! out w x "type" false 200)))
+                (when (!= slot "y")
+                  (when (> (len w) 0)
+                    (for [o (range 0 (ops/op-count))]
+                      (let [x (ops/op o)] (when (edit/letter? (get (.name x) 0)) (when (or (not hole) (not (ops/infix? o))) (offer! out w (.name x) "operator" (= (looks/op-form o) looks/APPLIED) 0)))))))
+                (when (> (len w) 0)
+                  (for [q (range 0 (k/kind-count))]
+                    (let [x (looks/look-of q)] (when (and (> (len (.typed x)) 0) (>= (edit/kind-typed ed (.typed x) slot in) 0)) (offer! out w (.typed x) (k-says q) false 100)))))))))
+    (sort-by-score! out)
+    (while (> (len l) 9) (pop! (mut l)))
+    l))
+(defn k-says [(q i64)] (-> String) (.says (k/kind q)))
+
+(defn bonus [(want Type) (have Type)] (-> i64) (if (and (ty/known? want) (and (= (.tag want) (.tag have)) (= (.of want) (.of have)))) 500 0))
+(defn type-of [(p (ptr Part)) (uid i64)] (-> Type)
+  (let [i (tree/find-uid (.tree p) uid) c (engine/check-of p)] (if (or (= i tree/NONE) (>= i (len (.types c)))) (ty/simple ty/UNKNOWN) (get (.types c) i))))
+;;; Of something in scope: what it is a name for.
+(defn bound-type [(e (ptr Engine)) (p (ptr Part)) (t (ptr tree/Tree)) (i i64)] (-> Type)
+  (let [n (tree/node t i)]
+    (case (.kind n)
+      k/PARAM (written e t (tree/kid t i 0)) k/CHANGE (written e t (tree/kid t i 0))
+      k/LET (type-of p (.uid (tree/node t (tree/kid t i 0)))) k/VAR (type-of p (.uid (tree/node t (tree/kid t i 0)))) k/ALIAS (type-of p (.uid (tree/node t (tree/kid t i 0))))
+      k/RANGE (ty/simple ty/WHOLE)
+      (ty/simple ty/UNKNOWN))))
+(defn written [(e (ptr Engine)) (t (ptr tree/Tree)) (i i64)] (-> Type)
+  (let [(mut r) (ty/reads (.b e) (fnptr-of engine/say)) x (ty/type-at t i (mut r))] (free! (mut (.all r))) x))
+
+(defn part! [(e (ptr Engine)) (q (ptr Part)) (w String) (slot String) (want Type) (out (ptr (ArrayList Candidate)))] (-> void)
+  (let [kind (base/root-kind q) t (.tree q) b (.b e) own (if (.library q) 0 50)]
+    (cond
+      (= slot "y") (when (base/type? b q) (offer! out w (.name q) (show/kind-word q) false (+ 200 own)))
+      (and (= (.made-by q) 0) (base/there? (base/called b q)))
+        (let [f (base/called b q) gives (written e (.tree f) (tree/kid (.tree f) (base/root f) 1)) fits (bonus want gives)]
+          (when (or (> (len w) 0) (> fits 0)) (offer! out w (.name q) (show/signature b f) true (+ own fits))))
+      (or (= kind k/CELL) (= kind k/COLLECTION)) (when (> (len w) 0) (offer! out w (.name q) (show/kind-word q) false (+ own 40 (if (= kind k/CELL) (bonus want (written e t (tree/kid t (base/root q) 0))) 0))))
+      (= kind k/SHAPE) (when (or (> (len w) 0) (> (bonus want (ty/part-type (.id q))) 0)) (offer! out w (.name q) "a new one" true (+ own (bonus want (ty/part-type (.id q))))))
+      (= kind k/REGION) (when (> (len w) 0) (offer! out w (.name q) "region" false own))
+      (base/there? (base/choice-of b q))
+        (when (> (len w) 0)
+          (let [c (base/choice-of b q) ct (.tree c)]
+            (for [v (range 0 (ty/variant-count ct))]
+              (offer! out w (format (malloc-allocator) "{}.{}" (.name q) (.name (tree/node ct (ty/variant-node ct v)))) (show/kind-word q) true (+ own (bonus want (ty/part-type (.id c))))))))
+      :else (do))
+    (do)))
+
+(defn members! [(t (ptr tree/Tree)) (i i64) (kind i64) (w String) (says String) (out (ptr (ArrayList Candidate)))] (-> void)
+  (for [c (range 0 (tree/kid-count t i))] (let [x (tree/node t (tree/kid t i c))] (when (= (.kind x) kind) (offer! out w (.name x) says false 300)))))
+
+(defn gives! [(b (ptr base/Base)) (make tree/Node) (w String) (out (ptr (ArrayList Candidate)))] (-> void)
+  (let [q (base/find-id b (.part make))] (when (and (base/there? q) (= (base/root-kind q) k/SHAPE)) (members! (.tree q) (base/root q) k/FIELD w "field" out))) (do))
+(defn variants! [(b (ptr base/Base)) (w String) (out (ptr (ArrayList Candidate)))] (-> void)
+  (offer! out w "yes" "" false 400) (offer! out w "no" "" false 400) (offer! out w "any" "whatever it is" false 400)
+  (which! b w out))
+(defn which! [(b (ptr base/Base)) (w String) (out (ptr (ArrayList Candidate)))] (-> void)
+  ; what is made of others is here too, by the name of what it is of
+  (for [q (.parts b)] (when (and (not (.gone q)) (= (base/root-kind q) k/CHOICE)) (members! (.tree q) (base/root q) k/VARIANT w (.name q) out))))
+
+;;; Names that refer to something: a field of what is before the dot, a state, an event.
+(defn names! [(e (ptr Engine)) (p (ptr Part)) (ed (ptr Edit)) (i i64) (w String) (out (ptr (ArrayList Candidate)))] (-> void)
+  (let [t (.tree ed) n (tree/node t i) b (.b e)]
+    (case (.kind n)
+      k/GET (let [of (type-of p (.uid (tree/node t (tree/kid t i 0)))) q (base/find-id b (.of of))]
+              (when (and (base/there? q) (= (.tag of) ty/PART)) (members! (.tree q) (base/root q) k/FIELD w "field" out)))
+      k/IN (which! b w out)
+      k/TELL (told! b w out)
+      k/STORED (do (offer! out w "rows" "each row together" false 0) (offer! out w "columns" "each field by itself" false 0))
+      k/GIVE (gives! b (tree/node t (.parent n)) w out)
+      k/CALL (for [q (.parts b)] (when (and (not (.gone q)) (and (= (.made-by q) 0) (base/there? (base/called b q)))) (offer! out w (.name q) (show/signature b (base/called b q)) false 0)))
+      ; a form of some kind, that refers to others in the same part
+      (let [to (k/refers (.kind n))]
+        (when (> (len to) 0)
+          (for [j (range 0 (tree/size t))] (let [x (tree/node t j)] (when (and (k/stands-for? (.kind x) to) (>= (tree/place-in-parent t j) 0)) (offer! out w (.name x) to false 300)))))))))
+;;; Everything that something can be told: what each part's kind makes a function of, for
+;;; something in the part that has a name.
+(defn told! [(b (ptr base/Base)) (w String) (out (ptr (ArrayList Candidate)))] (-> void)
+  (for [q (.parts b)]
+    (when (and (!= (.made-by q) 0) (and (not (.gone q)) (= (base/root-kind q) k/FUNCTION)))
+      (match (parse-int (.role q))
+        (Some [uid]
+          (let [src (base/find-id b (.made-by q)) i (tree/find-uid (.tree src) uid)]
+            (when (!= i tree/NONE) (offer! out w (.name (tree/node (.tree src) i)) (.name src) false 300))))
+        (None [] (do)))))
+  (do))
+
+(defn sort-by-score! [(l (ptr (ArrayList Candidate)))] (-> void)
+  (for [i (range 1 (len l))]
+    (let [x (get l i) (mut j) (- i 1)]
+      (while (and (>= j 0) (< (.score (get l j)) (.score x))) (set! l (+ j 1) (get l j)) (set! j (- j 1)))
+      (set! l (+ j 1) x)))
+  (do))
+
+;;; Types the rest of a candidate, and what goes after it.
+(defn accept! [(ed (ptr Edit)) (c Candidate)] (-> void)
+  (edit/write! ed (.word c))
+  (cond (.opens c) (edit/type! ed #\()
+        (block :gap (let [(mut l) (edit/spots ed) (mut more) false] (for [s l] (when (and (edit/gap? ed s) (or (!= (.uid s) (.uid (.at ed))) (!= (.atom s) (.atom (.at ed))))) (set! more true))) (free! (mut l)) more)) (edit/key! ed edit/TAB)
+        :else (edit/type! ed #\space)))

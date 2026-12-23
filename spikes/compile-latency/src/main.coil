@@ -1,0 +1,56 @@
+;;; How long from CIR to runnable code, for one definition, in this process.
+(module spike.main)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.slice" :use [sort])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.code" :as code)
+
+;;; f(a, b): a chain of `size` operations.
+(defn build! [(f (ptr cir/Func)) (size i64) (seed i64)] (-> void)
+  (cir/set-block! f (cir/new-block! f))
+  (let [a (cir/arg! f cop/T-I64 false)
+        b (cir/arg! f cop/T-I64 false)
+        (mut x) a (mut y) b]
+    (for [i (range 0 size)]
+      (let [t (if (= (% i 3) 0) (cir/op2! f cop/OP-MUL cop/T-I64 x y 0 0)
+               (if (= (% i 3) 1) (cir/op2! f cop/OP-ADD cop/T-I64 x (cir/iconst! f (+ seed i)) 0 0)
+                                 (cir/op2! f cop/OP-XOR cop/T-I64 x y 0 0)))]
+        (set! y x) (set! x t)))
+    (cir/ret1! f x)
+    (cir/finish! f)))
+
+(defn by-size :cc (cc/NativeCc::C) [(a (ref i64)) (b (ref i64))] (-> i64) (- a b))
+
+(defn timed [(m (ptr code/Maker)) (size i64) (level i64) (n i64)] (-> void)
+  (let [(mut all) (ArrayList::new [i64] (malloc-allocator)) (mut sink) 0 (mut bytes) 0]
+    (for [i (range 0 n)]
+      (let [start (time/Instant::now)
+            (mut f) (cir/Func::new)
+            fp (p/cast (ptr cir/Func) (mut f))]
+        (build! fp size i)
+        (code/mapping! m fp level)
+        (let [(mut made) (code/make! m fp level)
+              run (p/cast (fnptr (cc/NativeCc::C) [i64 i64] i64) (p/cast (ptr i8) (.at made)))
+              r (run 3 5)
+              e (time/Duration::as-nanos (time/Instant::elapsed start))]
+          (set! sink (^ sink r)) (set! bytes (.size made))
+          (push! (mut all) (cast i64 e))
+          (cir/func-free! fp)
+          (code/free-code! (p/cast (ptr code/Made) (mut made))))))
+    (let [first (get all 0)]
+      (sort (slice all) (fnptr-of by-size))
+      (println "ops {:>5} level {}: median {:>8.1} us  p99 {:>8.1} us  max {:>8.1} us  first {:>8.1} us  ({} bytes) {}" size level
+        (/ (cast f64 (get all (/ n 2))) 1000.0) (/ (cast f64 (get all (/ (* n 99) 100))) 1000.0)
+        (/ (cast f64 (get all (- n 1))) 1000.0) (/ (cast f64 first) 1000.0) bytes (& sink 1)))
+    (free! (mut all))))
+
+(defn main [] (-> i64)
+  (let [m (code/maker)]
+    (for [size [10 50 200 1000]]
+      (for [level [0 2]] (timed m size level 500)))
+    0))

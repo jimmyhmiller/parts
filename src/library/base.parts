@@ -1,0 +1,155 @@
+; What every program can use, written in the language itself. Each part has a fixed identity,
+; so that programs, and the engine for `now`, can refer to it.
+
+(part forever 0000000000001001 (region))
+(part frame 0000000000001002 (region forever))
+
+; ---- time and chance
+(part now 0000000000001010 (one precise forever 0.0))
+(part passed 0000000000001011 (one number forever 0.0166666675))
+(part dice 0000000000001012 (one whole forever 88172645463325252))
+(part roll 0000000000001013
+  (function (params) number
+    (do
+      (set dice (bit-xor dice (shift-left dice 13)))
+      (set dice (bit-xor dice (shift-right dice 7)))
+      (set dice (bit-xor dice (shift-left dice 17)))
+      (/ (number-of (bit-and dice 16777215)) 16777216.0))))
+(part between 0000000000001014
+  (function (params (param low number) (param high number)) number (+ low (* (roll) (- high low)))))
+
+; ---- places and colours
+(part point 0000000000001020 (shape (field x#1 number 0.0) (field y#2 number 0.0)))
+(part at 0000000000001021 (function (params (param x number) (param y number)) point (point :x x :y y)))
+(part toward 0000000000001022
+  (function (params (param from point) (param to point) (param far number)) point
+    (do
+      (let way (- to from))
+      (let long (length way))
+      (if (<= long far) to (+ from (* way (/ far long)))))))
+(part distance 0000000000001023 (function (params (param a point) (param b point)) number (length (- a b))))
+(part direction 0000000000001024 (function (params (param angle number)) point (point :x (cos angle) :y (sin angle))))
+(part angle-of 0000000000001025 (function (params (param p point)) number (atan2 (. p y) (. p x))))
+(part turn 0000000000001026
+  (function (params (param from number) (param to number)) number
+    (- (mod (+ (- to from) 3.1415927) 6.2831855) 3.1415927)))
+(part mix 0000000000001027
+  (function (params (param a number) (param b number) (param how-far number)) number (+ a (* (- b a) how-far))))
+(part limit 0000000000001028
+  (function (params (param x number) (param low number) (param high number)) number (min (max x low) high)))
+(part color 0000000000001030
+  (shape (field red#1 number 1.0) (field green#2 number 1.0) (field blue#3 number 1.0) (field alpha#4 number 1.0)))
+(part rgb 0000000000001031
+  (function (params (param red number) (param green number) (param blue number)) color (color :red red :green green :blue blue)))
+(part faded 0000000000001032
+  (function (params (param c color) (param alpha number)) color
+    (color :red (. c red) :green (. c green) :blue (. c blue) :alpha (* (. c alpha) alpha))))
+
+; ---- drawing: what is in `drawing` at the end of a frame is what is seen
+(part figure 0000000000001040
+  (choice (variant disc#1) (variant ring#2) (variant box#3) (variant line#4) (variant sector#5) (variant words#6) (variant digits#7)))
+(part mark 0000000000001041
+  (shape
+    (field what#1 figure)
+    (field at#2 point)
+    (field to#3 point (point))           ; a line's end; a box's size; a sector's angles
+    (field size#4 number 1.0)            ; a radius, a line's width, a text's height
+    (field color#5 color (color))
+    (field words#6 text "")
+    (field value#7 number 0.0)))
+(part drawing 0000000000001042 (collection mark frame (stored rows)))
+(part draw-disc 0000000000001043
+  (function (params (param at point) (param radius number) (param c color)) nothing
+    (add drawing (mark :what (figure.disc) :at at :size radius :color c))))
+(part draw-ring 0000000000001044
+  (function (params (param at point) (param radius number) (param c color)) nothing
+    (add drawing (mark :what (figure.ring) :at at :size radius :color c))))
+(part draw-box 0000000000001045
+  (function (params (param at point) (param size point) (param c color)) nothing
+    (add drawing (mark :what (figure.box) :at at :to size :color c))))
+(part draw-line 0000000000001046
+  (function (params (param from point) (param to point) (param width number) (param c color)) nothing
+    (add drawing (mark :what (figure.line) :at from :to to :size width :color c))))
+(part draw-sector 0000000000001047
+  (function (params (param at point) (param radius number) (param from number) (param to number) (param c color)) nothing
+    (add drawing (mark :what (figure.sector) :at at :to (point :x from :y to) :size radius :color c))))
+(part draw-words 0000000000001048
+  (function (params (param at point) (param height number) (param words text) (param c color)) nothing
+    (add drawing (mark :what (figure.words) :at at :size height :words words :color c))))
+(part draw-number 0000000000001049
+  (function (params (param at point) (param height number) (param value number) (param c color)) nothing
+    (add drawing (mark :what (figure.digits) :at at :size height :value value :color c))))
+
+; ---- what the player does
+(part keys 0000000000001050
+  (shape (field left#1 yes-no no) (field right#2 yes-no no) (field up#3 yes-no no) (field down#4 yes-no no)
+         (field action#5 yes-no no) (field slow#6 yes-no no)))
+(part held 0000000000001051 (one keys forever (keys)))       ; the keys that are down
+(part pressed 0000000000001052 (one keys frame (keys)))      ; those that went down since the last frame
+(part pointer 0000000000001053 (one point forever (point)))  ; where the mouse is
+
+; ---- machines
+; A state machine: states with data of their own, what they can be told, and moves between them.
+(part Machine 0000000000001100 (kind
+  (holds
+    (form machine :slots "k:change k:events k:state*" :is "part" :shows "1+:=0" :looks "of 0 / [ told 1 ] / 2*" :new "(machine (change ? ?) (events) (state ?))" :says "states, and what moves between them")
+    (form events :slots "k:event*" :looks "0," :says "what a machine can be told")
+    (form event :typed "event" :place "l" :atom "b" :slots "k:params" :is "member" :looks "@ 0" :new "(event ?)" :says "something a machine can be told")
+    (form state :typed "state" :place "l" :atom "b" :slots "k:fields k:during k:move*" :is "member" :shows "1+:*0" :looks "@ [ has 0 ] / > [ during 1 ] / > 2*" :new "(state ?)" :says "a state, its data and its moves")
+    (form fields :slots "k:field*" :looks "0," :says "fields")
+    (form during :slots "s*" :shows "0+:<" :looks "0*" :says "done each time the machine steps in this state")
+    (form on :typed "on" :place "l" :new "(on ? (to ?))" :atom "r" :refers "event" :slots "k:names k:guard k:first k:to" :is "move" :shows "1+:*0 3:<2" :looks "on @ 0 [ when 1 ] go 3 / > [ first 2 ]" :says "a move when told something")
+    (form after :typed "after" :place "l" :new "(after ? (to ?))" :slots "e k:guard k:first k:to" :is "move" :shows "3:<2" :looks "after 0 [ when 1 ] go 3 / > [ first 2 ]" :says "a move once so long has passed")
+    (form once :typed "once" :place "l" :new "(once ? (to ?))" :slots "e k:guard k:first k:to" :is "move" :shows "3:<2" :looks "once 0 [ when 1 ] go 3 / > [ first 2 ]" :says "a move as soon as something holds")
+    (form ignore :typed "ignore" :place "l" :new "(ignore ?)" :atom "r" :refers "event" :is "move" :looks "ignore @" :says "says that an event does nothing here")
+    (form names :slots "k:as*" :looks "0," :says "names for what came with an event")
+    (form guard :slots "e?" :looks "0" :says "only if")
+    (form first :slots "s*" :shows "0+:<" :looks "0*" :says "done on the way")
+    (form to :atom "r" :refers "state" :slots "k:give*" :looks "@ 0," :says "the state it goes to, and its data"))
+  (means
+    (gives type
+      (choice
+        (field since precise now)
+        (for-each state 2 (variant @ (within 0 (for-each field 0 (itself)))))))
+    (gives step
+      (function (params (the 0)) nothing
+        (table (when (its this (within 0 @)))
+          (for-each state 2
+            (case (cells (is @ (as in)))
+              (do
+                (within 0 (for-each field 0 (alias @ (. in @))))
+                (within 1 (for-each all 0 (itself)))
+                (var done no)
+                (for-each move 2
+                  (only after
+                    (if (and (not done) (>= (- now (. (its this (from-root (within 0 @))) since)) (the 0)))
+                      (do (var so yes) (within 1 (for-each all 0 (set so (itself))))
+                        (if so (do (within 2 (for-each all 0 (itself)))
+                          (set (its this (from-root (within 0 @))) (within 3 (make @ (for-each give 0 (itself))))) (set done yes))))))
+                  (only once
+                    (if (and (not done) (the 0))
+                      (do (var so yes) (within 1 (for-each all 0 (set so (itself))))
+                        (if so (do (within 2 (for-each all 0 (itself)))
+                          (set (its this (from-root (within 0 @))) (within 3 (make @ (for-each give 0 (itself))))) (set done yes)))))))))))))
+    (within 1 (for-each event 0
+      (gives @
+        (function (params (again (the 0)) (within 0 (for-each param 0 (itself)))) nothing
+          (again
+            (table (when (its this (within 0 @)))
+              (for-each state 2
+                (case (cells (is @ (as in)))
+                  (do
+                    (within 0 (for-each field 0 (let @ (. in @))))
+                    (var done no)
+                    (for-each on 2 (noted
+                      (if (not done)
+                        (do
+                          (within 0 (for-each as 0 (let @ (matching 0))))
+                          (var so yes) (within 1 (for-each all 0 (set so (itself))))
+                          (if so (do (within 2 (for-each all 0 (itself)))
+                            (set (its this (from-root (within 0 @))) (within 3 (make @ (for-each give 0 (itself))))) (set done yes)))))))
+                    (unless-noted 2 (halt "nothing is said for this event in this state"))))))))))))
+  (checks
+    (for-each state 3 (unless-used (gap "nothing moves to @")))
+    (within 1 (for-each event 0 (again (for-each state 2
+      (unless-noted 2 (gap "@ has no answer to &: a move, or `(ignore &)`, says what happens")))))))))

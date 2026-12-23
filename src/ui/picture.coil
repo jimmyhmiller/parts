@@ -1,0 +1,61 @@
+;;; A program's picture: the marks that are in `drawing`.
+(module ui.picture)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.string" :use [StringBuilder format!])
+(import "vl.platform.display" :as d :use [Scene])
+(import "vl.platform.path" :as path)
+(import "parts.state" :as state)
+(import "parts.text" :as text)
+(import "parts.types" :as ty)
+(import "parts.world" :as world :use [Home])
+(import "ui.box" :as box :use [Texts])
+(extern cosf :cc (cc/NativeCc::C) [f32] (-> f32))
+(extern sinf :cc (cc/NativeCc::C) [f32] (-> f32))
+
+;;; How much of a program's picture is seen, and on what.
+(const WIDE (: 640.0 f32)) (const HIGH (: 400.0 f32)) (const GROUND 0x20242b)
+
+(defn number [(h (ptr Home)) (v (ptr (ArrayList u64))) (i i64)] (-> f32) (cast f32 (state/as-number (ty/of-leaf (.type (get (.spots h) i))) (get v i))))
+
+;;; Draws what is in `h`, the place of `drawing`, with its corner at `x`, `y`.
+(defn paint! [(t (ptr Texts)) (s (ptr Scene)) (h (ptr Home)) (x f32) (y f32)] (-> void)
+  (box/line! s x y WIDE HIGH (box/color GROUND))
+  (let [before (d/scene-push-clip! (mut s) (d/rect x y WIDE HIGH))]
+    (when (and (!= h (world/no-home)) (state/begun? h))
+      (let [(mut v) (ArrayList::new [u64] (malloc-allocator))]
+        (for [row (range 0 (state/header h 0))]
+          (when (state/alive? h row)
+            (state/read-row! h row (mut v))
+            (mark! t s h (mut v) x y)))
+        (free! (mut v))))
+    (d/scene-pop-clip! (mut s) before))
+  (do))
+
+; the leaves of a `mark`, in the order the library has them
+(const WHAT 0) (const AT-X 1) (const AT-Y 2) (const TO-X 3) (const TO-Y 4) (const SIZE 5) (const RED 6) (const WORDS 10) (const VALUE 12)
+(defn mark! [(t (ptr Texts)) (s (ptr Scene)) (h (ptr Home)) (v (ptr (ArrayList u64))) (x0 f32) (y0 f32)] (-> void)
+  (let [x (+ x0 (number h v AT-X)) y (+ y0 (number h v AT-Y)) tx (number h v TO-X) ty (number h v TO-Y) size (number h v SIZE)
+        c (d/rgba (number h v RED) (number h v (+ RED 1)) (number h v (+ RED 2)) (number h v (+ RED 3))) none (box/clear)]
+    (case (cast i64 (get v WHAT))
+      0 (do (d/scene-rounded-rect! (mut s) (d/rect (- x size) (- y size) (* 2.0 size) (* 2.0 size)) c size 0.0 none (: 0 i32)) (do))
+      1 (do (d/scene-rounded-rect! (mut s) (d/rect (- x size) (- y size) (* 2.0 size) (* 2.0 size)) none size 1.5 c (: 0 i32)) (do))
+      2 (box/line! s x y tx ty c)
+      3 (let [(mut p) (path/path-new)]
+          (path/path-move-to! (mut p) x y) (path/path-line-to! (mut p) (+ x0 tx) (+ y0 ty))
+          (box/stroke! s (mut p) size c) (path/path-free! (mut p)) (do))
+      4 (let [(mut p) (path/path-new)]
+          (path/path-move-to! (mut p) x y)
+          (for [i (range 0 25)]
+            (let [a (+ tx (* (- ty tx) (/ (cast f32 i) 24.0)))] (path/path-line-to! (mut p) (+ x (* size (cosf a))) (+ y (* size (sinf a)))) (do)))
+          (path/path-close! (mut p))
+          (let [(mut q) (path/path-tessellate p)] (d/scene-path-fill! (mut s) q c (: 0 i32)) (path/tessellation-free! (mut q)))
+          (path/path-free! (mut p)) (do))
+      5 (let [(mut b) (StringBuilder::new (malloc-allocator)) at (cast (ptr u8) (get v WORDS))]
+          (for [i (range 0 (cast i64 (get v (+ WORDS 1))))] (push! (mut b) (load (index at i))))
+          (box/paint-text! t s (as-str b) box/SANS (max size 1.0) x y c) (free! (mut b)))
+      6 (let [(mut b) (StringBuilder::new (malloc-allocator))]
+          (text/write-short! (mut b) (cast f64 (number h v VALUE)))
+          (box/paint-text! t s (as-str b) box/SANS (max size 1.0) x y c) (free! (mut b)))
+      (panic "there is no figure {}" (get v WHAT)))))

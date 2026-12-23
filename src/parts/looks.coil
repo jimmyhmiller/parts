@@ -1,0 +1,279 @@
+;;; How every kind of node is typed and shown, said once.
+;;;
+;;; For each kind: the word that makes one, where that word means it, what a new one is, and
+;;; how one looks. The look says three things at once: what is drawn, the order in which a
+;;; cursor goes through it, and what can be typed to get to its next piece. In a look,
+;;;
+;;;   @      its atom           0 1 …   a child
+;;;   0*     every child from there on, each on a line of its own
+;;;   0,     every child from there on, beside each other
+;;;   /      a new line         >       this line is further in
+;;;   [ … ]  only when the child in it is there, or is a group with something in it. The word
+;;;          it begins with, typed after what is before it, puts one there
+;;;   others are words, as they are
+;;;
+;;; Where a word means a kind: `e` in any place for an expression or a step, `s` only for a
+;;; step, `p` in a pipeline, `y` for a type, `l` in the lists that have that kind, `m` in what a
+;;; kind means and checks, `-` nowhere.
+(module parts.looks)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.var" :as var)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree)
+
+(defstruct Look [(kind i64) (typed String) (where u8) (fresh String) (look String)])
+
+(defn looks [(table Code) & (rows Code)] (-> Code)
+  (let [(mut entries) (primitive/code-list-new)]
+    (for [row rows]
+      (let [kind (get row 0) typed (get row 1) where (get row 2) fresh (get row 3) look (get row 4)]
+        (push! (mut entries) `(Look :kind ~kind :typed ~typed :where ~where :fresh ~fresh :look ~look))))
+    `(def ~table [~@entries])))
+
+(looks LOOKS
+  (k/HOLE "" #\- "?" "")
+  (k/WRONG "" #\- "" "@ 0,")
+  (k/FUNCTION "function" #\l "(function (params) ? ?)" "( 0 ) → 1 / > 2")
+  (k/PARAMS "" #\- "" "0,")
+  (k/PARAM "" #\- "" "@ : 0")
+  (k/CHANGE "change" #\l "(change ? ?)" "change @ : 0")
+  (k/SHAPE "shape" #\l "(shape)" "0*")
+  (k/FIELD "field" #\l "(field ? ?)" "@ : 0 [ = 1 ]")
+  (k/CHOICE "choice" #\l "(choice)" "0*")
+  (k/VARIANT "variant" #\l "(variant ?)" "@ 0,")
+  (k/CELL "one" #\l "(one ? ? ?)" "of 0 in 1 / begins as 2")
+  (k/COLLECTION "collection" #\l "(collection ? ? (stored rows) (rows))" "of 0 in 1 / stored in 2 / [ rows 3 ]")
+  (k/STORED "" #\- "" "@")
+  (k/ROWS "" #\- "" "0*")
+  (k/REGION "region" #\l "(region ?)" "[ inside 0 ]")
+  (k/TEST "test" #\l "(test ?)" "0")
+  (k/DO "do" #\e "(do ?)" "0*")
+  (k/LET "let" #\s "(let ? ?)" "let @ = 0")
+  (k/VAR "var" #\s "(var ? ?)" "var @ = 0")
+  (k/ALIAS "alias" #\s "(alias ? ?)" "alias @ = 0")
+  (k/SET "set" #\e "(set ? ?)" "0 ← 1")
+  (k/WHILE "while" #\e "(while ? ?)" "while 0 / > 1")
+  (k/EXPECT "expect" #\e "(expect ? ?)" "expect 0 to be 1")
+  (k/NUM "" #\- "" "@")
+  (k/INT "" #\- "" "@")
+  (k/TEXT "" #\- "" "@")
+  (k/REF "" #\- "" "@")
+  (k/OP "" #\- "" "")                                  ; by its operator
+  (k/CALL "" #\- "" "@ ( 0, )")
+  (k/GET "" #\- "" "0 . @")
+  (k/ITS "its" #\e "(its ? ?)" "its @ of 0")
+  (k/HALT "halt" #\e "(halt ?)" "halt @")
+  (k/MAKE "" #\- "" "@ ( 0, )")
+  (k/GIVE "" #\- "" "@ = 0")
+  (k/IF "if" #\e "(if ? ? ?)" "if 0 then / > 1 / [ else 2 ]")
+  (k/TABLE "table" #\e "(table (when ?) (case (cells ?) ?))" "0 / 1*")
+  (k/WHEN "" #\- "" "0,")
+  (k/CASE "case" #\l "(case (cells) ?)" "0 → 1")
+  (k/CELLS "" #\- "" "0,")
+  (k/ANY "" #\- "" "")
+  (k/YES "" #\- "" "")
+  (k/NO "" #\- "" "")
+  (k/IS "" #\- "" "@ [ as 0 ]")
+  (k/AS "" #\- "" "@")
+  (k/PIPE "" #\- "" "0*")
+  (k/FROM "from" #\p "(from ? ?)" "from @ in 0")
+  (k/RANGE "range" #\p "(range ? ? ?)" "range @ from 0 to 1")
+  (k/WHERE "where" #\p "(where ?)" "where 0")
+  (k/COUNT "count" #\p "(count)" "count")
+  (k/SUM "sum" #\p "(sum ?)" "sum 0")
+  (k/LEAST "least" #\p "(least ?)" "least 0")
+  (k/GREATEST "greatest" #\p "(greatest ?)" "greatest 0")
+  (k/SOME "some" #\p "(some)" "some")
+  (k/EACH "each" #\p "(each ?)" "each / > 0*")
+  (k/ADD-ROW "add" #\e "(add ? ?)" "add to 0 : 1")
+  (k/REMOVE "remove" #\e "(remove ?)" "remove 0")
+  (k/ROW-OF "row-of" #\e "(row-of ?)" "row-of 0")
+  (k/WITH "with" #\e "(with ? ? ?)" "with @ = 0 / > 1 / [ else 2 ]")
+  (k/CLEAR "clear" #\e "(clear ?)" "clear 0")
+  (k/ROW-TYPE "row" #\y "(row ?)" "row of 0")
+  (k/TELL "tell" #\e "(tell ? ?)" "tell @ to 0 [ with 1, ]")
+  (k/STEP "step" #\e "(step ?)" "step 0")
+  (k/IN "" #\- "" "0 is @")
+  (k/KIND "" #\- "(kind (holds) (means) (looks) (hands) (checks))" "[ holds 0 ] / [ means 1 ] / [ looks 2 ] / [ hands 3 ] / [ checks 4 ]")
+  (k/HOLDS "" #\- "" "0*")
+  (k/FORM "form" #\l "(form ? ?)" "@ / > 0*")
+  (k/MEANS "" #\- "" "0*")
+  (k/GIVES "gives" #\l "(gives ? ?)" "@ : / > 0")
+  (k/THE "the" #\m "(the ?)" "the @")
+  (k/ITSELF "itself" #\m "(itself)" "itself")
+  (k/WITHIN "within" #\m "(within ? ?)" "within @ / > 0*")
+  (k/FOR-EACH "for-each" #\m "(for-each ? ? ?)" "for each @ from 0 / > 1*")
+  (k/ONLY "only" #\m "(only ? ?)" "only @ / > 0*")
+  (k/AGAIN "again" #\m "(again ?)" "again / > 0*")
+  (k/FROM-ROOT "from-root" #\m "(from-root ?)" "from the root / > 0*")
+  (k/NOTED "noted" #\m "(noted ?)" "noted / > 0*")
+  (k/UNLESS-NOTED "unless-noted" #\m "(unless-noted ? ?)" "unless noted from @ / > 0*")
+  (k/UNLESS-USED "unless-used" #\m "(unless-used ?)" "unless used / > 0*")
+  (k/MATCHING "matching" #\m "(matching ?)" "matching @")
+  (k/LOOKS "" #\- "" "0*")
+  (k/HANDS "" #\- "" "0*")
+  (k/HAND "hand" #\l "(hand drag ?)" "@ 0 / > 1*")
+  (k/CHECKS "" #\- "" "0*")
+  (k/CHECK "check" #\m "(check ?)" "wrong : @")
+  (k/GAP "gap" #\m "(gap ?)" "unfinished : @")
+  (k/LIST "list" #\e "(list ?)" "[ 0, ]"))
+
+(defn look-of [(kind i64)] (-> Look)
+  (let [l (get (all) kind)]
+    (when (!= (.kind l) kind) (panic "the looks are not in the order of the kinds, at `{}`" (k/kind-name kind)))
+    l))
+
+;;; Every look there is: those above, and then those of forms that parts define.
+(def ALL (var/var-static (ptr (ArrayList Look)) (cast (ptr (ArrayList Look)) 0)))
+(defn all [] (-> (ptr (ArrayList Look)))
+  (when (= (get ALL) (cast (ptr (ArrayList Look)) 0))
+    (let [l (alloc/box! (malloc-allocator) (ArrayList Look) (ArrayList::new [Look] (malloc-allocator)))]
+      (for [x LOOKS] (push! l x))
+      (set ALL l)))
+  (get ALL))
+
+;;; Says how a form that a part defines looks. To be done as soon as it has its number.
+(defn define! [(l Look)] (-> void)
+  (let [a (all)]
+    (cond (= (.kind l) (len a)) (push! a l)
+          (and (< (.kind l) (len a)) (not (k/built-in? (.kind l)))) (set! a (.kind l) l)
+          :else (panic "`{}` got its look out of turn" (k/kind-name (.kind l)))))
+  ; the pieces are taken apart again when they are next asked for
+  (when (!= (get CACHE) (cast (ptr (ArrayList (ptr (ArrayList Piece)))) 0))
+    (for [p (load (get CACHE))] (free! p) (alloc/destroy (malloc-allocator) p))
+    (free! (get CACHE))
+    (alloc/destroy (malloc-allocator) (get CACHE))
+    (set CACHE (cast (ptr (ArrayList (ptr (ArrayList Piece)))) 0))))
+
+;;; Has no way to make a new one be known, as long as what it says cannot be read.
+(defn no-fresh! [(kind i64)] (-> void) (set! (.fresh (elem (all) kind)) ""))
+
+;;; ---- what fits where ------------------------------------------------------------------------
+
+;;; Whether a node of kind `what` can be in a place for `slot`.
+(defn fits? [(slot String) (what i64) (in i64) (template bool)] (-> bool)
+  (let [w (.where (look-of what))]
+    (cond
+      (= what k/HOLE) true
+      ; in a template its own words can be anywhere, and what they go through is of any kind
+      (k/template? what) (and template (> (len slot) 0))
+      (and template (and (= slot "s") (and (>= in 0) (= (.where (look-of in)) #\m)))) true
+      (starts-with? slot "k:")
+        (let [name (sub slot 2 (len slot))]
+          (k/stands-for? what name))
+      (= in k/PIPE) (or (= w #\p) (= w #\e) (not (inner? what)))
+      (= w #\p) false
+      (= w #\s) (= slot "s")
+      (= w #\l) false
+      :else (not (inner? what)))))
+;;; What is only ever a piece of something else.
+(defn inner? [(what i64)] (-> bool)
+  (and (= (.where (look-of what)) #\-)
+       (case what k/NUM false k/INT false k/TEXT false k/REF false k/OP false k/CALL false k/GET false k/MAKE false k/YES false k/NO false k/IN false k/PIPE false k/HOLE false k/WRONG false true)))
+
+;;; ---- a look, taken apart -----------------------------------------------------------------
+
+(const WORD 0) (const ATOM 1) (const KID 2) (const LINES 3) (const BESIDE 4)
+(const BREAK 5) (const INDENT 6) (const OPEN 7) (const CLOSE 8)
+
+;;; `kid` is which child, of KID, or the first of them, of LINES and BESIDE; of OPEN, the one
+;;; that it depends on.
+(defstruct Piece [(what i64) (kid i64) (word String)])
+
+(defn take-apart [(look String)] (-> (ptr (ArrayList Piece)))
+  (let [out (alloc/box! (malloc-allocator) (ArrayList Piece) (ArrayList::new [Piece] (malloc-allocator)))]
+    (for [w (split look " ")]
+      (when (> (len w) 0)
+        (let [c (get w 0) last (get w (- (len w) 1)) digit (and (>= c #\0) (<= c #\9)) n (if digit (cast i64 (- c #\0)) -1)]
+          (push! out (Piece :word w :kid n :what
+            (cond (= w "@") ATOM (= w "/") BREAK (= w ">") INDENT (= w "[") OPEN (= w "]") CLOSE
+                  (and digit (= last #\*)) LINES (and digit (= last #\,)) BESIDE digit KID :else WORD))))))
+    ; what each `[` depends on is the child after it
+    (for [i (range 0 (len out))]
+      (when (= (.what (get out i)) OPEN)
+        (block :found (for [j (range i (len out))] (when (>= (.kid (get out j)) 0) (set! (.kid (elem out i)) (.kid (get out j))) (return-from :found 0))) 0)))
+    out))
+
+;;; The pieces of a kind's look, but for an operator, which has them by which one it is.
+(defn pieces-for [(kind i64)] (-> (ptr (ArrayList Piece))) (get (cache) kind))
+
+;;; What comes straight after a kind's name and is a list of things beside each other, so that
+;;; brackets after the name can go around it: 0 if its own children are, 1 if those of its
+;;; first child are; -1 if there is no such thing. With `any`, one in `[ … ]` counts too.
+(defn list-after [(kind i64) (any bool)] (-> i64)
+  (let [p (pieces-for kind) (mut after) false]
+    (block :found
+      (for [x p]
+        (case (.what x)
+          ATOM (set! after true)
+          BESIDE (return-from :found (if after 0 -1))
+          KID (return-from :found (if (and after (and (= (.kid x) 0) (beside-inside? kind))) 1 -1))
+          LINES (return-from :found -1)
+          BREAK (when after (return-from :found -1))
+          WORD (when (and after (not any)) (return-from :found -1))
+          OPEN (when (and after (not any)) (return-from :found -1))
+          (do)))
+      -1)))
+(defn beside-inside? [(kind i64)] (-> bool)
+  (let [slot (k/slot-at kind 0) c (if (starts-with? slot "k:") (k/kind-named (sub slot 2 (len slot))) -1)] (and (>= c 0) (= (only-piece c) BESIDE))))
+;;; The one piece that all of a kind is, from its first child on; -1 if there is more to it.
+(defn only-piece [(kind i64)] (-> i64) (let [p (pieces-for kind)] (if (and (= (len p) 1) (= (.kid (get p 0)) 0)) (.what (get p 0)) -1)))
+;;; Whether child `n` of a kind is one of those that are on lines of their own.
+(defn lines-at? [(kind i64) (n i64)] (-> bool)
+  (block :found (for [x (pieces-for kind)] (when (and (= (.what x) LINES) (>= n (.kid x))) (return-from :found true))) false))
+
+(const INFIX 0) (const PREFIX 1) (const APPLIED 2)
+(def CACHE (var/var-static (ptr (ArrayList (ptr (ArrayList Piece)))) (cast (ptr (ArrayList (ptr (ArrayList Piece)))) 0)))
+
+(defn cache [] (-> (ptr (ArrayList (ptr (ArrayList Piece)))))
+  (when (= (get CACHE) (cast (ptr (ArrayList (ptr (ArrayList Piece)))) 0))
+    (let [all (alloc/box! (malloc-allocator) (ArrayList (ptr (ArrayList Piece))) (ArrayList::new [(ptr (ArrayList Piece))] (malloc-allocator)))]
+      (for [kind (range 0 (k/kind-count))] (push! all (take-apart (.look (look-of kind)))))
+      (push! all (take-apart "0 @ 1"))
+      (push! all (take-apart "@ 0"))
+      (push! all (take-apart "@ ( 0, )"))
+      (set CACHE all)))
+  (get CACHE))
+
+(defn pieces-of [(t (ptr tree/Tree)) (i i64)] (-> (ptr (ArrayList Piece)))
+  (let [n (tree/node t i)]
+    (get (cache) (if (= (.kind n) k/OP) (+ (k/kind-count) (op-form (.whole n))) (.kind n)))))
+
+(defn op-form [(op i64)] (-> i64) (cond (ops/infix? op) INFIX (> (.binds (ops/op op)) 0) PREFIX :else APPLIED))
+
+;;; Whether what a `[` depends on is there.
+(defn there? [(t (ptr tree/Tree)) (i i64) (kid i64)] (-> bool)
+  (and (< kid (tree/kid-count t i))
+       (let [c (tree/kid t i kid)] (not (nothing-in? t c)))))
+(defn nothing-in? [(t (ptr tree/Tree)) (c i64)] (-> bool)
+  (and (= (tree/kid-count t c) 0) (k/can-be-empty? (tree/kind-of t c))))
+
+;;; ---- where a cursor can be ------------------------------------------------------------------
+
+;;; A node, by its uid; or only its atom, the name it gives or is of.
+(defstruct Spot [(uid i64) (atom bool)])
+
+;;; Whether a kind's atom is edited by itself. Of a leaf that is nothing but its atom, the
+;;; whole of it is.
+(defn own-atom? [(kind i64)] (-> bool)
+  (and (!= (.atom (k/kind kind)) #\-) (!= kind k/REF) (!= kind k/NUM) (!= kind k/INT) (!= kind k/TEXT) (!= kind k/OP) (!= kind k/WRONG)))
+
+;;; Every place a cursor stops at in node `i`, in the order in which they are read.
+(defn spots! [(t (ptr tree/Tree)) (i i64) (out (ptr (ArrayList Spot)))] (-> void)
+  (let [from (len out) n (tree/node t i) (mut skip) false]
+    (for [p (pieces-of t i)]
+      (case (.what p)
+        OPEN (set! skip (not (there? t i (.kid p))))
+        CLOSE (set! skip false)
+        (unless skip
+          (case (.what p)
+            ATOM (when (own-atom? (.kind n)) (push! out (Spot :uid (.uid n) :atom true)))
+            KID (when (< (.kid p) (.kids n)) (let [c (tree/kid t i (.kid p))] (unless (nothing-in? t c) (spots! t c out))))
+            LINES (for [c (range (.kid p) (.kids n))] (spots! t (tree/kid t i c) out))
+            BESIDE (for [c (range (.kid p) (.kids n))] (spots! t (tree/kid t i c) out))
+            (do)))))
+    (when (= (len out) from) (push! out (Spot :uid (.uid n) :atom false)))
+    (do)))

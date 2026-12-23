@@ -1,0 +1,1404 @@
+;;; From a checked tree to CIR.
+;;;
+;;; Everything is a row of leaves (parts.types), and every leaf is a value of CIR. A place is
+;;; where leaves can be read and written: variables of the function, or memory at a row of a
+;;; collection. An input marked `change` is taken in as values and given back as values; so a
+;;; call and the callee put in the call's place mean the same.
+;;;
+;;; What is unfinished or wrong becomes a stop that says where. After one there is no block to
+;;; be in, and everything here makes nothing until control comes back.
+(module parts.emit)
+(import "coil.alloc" :as alloc :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :use [format])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.cir-rounds" :as cir-rounds)
+(import "native-backend.jit.code" :as code)
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree)
+(import "parts.text" :as text)
+(import "parts.base" :as base)
+(import "parts.types" :as ty :use [Type])
+(import "parts.check" :as check)
+(import "parts.world" :as world)
+
+(extern sin :cc (cc/NativeCc::C) [f64] (-> f64))
+(extern cos :cc (cc/NativeCc::C) [f64] (-> f64))
+(extern atan2 :cc (cc/NativeCc::C) [f64 f64] (-> f64))
+(extern pow :cc (cc/NativeCc::C) [f64 f64] (-> f64))
+(extern sinf :cc (cc/NativeCc::C) [f32] (-> f32))
+(extern cosf :cc (cc/NativeCc::C) [f32] (-> f32))
+(extern atan2f :cc (cc/NativeCc::C) [f32 f32] (-> f32))
+(extern powf :cc (cc/NativeCc::C) [f32 f32] (-> f32))
+;;; Where they are, for a number and for a precise one.
+(defn libm-at [(f i64) (leaf i64)] (-> i64)
+  (if (= leaf ty/F32)
+      (case f 0 (cast i64 (p/cast (ptr i8) (fnptr-of sinf))) 1 (cast i64 (p/cast (ptr i8) (fnptr-of cosf))) 2 (cast i64 (p/cast (ptr i8) (fnptr-of atan2f))) 3 (cast i64 (p/cast (ptr i8) (fnptr-of powf))) (panic "there is no function {} of C" f))
+      (case f 0 (cast i64 (p/cast (ptr i8) (fnptr-of sin))) 1 (cast i64 (p/cast (ptr i8) (fnptr-of cos))) 2 (cast i64 (p/cast (ptr i8) (fnptr-of atan2))) 3 (cast i64 (p/cast (ptr i8) (fnptr-of pow))) (panic "there is no function {} of C" f))))
+
+(defn number-function [(e (ptr E)) (f i64) (leaf i64)] (-> Callee)
+  (let [c (outside e (libm-name f leaf) (libm-at f leaf))]
+    (unless (or (.dead e) (alone? e))
+      (let [w (.whole e)]
+        (if (> f 1) (code/gives! (.maker w) (.symbol c))
+            (code/gives-half! (.maker w) (.symbol c) (symbol! w (if (= leaf ty/F32) "__sincosf_stret" "__sincos_stret")) (= f 1)))))
+    c))
+(def LIBM ["sin" "cos" "atan2" "pow"]) (def LIBM-F ["sinf" "cosf" "atan2f" "powf"])
+(defn libm-name [(f i64) (leaf i64)] (-> String) (if (= leaf ty/F32) (get LIBM-F f) (get LIBM f)))
+
+;;; A leaf that can be read, and if it is not only a value, written. What is SEEN is a variable
+;;; that what is written to it is kept in, and in the place at `base` among the others too if the
+;;; one at `index`, which says which variant is there, still says `stride`.
+(const VALUE 0) (const VAR 1) (const MEMORY 2) (const SEEN 3)
+(defstruct Place [(how i64) (type i64) (value u32) (base i64) (index u32) (stride i64)])
+
+;;; What a name in a tree stands for: `count` places from `from` on; for the name of a row,
+;;; which row, of which collection.
+(defstruct Bound [(uid i64) (from i64) (count i64) (row u32) (of u64)])
+
+;;; A part whose tree is being worked on: the one being compiled, or one put in place of a call.
+(defstruct Scope [(part (ptr base/Part)) (t (ptr tree/Tree)) (c (ptr check/Check)) (bound (ArrayList Bound)) (deep i64)])
+
+(defstruct E
+  [(f (ptr cir/Func))
+   (b (ptr base/Base))
+   (w (ptr world/World))
+   (reads (ptr ty/Reads))
+   (how i64)                    ; world/FAST or world/PLAIN
+   (dead bool)
+   (places (ArrayList Place))
+   (within (ArrayList u64))     ; the parts being put in place, outermost first
+   (spent i64)                  ; how many nodes have been
+   (watch i64)                  ; where values seen go, 0 if none are wanted
+   (stop i64)                   ; the address of what stops the program
+   (empty i64)                  ; and of what empties a collection
+   (rounds (ptr cir-rounds/Rounds)) ; its loops, for what they only read to be read once; 0 for none
+   (looping i64)                ; in how many loops this is
+   (whole (ptr Whole))          ; the program it is a part of, if that is exported; else 0
+   (called (ArrayList i64))])   ; the slots it calls through
+
+;;; A program that is compiled as one, to be a file: its functions call each other directly, and
+;;; what is outside by name. Everywhere else calls go through slots, which can be exchanged.
+(defstruct Stopping [(why i64) (part u64) (node i64)])
+(defstruct Whole
+  [(maker (ptr code/Maker))
+   (symbols (HashMap String u32))
+   (names (ArrayList String))        ; of each of the maker's symbols
+   (stops (ArrayList Stopping))])    ; where it can stop
+
+(defn whole [] (-> (ptr Whole))
+  (let [heap (malloc-allocator) (mut names) (ArrayList::new [String] heap)]
+    (push! (mut names) "")               ; the maker's own first one, for what is being compiled
+    (box! heap Whole (Whole :maker (code/maker) :symbols (HashMap::new [String u32] heap) :names names :stops (ArrayList::new [Stopping] heap)))))
+(defn alone? [(e (ptr E))] (-> bool) (= (cast i64 (.whole e)) 0))
+
+;;; The symbol of this name, which the program's file has once.
+(defn symbol! [(w (ptr Whole)) (name String)] (-> u32)
+  (match (get (.symbols w) name)
+    (Some [i] i)
+    (None [] (let [own (String::copy (malloc-allocator) (cast (slice u8) name)) i (code/name! (.maker w) own (: 0 u64))]
+               (push! (field w names) own)
+               (when (!= (cast i64 i) (- (len (.names w)) 1)) (panic "the symbols of a program are not numbered as they are named"))
+               (set! (field w symbols) own i)
+               i))))
+
+;;; A function's name in the file. Two parts can be called the same, or a part as something of C.
+(defn function-name [(e (ptr E)) (id u64) (which i64) (how i64)] (-> String)
+  (format (malloc-allocator) "parts.{}.{}.{:x}{}" (base/name-of (.b e) id)
+    (case which world/MAIN "does" world/BEGIN "begins" "is-new") id (if (= how world/PLAIN) ".plain" "")))
+
+;;; What is put in place of a call: a function of so many nodes at most, calls in it only so
+;;; deep, and so many nodes in all in one function.
+(const PUT-SIZE 200) (const PUT-DEEP 4) (const PUT-MOST 3000)
+
+;;; ---- CIR, which is not made where control does not come -----------------------------------
+
+(defn no-value [] (-> u32) (cir/none))
+;;; (leaf-of v j): one leaf of a value. After a stop there are fewer than there should be, and what
+;;; is made of them is never run; anywhere else CIR refuses one that is not there.
+(defn leaf-of [(v Code) (j Code)] (-> Code) `(let [at ~j] (if (< at (len ~v)) (get ~v at) (no-value))))
+(defn cir-type [(leaf i64)] (-> i64) (case leaf ty/F32 cop/T-F32 ty/F64 cop/T-F64 cop/T-I64))
+(defn number [(e (ptr E)) (n i64)] (-> u32) (if (.dead e) (no-value) (cir/iconst! (.f e) n)))
+(defn one [(e (ptr E)) (op i64) (type i64) (a u32) (imm i64)] (-> u32) (if (.dead e) (no-value) (cir/op1! (.f e) op type a imm 0)))
+(defn two [(e (ptr E)) (op i64) (type i64) (a u32) (b u32)] (-> u32) (if (.dead e) (no-value) (cir/op2! (.f e) op type a b 0 0)))
+(defn compare [(e (ptr E)) (leaf i64) (whole i64) (float i64) (a u32) (b u32)] (-> u32)
+  (cond (.dead e) (no-value)
+        (float? leaf) (cir/op2! (.f e) cop/OP-FCMP cop/T-I64 a b float 0)
+        :else (cir/op2! (.f e) cop/OP-ICMP cop/T-I64 a b whole 0)))
+(defn select [(e (ptr E)) (leaf i64) (c u32) (a u32) (b u32)] (-> u32) (if (.dead e) (no-value) (cir/op3! (.f e) cop/OP-SELECT (cir-type leaf) c a b 0 0)))
+(defn float? [(leaf i64)] (-> bool) (or (= leaf ty/F32) (= leaf ty/F64)))
+(defn whole2 [(e (ptr E)) (op i64) (a u32) (b u32)] (-> u32) (two e op cop/T-I64 a b))
+(defn is [(e (ptr E)) (a u32) (n i64)] (-> u32) (compare e ty/I64 cir/P-EQ 0 a (number e n)))
+
+(defn float-bits [(leaf i64) (x f64)] (-> u64)
+  (if (= leaf ty/F64) (tree/bits-of x) (let [(mut y) (cast f32 x)] (cast u64 (load (cast (ptr u32) (mut y)))))))
+(defn constant [(e (ptr E)) (leaf i64) (x f64)] (-> u32)
+  (cond (.dead e) (no-value)
+        (float? leaf) (cir/const! (.f e) (cir-type leaf) (float-bits leaf x) 0)
+        :else (cir/iconst! (.f e) (cast i64 x))))
+
+(defn get-at [(e (ptr E)) (leaf i64) (address u32) (off i64)] (-> u32)
+  (if (.dead e) (no-value) (cir/load-mem! (.f e) (cir-type leaf) address off (ty/leaf-size leaf) false)))
+(defn put-at! [(e (ptr E)) (leaf i64) (address u32) (off i64) (v u32)] (-> void)
+  (unless (.dead e) (cir/store-mem! (.f e) address v off (ty/leaf-size leaf)))
+  (do))
+
+;;; The same in the program's state: `base` is where the leaf has its first value, for a cell the
+;;; only one, for a collection that of row 0. No other leaf is ever where this one is, in whatever
+;;; row, and the backend is told so: what is written to one is not looked for in another.
+(defn get-from [(e (ptr E)) (leaf i64) (address u32) (base i64)] (-> u32) (apart! e (get-at e leaf address 0) (ty/leaf-size leaf) base MAY-READ))
+(defn put-to! [(e (ptr E)) (leaf i64) (address u32) (base i64) (v u32)] (-> void)
+  (unless (.dead e) (apart! e (cir/store-mem! (.f e) address v 0 (ty/leaf-size leaf)) (ty/leaf-size leaf) base 2))
+  (do))
+; what is written nowhere else is read there, and all of the state is there to be read
+(const MAY-READ (| 1 8))
+(defn apart! [(e (ptr E)) (access u32) (bytes i64) (base i64) (may i64)] (-> u32)
+  (let [group (world/leaf-number (.w e) base)]
+    (unless (or (.dead e) (= group 0)) (cir/access! (.f e) access (: 1 u32) (cast u32 group) (: 0 u32) (cast u32 bytes) (cast u32 may)))
+    access))
+
+(defn variable! [(e (ptr E)) (leaf i64)] (-> u32) (cir/new-var! (.f e) (cir-type leaf)))
+(defn define! [(e (ptr E)) (v u32) (x u32)] (-> void) (unless (.dead e) (cir/def-var! (.f e) v x)) (do))
+(defn used [(e (ptr E)) (v u32)] (-> u32) (if (.dead e) (no-value) (cir/use-var! (.f e) v)))
+
+;;; Where control comes together: nothing is there if nothing goes to it.
+(defstruct Join [(block u32) (reached bool)])
+(defn join [(e (ptr E))] (-> Join) (Join :block (cir/new-block! (.f e)) :reached false))
+(defn go! [(e (ptr E)) (j (ptr Join))] (-> void)
+  (unless (.dead e)
+    (set! (.reached j) true)
+    (cir/br! (.f e) (.block j))
+    (set! (.dead e) true)))
+(defn choose! [(e (ptr E)) (c u32) (yes (ptr Join)) (no (ptr Join))] (-> void)
+  (unless (.dead e)
+    (set! (.reached yes) true)
+    (set! (.reached no) true)
+    (cir/condbr! (.f e) c (.block yes) (.block no))
+    (set! (.dead e) true)))
+;;; Goes to where a loop begins its rounds. The outermost ones are told of: what each only reads
+;;; is read before it. For that there is a block of its own before them, with another way out
+;;; that nobody ever takes. At its end `looping` goes down again.
+(defn go-round! [(e (ptr E)) (j (ptr Join))] (-> void)
+  (if (or (.dead e) (= (cast i64 (.rounds e)) 0) (> (.looping e) 0)) (go! e j)
+      (let [f (.f e) outer (cir/new-block! f) never (cir/new-block! f)]
+        (cir/br! f outer)
+        (cir/set-block! f outer)
+        (cir/condbr! f (cir/iconst! f 1) (.block j) never)
+        (cir/mark-cold! f never)
+        (cir/set-block! f never)
+        (cir/unreachable! f)
+        (cir-rounds/loop! (.rounds e) outer (.block j) never 0)
+        (set! (.reached j) true)
+        (set! (.dead e) true)))
+  (set! (.looping e) (+ (.looping e) 1)))
+
+(defn land! [(e (ptr E)) (j (ptr Join))] (-> void)
+  (cir/set-block! (.f e) (.block j))
+  (if (.reached j) (set! (.dead e) false)
+      (do (cir/unreachable! (.f e)) (set! (.dead e) true))))
+
+;;; Who is called: a symbol, or else an address.
+(defstruct Callee [(symbol u32) (address u32)])
+(defn outside [(e (ptr E)) (name String) (address i64)] (-> Callee)
+  (cond (.dead e) (Callee :symbol (no-value) :address (no-value))
+        (alone? e) (Callee :symbol (no-value) :address (number e address))
+        :else (Callee :symbol (symbol! (.whole e) name) :address (no-value))))
+
+;;; Calls it, with values and results as given.
+(defn call-at! [(e (ptr E)) (callee Callee) (args (ptr (ArrayList u32))) (results (ptr (ArrayList u8)))] (-> u32)
+  (if (.dead e) (no-value)
+      (let [(mut flags) (ArrayList::new [u32] (malloc-allocator))]
+        (for [_ (range 0 (len args))] (push! (mut flags) (: 0 u32)))
+        (let [r (cir/call! (.f e) (.symbol callee) (.address callee) args (mut flags) results false)]
+          (free! (mut flags))
+          r))))
+
+(defn call-out! [(e (ptr E)) (callee Callee) (args (slice u32)) (result i64)] (-> u32)
+  (let [(mut a) (ArrayList::new [u32] (malloc-allocator)) (mut r) (ArrayList::new [u8] (malloc-allocator))]
+    (for [x args] (push! (mut a) x))
+    (when (!= result cop/T-VOID) (push! (mut r) (cast u8 result)))
+    (let [v (call-at! e callee (mut a) (mut r))]
+      (free! (mut a)) (free! (mut r))
+      v)))
+
+;;; Stops the program at node `i`.
+(defn stop! [(e (ptr E)) (s (ptr Scope)) (i i64) (why i64)] (-> void)
+  (unless (.dead e)
+    (unless (alone? e) (push! (mut (.stops (.whole e))) (Stopping :why why :part (.id (.part s)) :node i)))
+    (call-out! e (outside e "parts_stopped" (.stop e)) [(number e why) (number e (cast i64 (.id (.part s)))) (number e i)] cop/T-VOID)
+    (cir/unreachable! (.f e))
+    (set! (.dead e) true)))
+
+;;; ---- values and places ---------------------------------------------------------------------
+
+(defn values [] (-> (ArrayList u32)) (ArrayList::new [u32] (malloc-allocator)))
+(defn places [] (-> (ArrayList Place)) (ArrayList::new [Place] (malloc-allocator)))
+(defn numbers [] (-> (ArrayList i64)) (ArrayList::new [i64] (malloc-allocator)))
+
+(defn type-of [(s (ptr Scope)) (i i64)] (-> Type) (get (.types (.c s)) i))
+(defn kind [(s (ptr Scope)) (i i64)] (-> i64) (tree/kind-of (.t s) i))
+(defn kid [(s (ptr Scope)) (i i64) (n i64)] (-> i64) (tree/kid (.t s) i n))
+(defn kids [(s (ptr Scope)) (i i64)] (-> i64) (tree/kid-count (.t s) i))
+
+(defn leaves [(e (ptr E)) (t Type)] (-> (ArrayList i64))
+  (let [(mut l) (numbers)]
+    (unless (or (= (.tag t) ty/TABLE) (= (.tag t) ty/REGION))
+      (ty/flat! (.reads e) (if (= (.tag t) ty/VARIANT) (ty/part-type (.of t)) t) (mut l)))
+    l))
+
+(defn read-place [(e (ptr E)) (x Place)] (-> u32)
+  (case (.how x)
+    VALUE (.value x)
+    VAR (used e (.value x))
+    SEEN (used e (.value x))
+    (get-from e (.type x) (if (= (.stride x) 0) (number e (.base x)) (row-address e x)) (.base x))))
+(defn row-address [(e (ptr E)) (x Place)] (-> u32)
+  (if (.dead e) (no-value) (cir/op2! (.f e) cop/OP-PTRADD cop/T-I64 (number e (.base x)) (.index x) (.stride x) 0)))
+(defn write-place! [(e (ptr E)) (x Place) (v u32)] (-> void)
+  (case (.how x)
+    VALUE (panic "a value is written to, which the checker should have refused")
+    VAR (define! e (.value x) v)
+    SEEN (let [(mut yes) (join e) (mut on) (join e)]
+           (define! e (.value x) v)
+           (choose! e (is e (read-place e (get (.places e) (cast i64 (.index x)))) (.stride x)) (mut yes) (mut on))
+           (land! e (mut yes))
+           (write-place! e (get (.places e) (.base x)) v)
+           (go! e (mut on))
+           (land! e (mut on)))
+    (put-to! e (.type x) (if (= (.stride x) 0) (number e (.base x)) (row-address e x)) (.base x) v)))
+
+(defn bind! [(e (ptr E)) (s (ptr Scope)) (uid i64) (x (ptr (ArrayList Place))) (row u32) (of u64)] (-> void)
+  (let [from (len (.places e))]
+    (for [q x] (push! (field e places) q))
+    (push! (field s bound) (Bound :uid uid :from from :count (len x) :row row :of of))))
+
+(defn bind-values! [(e (ptr E)) (s (ptr Scope)) (uid i64) (t Type) (v (ptr (ArrayList u32)))] (-> void)
+  (let [(mut l) (leaves e t) (mut x) (places)]
+    (for [i (range 0 (len l))] (push! (mut x) (Place :how VALUE :type (get l i) :value (leaf-of v i) :base 0 :index 0 :stride 0)))
+    (bind! e s uid (mut x) (no-value) 0)
+    (free! (mut l)) (free! (mut x))))
+
+;;; New variables for leaves of these types, holding these values.
+(defn variables! [(e (ptr E)) (types (ptr (ArrayList i64))) (v (ptr (ArrayList u32))) (out (ptr (ArrayList Place)))] (-> void)
+  (for [i (range 0 (len types))]
+    (let [x (variable! e (get types i))]
+      (define! e x (leaf-of v i))
+      (push! out (Place :how VAR :type (get types i) :value x :base 0 :index 0 :stride 0)))))
+
+(defn bound-to [(s (ptr Scope)) (uid i64)] (-> Bound)
+  (block :found
+    (for [back (range 1 (+ 1 (len (.bound s))))]
+      (let [b (get (.bound s) (- (len (.bound s)) back))] (when (= (.uid b) uid) (return-from :found b))))
+    (panic "a name in {} stands for nothing yet" (.name (.part s)))))
+
+;;; The memory a cell or a collection has. Where a test runs, nothing has its first value until
+;;; something needs it.
+(defn home! [(e (ptr E)) (id u64)] (-> (ptr world/Home))
+  (ty/note! (.reads e) id ty/FORM)
+  (ty/note! (.reads e) id ty/ADDRESS)
+  (let [h (world/home-of (base/find-id (.b e) id))]
+    (when (= h (world/no-home)) (panic "{} has no place in memory" (base/name-of (.b e) id)))
+    (when (= (.how e) world/PLAIN)
+      (let [(mut begin) (join e) (mut on) (join e)]
+        (choose! e (is e (get-at e ty/BOOL (number e (.begun h)) 0) 2) (mut on) (mut begin))
+        (land! e (mut begin))
+        (call-slot! e id world/BEGIN)
+        (go! e (mut on))
+        (land! e (mut on))))
+    h))
+
+(defn call-slot! [(e (ptr E)) (id u64) (which i64)] (-> void)
+  (let [(mut a) (values) (mut r) (ArrayList::new [u8] (malloc-allocator))]
+    (call-at! e (slot-of e id which) (mut a) (mut r))
+    (free! (mut a)) (free! (mut r))))
+(defn slot-of [(e (ptr E)) (id u64) (which i64)] (-> Callee)
+  (let [slot (world/slot! (.w e) id which)]
+    (block :once
+      (for [x (.called e)] (when (= x slot) (return-from :once 0)))
+      (push! (field e called) slot)
+      0)
+    (cond (.dead e) (Callee :symbol (no-value) :address (no-value))
+          (alone? e) (Callee :symbol (no-value) :address (get-at e ty/I64 (number e (world/slot-address (.w e) slot (.how e))) 0))
+          :else (Callee :symbol (symbol! (.whole e) (function-name e id which (.how e))) :address (no-value)))))
+
+;;; The places of a row of a collection, or of a cell.
+(defn home-places! [(h (ptr world/Home)) (row u32) (out (ptr (ArrayList Place)))] (-> void)
+  (for [x (.spots h)] (push! out (Place :how MEMORY :type (.type x) :value 0 :base (.base x) :index row :stride (.stride x)))))
+
+;;; The places node `i` stands for; false if it stands for a value and no place.
+(defn place! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList Place)))] (-> bool)
+  (unless (or (.dead e) (ty/known? (type-of s i))) (stop! e s (culprit s i) world/UNFINISHED))    ; nobody knows what is there
+  (if (or (.dead e) (get (.bad (.c s)) i)) false
+    (case (kind s i)
+      k/REF (let [n (tree/node (.t s) i)]
+              (if (= (.part n) 0)
+                  (let [b (bound-to s (.member n))]
+                    (for [j (range 0 (.count b))] (push! out (get (.places e) (+ (.from b) j))))
+                    true)
+                  (if (= (.tag (type-of s i)) ty/TABLE) false
+                      (do (home-places! (home! e (.part n)) (no-value) out) true))))
+      k/GET (part-place! e s i out)
+      k/ITS (part-place! e s i out)
+      false)))
+
+;;; The same for a field of something, which is node `i`.
+(defn part-place! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList Place)))] (-> bool)
+  (let [(mut whole) (places) (mut l) (numbers) yes (place! e s (kid s i 0) (mut whole))]
+    (when (and yes (not (.dead e)))
+      (leaves-in! e s i (mut l))
+      (for [x l] (push! out (get whole x))))
+    (free! (mut whole)) (free! (mut l))
+    yes))
+;;; Which leaves of its child node `i` is.
+(defn leaves-in! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList i64)))] (-> void)
+  (let [of (type-of s (kid s i 0))]
+    (if (= (kind s i) k/ITS) (ty/held-leaves! (.reads e) of (.of (type-of s i)) out)
+        (ty/field-leaves! (.reads e) of (.member (tree/node (.t s) i)) out)))
+  (do))
+
+;;; ---- expressions ---------------------------------------------------------------------------
+
+;;; The first node in `i` that is wrong or unfinished; `i` itself if none is.
+(defn culprit [(s (ptr Scope)) (i i64)] (-> i64)
+  (block :found
+    (when (or (get (.bad (.c s)) i) (= (kind s i) k/HOLE)) (return-from :found i))
+    (for [c (range 0 (kids s i))]
+      (let [x (culprit s (kid s i c))] (when (or (get (.bad (.c s)) x) (= (kind s x) k/HOLE)) (return-from :found x))))
+    i))
+
+;;; Whether something about how node `i` is put together is wrong, so that it cannot be begun.
+(defn unusable? [(s (ptr Scope)) (i i64)] (-> bool)
+  (block :yes
+    (when (or (get (.bad (.c s)) i) (= (kind s i) k/HOLE)) (return-from :yes true))
+    (case (kind s i)
+      k/DO (return-from :yes false) k/IF (return-from :yes false) k/TABLE (return-from :yes false) k/PIPE (return-from :yes false)
+      k/OP (return-from :yes false) k/WHILE (return-from :yes false) k/EXPECT (return-from :yes false) k/LET (return-from :yes false) k/ALIAS (return-from :yes false)
+      k/VAR (return-from :yes false) k/CALL (return-from :yes false)
+      0)
+    (for [c (range 0 (kids s i))]
+      (let [x (kid s i c)] (when (get (.bad (.c s)) x) (return-from :yes true))))
+    false))
+
+;;; The leaves of the value of node `i`.
+(defn value! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [before (len out) t (type-of s i)]
+    (cond (.dead e) 0
+          (unusable? s i) (do (stop! e s (culprit s i) world/UNFINISHED) 0)
+          (and (= (.tag t) ty/UNKNOWN)) (do (stop! e s (culprit s i) world/UNFINISHED) 0)
+          :else (do (inner! e s i out) (unless (.dead e) (let [(mut l) (leaves e t)] (as-many e s i (- (len out) before) (len l)) (free! (mut l)))) 0))
+    (when (.dead e)
+      (let [(mut l) (leaves e t)]
+        (while (> (len out) before) (pop! out))
+        (for [_ l] (push! out (no-value)))
+        (free! (mut l))))
+    (see! e s i t before out)))
+
+;;; Has what node `i` came to be seen, if the part is being watched.
+(defn see! [(e (ptr E)) (s (ptr Scope)) (i i64) (t Type) (before i64) (out (ptr (ArrayList u32)))] (-> void)
+  (when (and (!= (.watch e) 0) (= (.deep s) 0) (not (.dead e)))
+    (let [at (number e (+ (.watch e) (* i (* 8 world/WATCHED)))) (mut l) (leaves e t)]
+      (put-at! e ty/I64 at 0 (whole2 e cop/OP-ADD (get-at e ty/I64 at 0) (number e 1)))
+      (for [j (range 0 (len l))]
+        (when (and (< j (- world/WATCHED 1)) (< (+ before j) (len out))) (put-at! e (if (= (get l j) ty/BOOL) ty/I64 (get l j)) at (* 8 (+ j 1)) (get out (+ before j)))))
+      (free! (mut l))))
+  (do))
+
+;;; Its value, if it has one leaf.
+(defn single! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> u32)
+  (let [(mut v) (values)]
+    (value! e s i (mut v))
+    (let [x (if (> (len v) 0) (leaf-of v 0) (no-value))] (free! (mut v)) x)))
+;;; Does it, and lets go of what it gives.
+(defn step! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> void)
+  (let [(mut v) (values)] (value! e s i (mut v)) (free! (mut v))))
+
+(defn inner! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [n (tree/node (.t s) i) t (type-of s i)]
+    (case (.kind n)
+      k/NUM (push! out (constant e (if (= (.tag t) ty/PRECISE) ty/F64 ty/F32) (.num n)))
+      k/INT (push! out (case (.tag t) ty/NUMBER (constant e ty/F32 (cast f64 (.whole n))) ty/PRECISE (constant e ty/F64 (cast f64 (.whole n))) (number e (.whole n))))
+      k/TEXT (do (push! out (number e (world/text-at! (.w e) (.name n)))) (push! out (number e (len (.name n)))))
+      k/YES (push! out (number e 1))
+      k/NO (push! out (number e 0))
+      k/REF (read! e s i out)
+      k/GET (read! e s i out)
+      k/ITS (read! e s i out)
+      k/HALT (stop! e s i world/SAID)
+      k/OP (operator! e s i out)
+      k/CALL (call! e s i out)
+      k/MAKE (make! e s i t out)
+      k/IF (if! e s i out)
+      k/DO (do! e s i 0 out)
+      k/TABLE (table! e s i out)
+      k/PIPE (pipe! e s i out)
+      k/ADD-ROW (add-row! e s i out)
+      k/ROW-OF (let [b (bound-to s (.member (tree/node (.t s) (kid s i 0))))] (push! out (reference e (home! e (.of b)) (.row b))))
+      k/REMOVE (remove! e s i)
+      k/CLEAR (clear-region! e (.part (tree/node (.t s) (kid s i 0))))
+      k/WITH (with! e s i out)
+      k/SET (set-place! e s i)
+      k/WHILE (while! e s i)
+      k/LET (let [(mut v) (values)]
+              (value! e s (kid s i 0) (mut v))
+              (bind-values! e s (.uid n) (type-of s (kid s i 0)) (mut v))
+              (free! (mut v)))
+      k/ALIAS (let [(mut x) (places)]
+                (if (place! e s (kid s i 0) (mut x)) (bind! e s (.uid n) (mut x) (no-value) 0)
+                    (unless (.dead e)
+                      (let [(mut v) (values)]
+                        (value! e s (kid s i 0) (mut v))
+                        (bind-values! e s (.uid n) (type-of s (kid s i 0)) (mut v))
+                        (free! (mut v)))))
+                (free! (mut x)))
+      k/VAR (let [(mut v) (values) (mut l) (leaves e (type-of s (kid s i 0))) (mut x) (places)]
+              (value! e s (kid s i 0) (mut v))
+              (variables! e (mut l) (mut v) (mut x))
+              (bind! e s (.uid n) (mut x) (no-value) 0)
+              (free! (mut v)) (free! (mut l)) (free! (mut x)))
+      k/EXPECT (expect! e s i)
+      k/TELL (let [p (told e s i (.name n) (.member n))] (if (base/there? p) (call-part! e s i p out) (stop! e s i world/UNFINISHED)))
+      k/STEP (let [p (told e s i "step" -1)] (if (base/there? p) (call-part! e s i p out) (stop! e s i world/UNFINISHED)))
+      k/IN (in! e s i out)
+      (panic "`{}` has no translation" (k/kind-name (.kind n))))))
+
+(defn told [(e (ptr E)) (s (ptr Scope)) (i i64) (name String) (member i64)] (-> (ptr base/Part))
+  (ty/told (.reads e) (type-of s (kid s i 0)) name member))
+
+(defn read! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [(mut x) (places)]
+    (if (place! e s i (mut x))
+        (for [q x] (push! out (read-place e q)))
+        (when (and (not (.dead e)) (or (= (kind s i) k/GET) (= (kind s i) k/ITS)))
+          ; a field of a value that is in no place
+          (let [(mut v) (values) (mut l) (numbers)]
+            (value! e s (kid s i 0) (mut v))
+            (unless (.dead e)
+              (leaves-in! e s i (mut l))
+              (for [q l] (push! out (leaf-of v q))))
+            (free! (mut v)) (free! (mut l)))))
+    (free! (mut x))))
+
+(defn do! [(e (ptr E)) (s (ptr Scope)) (i i64) (from i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [n (kids s i)]
+    (for [j (range from n)] (if (= j (- n 1)) (value! e s (kid s i j) out) (step! e s (kid s i j))))))
+
+;;; There must be a value for each leaf; if not, the checker let something through.
+(defn as-many [(e (ptr E)) (s (ptr Scope)) (i i64) (given i64) (wanted i64)] (-> void)
+  (unless (or (.dead e) (= given wanted))
+    (panic "{} values are given where {} go, in {}: {}" given wanted (.name (.part s)) (text/to-text (.t s) i))))
+
+(defn set-place! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> void)
+  (let [(mut v) (values) (mut x) (places)]
+    (value! e s (kid s i 1) (mut v))
+    (unless (or (place! e s (kid s i 0) (mut x)) (.dead e)) (panic "something that is no place is set, which the checker should have refused"))
+    (unless (.dead e)
+      (as-many e s i (len v) (len x))
+      (for [j (range 0 (len x))] (write-place! e (get x j) (leaf-of v j))))
+    (free! (mut v)) (free! (mut x))))
+
+(defn while! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> void)
+  (let [(mut head) (join e) (mut body) (join e) (mut on) (join e)]
+    (go-round! e (mut head))
+    (land! e (mut head))
+    (choose! e (single! e s (kid s i 0)) (mut body) (mut on))
+    (land! e (mut body))
+    (step! e s (kid s i 1))
+    (go! e (mut head))
+    (set! (.looping e) (- (.looping e) 1))
+    (land! e (mut on))))
+
+;;; ---- results that come from one of several ways ---------------------------------------------
+
+;;; Variables for a value of type `t`, to be given on each way.
+(defn results! [(e (ptr E)) (t Type)] (-> (ArrayList u32))
+  (let [(mut l) (leaves e t) (mut v) (values)]
+    (for [x l] (push! (mut v) (variable! e x)))
+    (free! (mut l))
+    v))
+(defn way! [(e (ptr E)) (s (ptr Scope)) (i i64) (r (ptr (ArrayList u32)))] (-> void)
+  (let [(mut v) (values)]
+    (value! e s i (mut v))
+    (unless (.dead e) (for [j (range 0 (len r))] (define! e (leaf-of r j) (leaf-of v j))))
+    (free! (mut v))))
+(defn results-of! [(e (ptr E)) (r (ptr (ArrayList u32))) (out (ptr (ArrayList u32)))] (-> void)
+  (for [v r] (push! out (used e v))))
+
+(defn if! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [(mut yes) (join e) (mut no) (join e) (mut on) (join e) (mut r) (results! e (type-of s i))]
+    (choose! e (single! e s (kid s i 0)) (mut yes) (mut no))
+    (land! e (mut yes))
+    (way! e s (kid s i 1) (mut r))
+    (go! e (mut on))
+    (land! e (mut no))
+    (when (> (kids s i) 2) (way! e s (kid s i 2) (mut r)))
+    (go! e (mut on))
+    (land! e (mut on))
+    (results-of! e (mut r) out)
+    (free! (mut r))))
+
+;;; ---- decision tables ------------------------------------------------------------------------
+
+;;; A table is a tree of questions. What a column looks at is worked out once, and only when a
+;;; row needs it, so that a row can be about something that is there only because of a cell
+;;; before it. The first row that still can be the one says what is asked next: its first cell of
+;;; which it is not known whether it holds. An answer settles that cell in every row.
+;;;
+;;; Where we are in it: for each row, whether it still can be the one and which of its cells are
+;;; known to hold; and for each column, whether it was worked out. The same place is reached in
+;;; several ways, but translated once.
+(defstruct Spot [(is (ArrayList u8)) (join (ptr Join))])
+(defstruct Table [(i i64) (rows i64) (columns i64) (spots (ArrayList Spot))
+                  (seen (ArrayList (ArrayList u32)))      ; the variables of each column
+                  (bodies (ArrayList (ptr Join)))         ; of each row, what it gives
+                  (flags (ArrayList u32))                 ; for each, whether it was worked out
+                  (settle bool)])                         ; there are many: from here on one row after another, and the
+                                                          ; program itself remembers which columns were worked out
+
+(defn table! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [a (malloc-allocator) looked (kid s i 0) (mut on) (join e) (mut r) (results! e (type-of s i))
+        (mut t) (Table :i i :rows (- (kids s i) 1) :columns (kids s looked) :spots (ArrayList::new [Spot] a)
+                       :seen (ArrayList::new [(ArrayList u32)] a) :bodies (ArrayList::new [(ptr Join)] a) :flags (ArrayList::new [u32] a) :settle false)
+        (mut first) (ArrayList::new [u8] a)]
+    (for [j (range 0 (.columns t))] (push! (mut (.seen t)) (results! e (type-of s (kid s looked j))))
+      (let [flag (variable! e ty/BOOL)] (define! e flag (number e 0)) (push! (mut (.flags t)) flag)))
+    (for [_ (range 0 (.rows t))]
+      (push! (mut (.bodies t)) (alloc/box! a Join (join e)))
+      (push! (mut first) 1)
+      (for [_ (range 0 (.columns t))] (push! (mut first) 0)))
+    (for [_ (range 0 (.columns t))] (push! (mut first) 0))
+    (go! e (spot! e (mut t) first))
+    (let [(mut n) 0]
+      (while (< n (len (.spots t)))
+        (land! e (.join (get (.spots t) n)))
+        (ask! e s (mut t) (.is (get (.spots t) n)))
+        (set! n (+ n 1))))
+    (for [c (range 0 (.rows t))]
+      (let [row (kid s i (+ c 1))]
+        (land! e (get (.bodies t) c))
+        ; one that is wrong is stopped at before, and can have less in it than there are columns
+        (unless (get (.bad (.c s)) row) (cells-name! e s (mut t) c))
+        (way! e s (kid s row 1) (mut r))
+        (go! e (mut on))))
+    (land! e (mut on))
+    (results-of! e (mut r) out)
+    (for [x (.spots t)] (let [(mut is) (.is x)] (free! (mut is))) (alloc/destroy a (.join x)))
+    (for [x (.seen t)] (let [(mut v) x] (free! (mut v))))
+    (for [x (.bodies t)] (alloc/destroy a x))
+    (free! (mut (.spots t))) (free! (mut (.seen t))) (free! (mut (.bodies t))) (free! (mut (.flags t))) (free! (mut r))))
+
+(defn holds-at [(t (ptr Table)) (c i64) (j i64)] (-> i64) (+ (* c (+ (.columns t) 1)) (+ 1 j)))
+(defn seen-at [(t (ptr Table)) (j i64)] (-> i64) (+ (* (.rows t) (+ (.columns t) 1)) j))
+(defn column [(t (ptr Table)) (j i64)] (-> (ptr (ArrayList u32))) (elem (field t seen) j))
+(defn cell-of [(s (ptr Scope)) (t (ptr Table)) (c i64) (j i64)] (-> i64) (kid s (kid s (kid s (.i t) (+ c 1)) 0) j))
+
+;;; Where to go for what is known by now; `is` is taken over.
+(defn spot! [(e (ptr E)) (t (ptr Table)) (is (ArrayList u8))] (-> (ptr Join))
+  (block :found
+    (for [x (.spots t)]
+      (when (block :same (for [q (range 0 (len is))] (when (!= (get (.is x) q) (get is q)) (return-from :same false))) true)
+        (let [(mut y) is] (free! (mut y)))
+        (return-from :found (.join x))))
+    (let [j (alloc/box! (malloc-allocator) Join (join e))]
+      (push! (field t spots) (Spot :is is :join j))
+      (when (> (len (.spots t)) (+ 64 (* 8 (.rows t)))) (set! (.settle t) true))
+      j)))
+
+;;; Names what the cells of row `c` give a name.
+(defn cells-name! [(e (ptr E)) (s (ptr Scope)) (t (ptr Table)) (c i64)] (-> void)
+  (for [j (range 0 (.columns t))]
+    (let [x (cell-of s t c j)]
+      (when (and (= (kind s x) k/IS) (and (> (kids s x) 0) (not (.dead e)))) (cell-names! e s t x j))))
+  (do))
+(defn cell-names! [(e (ptr E)) (s (ptr Scope)) (t (ptr Table)) (x i64) (j i64)] (-> void)
+  (let [(mut mine) (values) uid (.uid (tree/node (.t s) (kid s x 0))) of (kid s (kid s (.i t) 0) j) type (type-of s of)]
+    (results-of! e (column t j) (mut mine))
+    (if (block :no (for [u (.through (.c s))] (when (= u uid) (return-from :no false))) true)
+        (bind-values! e s uid type (mut mine))
+        ; what is written to it is written where it was looked at
+        (let [(mut l) (leaves e type) (mut own) (places) (mut there) (places) (mut seen) (places)]
+          (when (place! e s of (mut there))
+            (let [from (len (.places e)) which (ty/variant-index (.tree (base/find-id (.b e) (.of type))) (.member (tree/node (.t s) x)))]
+              (for [q there] (push! (field e places) q))
+              (variables! e (mut l) (mut mine) (mut own))
+              (for [q (range 0 (len own))] (push! (mut seen) (Place :how SEEN :type (get l q) :value (.value (get own q)) :base (+ from q) :index (cast u32 from) :stride which)))
+              (bind! e s uid (mut seen) (no-value) 0)))
+          (free! (mut l)) (free! (mut own)) (free! (mut there)) (free! (mut seen))))
+    (free! (mut mine))))
+
+(defn ask! [(e (ptr E)) (s (ptr Scope)) (t (ptr Table)) (so-far (ArrayList u8))] (-> void)
+  (let [c (block :first (for [c (range 0 (.rows t))] (when (= (get so-far (holds-at t c -1)) 1) (return-from :first c))) -1)]
+    (cond
+      (.dead e) (do)
+      (< c 0) (stop! e s (.i t) world/NO-CASE)
+      (get (.bad (.c s)) (kid s (.i t) (+ c 1))) (stop! e s (kid s (.i t) (+ c 1)) world/UNFINISHED)
+      :else
+        (let [j (block :open (for [j (range 0 (.columns t))]
+                               (when (and (!= (kind s (cell-of s t c j)) k/ANY) (= (get so-far (holds-at t c j)) 0)) (return-from :open j))) -1)]
+          (if (< j 0) (go! e (get (.bodies t) c))
+              (let [x (cell-of s t c j) type (type-of s (kid s (kid s (.i t) 0) j)) (mut known) (copy-of so-far)]
+                (when (or (get (.bad (.c s)) x) (= (kind s x) k/HOLE)) (stop! e s x world/UNFINISHED))
+                (when (and (= (get known (seen-at t j)) 0) (not (.dead e)))
+                  (let [(mut new) (join e) (mut on) (join e)]
+                    (if (.settle t) (choose! e (used e (get (.flags t) j)) (mut on) (mut new)) (go! e (mut new)))
+                    (land! e (mut new))
+                    (unless (.settle t) (set! (mut known) (seen-at t j) 1))
+                    (way! e s (kid s (kid s (.i t) 0) j) (column t j))
+                    (define! e (get (.flags t) j) (number e 1))
+                    (go! e (mut on))
+                    (land! e (mut on))))
+                (unless (.dead e)
+                  (let [(mut mine) (values)]
+                    (results-of! e (column t j) (mut mine))
+                    ; a cell can speak of what those before it named
+                    (for [q (range 0 j)] (let [y (cell-of s t c q)] (when (and (= (kind s y) k/IS) (> (kids s y) 0)) (cell-names! e s t y q))))
+                    (let [so (if (= (kind s x) k/IS)
+                                 (is e (get mine 0) (ty/variant-index (.tree (base/find-id (.b e) (.of type))) (.member (tree/node (.t s) x))))
+                                 (let [(mut l) (leaves e type) (mut w) (values)]
+                                   (value! e s x (mut w))
+                                   (let [same (same e (mut l) (mut mine) (mut w) false)] (free! (mut l)) (free! (mut w)) same)))]
+                      (unless (.dead e)
+                        (let [yes (spot! e t (answered s t (mut known) c j true)) no (spot! e t (answered s t (mut known) c j false))]
+                          (choose! e so yes no))))
+                    (free! (mut mine))))
+                (free! (mut known)))))))
+  (do))
+(defn copy-of [(x (ArrayList u8))] (-> (ArrayList u8))
+  (let [(mut y) (ArrayList::new [u8] (malloc-allocator))] (for [q x] (push! (mut y) q)) y))
+
+;;; What is known once cell `j` of row `c` is found to hold, or not to.
+(defn answered [(s (ptr Scope)) (t (ptr Table)) (known (ptr (ArrayList u8))) (c i64) (j i64) (so bool)] (-> (ArrayList u8))
+  (let [(mut y) (copy-of (load known)) x (cell-of s t c j)]
+    (if so (set! (mut y) (holds-at t c j) 1) (set! (mut y) (holds-at t c -1) 0))
+    (unless (.settle t)
+      (for [r (range 0 (.rows t))]
+        (when (and (!= r c) (= (get y (holds-at t r -1)) 1))
+          (case (says s x (cell-of s t r j) so)
+            1 (set! (mut y) (holds-at t r j) 1)
+            -1 (set! (mut y) (holds-at t r -1) 0)
+            (do)))))
+    (when (.settle t) (for [q (range 0 (.columns t))] (set! (mut y) (seen-at t q) 0)))
+    ; of a row that is out, what else is known makes no difference
+    (for [r (range 0 (.rows t))]
+      (when (= (get y (holds-at t r -1)) 0) (for [q (range 0 (.columns t))] (set! (mut y) (holds-at t r q) 0))))
+    y))
+
+(defn plain? [(k i64)] (-> bool) (or (= k k/YES) (= k k/NO) (= k k/IS) (= k k/INT)))
+;;; What it says of cell `y` that cell `x` of its column holds, or does not: 1, it holds; -1, it does
+;;; not; 0, nothing.
+(defn says [(s (ptr Scope)) (x i64) (y i64) (so bool)] (-> i64)
+  (let [a (kind s x) b (kind s y) m (tree/node (.t s) x) n (tree/node (.t s) y)
+        same (and (= a b) (cond (= a k/IS) (= (.member m) (.member n)) (= a k/INT) (= (.whole m) (.whole n)) :else true))]
+    (cond
+      (or (not (plain? a)) (not (plain? b))) 0
+      same (if so 1 -1)
+      so -1
+      (or (= a k/YES) (= a k/NO)) 1       ; one of the two it is
+      :else 0)))
+
+;;; Whether two leaves are the same. What is yes is itself whether it is yes.
+(defn alike [(e (ptr E)) (leaf i64) (a u32) (b u32)] (-> u32)
+  (if (or (.dead e) (!= leaf ty/BOOL)) (compare e leaf cir/P-EQ cir/F-OEQ a b)
+      (let [x (cir/val (.f e) b)]
+        (cond (!= (cast i64 (.op x)) cop/OP-CONST) (compare e leaf cir/P-EQ cir/F-OEQ a b)
+              (= (.imm x) 1) a
+              :else (whole2 e cop/OP-XOR a (number e 1))))))
+
+;;; Whether all leaves of two values are the same; if `about`, as good as the same, which is
+;;; what a test asks of numbers with a point.
+(defn same [(e (ptr E)) (l (ptr (ArrayList i64))) (a (ptr (ArrayList u32))) (b (ptr (ArrayList u32))) (about bool)] (-> u32)
+  (let [(mut all) (no-value)]
+    (for [i (range 0 (if (.dead e) 0 (len l)))]
+      (let [leaf (get l i)
+            c (if (and about (float? leaf)) (about-same e leaf (leaf-of a i) (leaf-of b i)) (alike e leaf (leaf-of a i) (leaf-of b i)))]
+        (set! all (if (= i 0) c (whole2 e cop/OP-AND all c)))))
+    (if (or (.dead e) (= (len l) 0)) (number e 1) all)))
+
+(defn about-same [(e (ptr E)) (leaf i64) (a u32) (b u32)] (-> u32)
+  (let [t (cir-type leaf)
+        size (two e cop/OP-FMAX t (constant e leaf 1.0) (two e cop/OP-FMAX t (one e cop/OP-FABS t a 0) (one e cop/OP-FABS t b 0)))
+        off (one e cop/OP-FABS t (two e cop/OP-FSUB t a b) 0)
+        near (compare e leaf 0 cir/F-OLE off (two e cop/OP-FMUL t size (constant e leaf (if (= leaf ty/F32) 0.00001 0.000000000001))))]
+    (whole2 e cop/OP-OR near (compare e leaf 0 cir/F-OEQ a b))))
+
+(defn expect! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> void)
+  (let [(mut a) (values) (mut b) (values) (mut l) (leaves e (type-of s (kid s i 0))) (mut yes) (join e) (mut no) (join e)]
+    (value! e s (kid s i 0) (mut a))
+    (value! e s (kid s i 1) (mut b))
+    (choose! e (same e (mut l) (mut a) (mut b) true) (mut yes) (mut no))
+    (land! e (mut no))
+    (let [n (if (> (len l) 40) 40 (len l)) at (number e (+ (.at (.w e)) (* 8 world/STOP-VALUES)))]
+      (put-at! e ty/I64 (number e (+ (.at (.w e)) (* 8 world/STOP-LEAVES))) 0 (number e n))
+      (for [j (range 0 n)]
+        (let [leaf (if (= (get l j) ty/BOOL) ty/I64 (get l j))]
+          (put-at! e leaf at (* 8 j) (leaf-of a j))
+          (put-at! e leaf at (* 8 (+ n j)) (leaf-of b j)))))
+    (stop! e s i world/UNEQUAL)
+    (land! e (mut yes))
+    (free! (mut a)) (free! (mut b)) (free! (mut l))))
+
+;;; ---- operators ------------------------------------------------------------------------------
+
+(defn operator! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [which (.whole (tree/node (.t s) i))]
+    (if (or (= which ops/AND) (= which ops/OR)) (push! out (short! e s i (= which ops/AND)))
+        (let [(mut a) (values) (mut la) (leaves e (type-of s (kid s i 0)))]
+          (value! e s (kid s i 0) (mut a))
+          (if (= (kids s i) 1) (unless (.dead e) (unary! e s i which (mut la) (mut a) out))
+              (for [j (range 1 (kids s i))]
+                (let [(mut b) (values) (mut lb) (leaves e (type-of s (kid s i j))) (mut r) (values)]
+                  (value! e s (kid s i j) (mut b))
+                  (unless (.dead e) (binary! e s i which (mut la) (mut a) (mut lb) (mut b) (mut r)))
+                  (when (> (len lb) (len la)) (clear! (mut la)) (for [x lb] (push! (mut la) x)))
+                  (clear! (mut a))
+                  (for [x r] (push! (mut a) x))
+                  (free! (mut b)) (free! (mut lb)) (free! (mut r)))))
+          (when (> (kids s i) 1) (for [x a] (push! out x)))
+          (free! (mut a)) (free! (mut la))))))
+
+;;; `and` and `or` look no further than they need to.
+(defn short! [(e (ptr E)) (s (ptr Scope)) (i i64) (all bool)] (-> u32)
+  (let [r (variable! e ty/BOOL) (mut on) (join e) n (kids s i)]
+    (for [j (range 0 n)]
+      (let [v (single! e s (kid s i j))]
+        (define! e r v)
+        (if (= j (- n 1)) (go! e (mut on))
+            (let [(mut more) (join e)]
+              (if all (choose! e v (mut more) (mut on)) (choose! e v (mut on) (mut more)))
+              (land! e (mut more))))))
+    (land! e (mut on))
+    (used e r)))
+
+(defn unary! [(e (ptr E)) (s (ptr Scope)) (i i64) (which i64) (l (ptr (ArrayList i64))) (a (ptr (ArrayList u32))) (out (ptr (ArrayList u32)))] (-> void)
+  (let [leaf (get l 0) x (leaf-of a 0) t (cir-type leaf)]
+    (match (.how (ops/op which))
+      (One [whole float] (for [j (range 0 (len a))] (push! out (one e (if (float? (get l j)) float whole) (cir-type (get l j)) (leaf-of a j) 0))))
+      (Libm [f] (push! out (libm e f leaf [x])))
+      (_ (case which
+           ops/NOT (push! out (whole2 e cop/OP-XOR x (number e 1)))
+           ops/ABS (push! out (if (float? leaf) (one e cop/OP-FABS t x 0)
+                                  (select e leaf (compare e leaf cir/P-SLT 0 x (number e 0)) (one e cop/OP-NEG t x 0) x)))
+           ops/FLOOR (push! out (one e cop/OP-FRINT t x 2))
+           ops/ROUND (push! out (one e cop/OP-FRINT t x 4))
+           ops/TO-WHOLE (push! out (one e cop/OP-FPTOSI cop/T-I64 x 64))
+           ops/TO-NUMBER
+             (let [to (if (= (.tag (type-of s i)) ty/PRECISE) ty/F64 ty/F32)]
+               (push! out (cond
+                            (= leaf to) x
+                            (= leaf ty/I64) (one e cop/OP-SITOFP (cir-type to) x 0)
+                            (= leaf ty/F32) (one e cop/OP-FPEXT cop/T-F64 x 0)
+                            :else (one e cop/OP-FPTRUNC cop/T-F32 x 0))))
+           ops/LENGTH (push! out (one e cop/OP-FSQRT cop/T-F32 (dot e a a) 0))
+           (panic "`{}` has no translation" (.name (ops/op which))))))))
+
+(defn dot [(e (ptr E)) (a (ptr (ArrayList u32))) (b (ptr (ArrayList u32)))] (-> u32)
+  (let [(mut sum) (no-value)]
+    (for [j (range 0 (len a))]
+      (let [x (two e cop/OP-FMUL cop/T-F32 (leaf-of a j) (leaf-of b j))] (set! sum (if (= j 0) x (two e cop/OP-FADD cop/T-F32 sum x)))))
+    sum))
+
+;;; C's functions of numbers give the same for the same, and nobody here asks for errno.
+(defn libm [(e (ptr E)) (f i64) (leaf i64) (args (slice u32))] (-> u32)
+  (let [r (call-out! e (number-function e f leaf) args (cir-type leaf))]
+    (unless (.dead e) (cir/access! (.f e) r (: 1 u32) (cast u32 NOWHERE) (: 0 u32) (: 0 u32) (: 2 u32)))
+    r))
+; what such a call writes, among the leaves of the state (world/leaf-number): none of them
+(const NOWHERE 0x40000000)
+
+(defn binary! [(e (ptr E)) (s (ptr Scope)) (i i64) (which i64) (la (ptr (ArrayList i64))) (a (ptr (ArrayList u32)))
+               (lb (ptr (ArrayList i64))) (b (ptr (ArrayList u32))) (out (ptr (ArrayList u32)))] (-> void)
+  (let [n (if (> (len a) (len b)) (len a) (len b)) l (if (>= (len a) (len b)) la lb) leaf (if (> (len l) 0) (get l 0) ty/I64)]
+    (match (.how (ops/op which))
+      (Two [whole float] (each-leaf! e l a b n out whole float))
+      (Compare [whole float]
+        (cond (= which ops/EQUAL) (push! out (same e la a b false))
+              (= which ops/DIFFERS) (push! out (whole2 e cop/OP-XOR (same e la a b false) (number e 1)))
+              :else (push! out (compare e leaf whole float (leaf-of a 0) (leaf-of b 0)))))
+      (Libm [f] (push! out (libm e f leaf [(leaf-of a 0) (leaf-of b 0)])))
+      (_ (case which
+           ops/DIVIDE (if (float? leaf)
+                          (each-leaf! e l a b n out 0 cop/OP-FDIV)
+                          (do (by-zero! e s i (leaf-of b 0)) (push! out (whole2 e cop/OP-SDIV (leaf-of a 0) (leaf-of b 0)))))
+           ops/REST (if (float? leaf)
+                        (let [t (cir-type leaf) x (leaf-of a 0) y (leaf-of b 0)]
+                          (push! out (two e cop/OP-FSUB t x (two e cop/OP-FMUL t y (one e cop/OP-FRINT t (two e cop/OP-FDIV t x y) 2)))))
+                        (let [x (leaf-of a 0) y (leaf-of b 0) r (whole2 e cop/OP-SREM x y)
+                              ; the rest has the sign of what is divided by, as with a point
+                              off (whole2 e cop/OP-AND (compare e leaf cir/P-NE 0 r (number e 0))
+                                          (compare e leaf cir/P-SLT 0 (whole2 e cop/OP-XOR r y) (number e 0)))]
+                          (by-zero! e s i y)
+                          (push! out (select e leaf off (whole2 e cop/OP-ADD r y) r))))
+           ops/SMALLER (push! out (if (float? leaf) (two e cop/OP-FMIN (cir-type leaf) (leaf-of a 0) (leaf-of b 0))
+                                      (select e leaf (compare e leaf cir/P-SLT 0 (leaf-of a 0) (leaf-of b 0)) (leaf-of a 0) (leaf-of b 0))))
+           ops/LARGER (push! out (if (float? leaf) (two e cop/OP-FMAX (cir-type leaf) (leaf-of a 0) (leaf-of b 0))
+                                     (select e leaf (compare e leaf cir/P-SGT 0 (leaf-of a 0) (leaf-of b 0)) (leaf-of a 0) (leaf-of b 0))))
+           ops/DOT (push! out (dot e a b))
+           (panic "`{}` has no translation" (.name (ops/op which))))))))
+
+;;; An operation on each leaf of two values; where one is a plain number, it goes with each.
+(defn each-leaf! [(e (ptr E)) (l (ptr (ArrayList i64))) (a (ptr (ArrayList u32))) (b (ptr (ArrayList u32))) (n i64) (out (ptr (ArrayList u32)))
+                  (whole i64) (float i64)] (-> void)
+  (for [j (range 0 n)]
+    (push! out (two e (if (float? (get l j)) float whole) (cir-type (get l j)) (leaf-of a (if (< j (len a)) j 0)) (leaf-of b (if (< j (len b)) j 0))))))
+
+(defn by-zero! [(e (ptr E)) (s (ptr Scope)) (i i64) (by u32)] (-> void)
+  (let [d (kid s i 1)]
+    (unless (and (= (kind s d) k/INT) (!= (.whole (tree/node (.t s) d)) 0))
+      (let [(mut bad) (join e) (mut on) (join e)]
+        (choose! e (is e by 0) (mut bad) (mut on))
+        (land! e (mut bad))
+        (stop! e s i world/BY-ZERO)
+        (land! e (mut on)))))
+  (do))
+
+;;; ---- making values --------------------------------------------------------------------------
+
+(defn make! [(e (ptr E)) (s (ptr Scope)) (i i64) (t Type) (out (ptr (ArrayList u32)))] (-> void)
+  (let [m (.member (tree/node (.t s) i)) bad (block :bad (for [j (range 0 (kids s i))] (when (get (.bad (.c s)) (kid s i j)) (return-from :bad (kid s i j)))) tree/NONE)]
+    (cond (!= bad tree/NONE) (stop! e s bad world/UNFINISHED)
+          (< m 0) (fields! e s i t out)
+          :else (variant! e s i (Type :tag ty/VARIANT :of (.of t) :m m) out))))
+
+;;; The values of all fields of `t`, one after another: those given under node `i`, and for
+;;; the others what the field says.
+(defn fields! [(e (ptr E)) (s (ptr Scope)) (i i64) (t Type) (out (ptr (ArrayList u32)))] (-> void)
+  (let [owner (base/find-id (.b e) (.of t)) tr (.tree owner) at (ty/fields-of (.reads e) t)
+        (mut given) (ArrayList::new [(ArrayList u32)] (malloc-allocator))]
+    (for [j (range 0 (kids s i))]
+      (let [(mut v) (values)]
+        (value! e s (kid s (kid s i j) 0) (mut v))
+        (push! (mut given) v)))
+    (for [f (range 0 (tree/kid-count tr at))]
+      (let [fnode (tree/kid tr at f) uid (.uid (tree/node tr fnode))
+            g (block :found (for [j (range 0 (kids s i))] (when (= (.member (tree/node (.t s) (kid s i j))) uid) (return-from :found j))) -1)]
+        (cond
+          ; it has no place until it has a type
+          (not (ty/known? (ty/type-at tr (tree/kid tr fnode 0) (.reads e)))) (do)
+          (>= g 0) (let [v (get given g)] (for [x v] (push! out x)))
+          :else
+            (let [(mut other) (scope owner (+ (.deep s) 1))]
+              (value! e (mut other) (tree/kid tr fnode 1) out)
+              (free! (mut (.bound other)))))))
+    (for [g given] (let [(mut v) g] (free! (mut v))))
+    (free! (mut given))))
+
+;;; A choice's value: which it is, and the fields given under node `i`.
+(defn variant! [(e (ptr E)) (s (ptr Scope)) (i i64) (t Type) (out (ptr (ArrayList u32)))] (-> void)
+  (let [tr (.tree (base/find-id (.b e) (.of t))) (mut l) (leaves e t) (mut v) (values) (mut where) (numbers)
+        fields (ty/fields-of (.reads e) t) before (len out)]
+    (fields! e s i t (mut v))
+    (for [f (range 0 (tree/kid-count tr fields))] (ty/field-leaves! (.reads e) t (.uid (tree/node tr (tree/kid tr fields f))) (mut where)))
+    (for [x l] (push! out (constant e x 0.0)))
+    (set! out before (number e (ty/variant-index tr (.m t))))
+    (shared! e (.of t) (+ (.deep s) 1) out before)
+    (for [j (range 0 (len where))] (set! out (+ before (get where j)) (leaf-of v j)))
+    (free! (mut l)) (free! (mut v)) (free! (mut where))))
+
+;;; Has the fields that all variants of a choice have be what they begin as, in a value of it
+;;; whose leaves are in `out` from `at` on.
+(defn shared! [(e (ptr E)) (id u64) (deep i64) (out (ptr (ArrayList u32))) (at i64)] (-> void)
+  (let [owner (base/find-id (.b e) id) tr (.tree owner)]
+    (for [c (range 0 (ty/shared-count tr))]
+      (let [f (tree/kid tr (.root tr) c) (mut l) (numbers) (mut v) (values) (mut other) (scope owner deep)]
+        (ty/note! (.reads e) id ty/BODY)
+        (cond (.dead e) (do)
+              (= (tree/kid-count tr f) 1) (stop! e (mut other) f world/UNFINISHED)
+              :else
+                (do
+                  (value! e (mut other) (tree/kid tr f 1) (mut v))
+                  (ty/field-leaves! (.reads e) (ty/part-type id) (.uid (tree/node tr f)) (mut l))
+                  (unless (.dead e) (for [j (range 0 (len l))] (set! out (+ at (get l j)) (leaf-of v j))))))
+        (free! (mut l)) (free! (mut v)) (free! (mut (.bound other)))))))
+
+
+(defn scope [(part (ptr base/Part)) (deep i64)] (-> Scope)
+  (Scope :part part :t (.tree part) :c (cast (ptr check/Check) (.check part)) :bound (ArrayList::new [Bound] (malloc-allocator)) :deep deep))
+
+;;; ---- calls ----------------------------------------------------------------------------------
+
+;;; What goes in and out of a function, as leaves: its inputs; what it gives, then the leaves
+;;; it writes of the inputs marked `change`. What does not fit in registers comes back
+;;; through memory that the caller has room for.
+(defstruct Shape [(in (ArrayList i64)) (out (ArrayList i64)) (through bool)])
+
+(defn shape-of [(e (ptr E)) (t (ptr tree/Tree)) (params i64) (result Type) (c (ptr check/Check))] (-> Shape)
+  (let [(mut in) (numbers) (mut out) (leaves e result) (mut which) 0]
+    (for [j (range 0 (tree/kid-count t params))]
+      (let [x (tree/kid t params j) (mut l) (leaves e (ty/type-at t (tree/kid t x 0) (.reads e)))]
+        (for [q l] (push! (mut in) q))
+        (when (= (tree/kind-of t x) k/CHANGE)
+          (for [q (range 0 (len l))] (when (check/leaf-in? (get (.changes c) which) q) (push! (mut out) (get l q))))
+          (set! which (+ which 1)))
+        (free! (mut l))))
+    (Shape :in in :out out :through (not (in-registers? (mut out))))))
+(defn in-registers? [(l (ptr (ArrayList i64)))] (-> bool)
+  (let [(mut whole) 0 (mut floats) 0]
+    (for [x l] (if (float? x) (set! floats (+ floats 1)) (set! whole (+ whole 1))))
+    (and (<= whole 2) (<= floats 4))))
+(defn free-shape! [(x (ptr Shape))] (-> void) (free! (field x in)) (free! (field x out)))
+
+(defn call! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (call-part! e s i (base/as (.b e) (base/find-id (.b e) (.part (tree/node (.t s) i))) "call") out))
+
+;;; Calls function `p` with the children of node `i`.
+(defn call-part! [(e (ptr E)) (s (ptr Scope)) (i i64) (p (ptr base/Part)) (out (ptr (ArrayList u32)))] (-> void)
+  (let [t (.tree p) params (tree/kid t (base/root p) 0)
+        c (cast (ptr check/Check) (.check p)) (mut in) (values) (mut back) (places)]
+    (ty/note! (.reads e) (.id p) ty/SIGN)
+    (stop-unsaid! e p)
+    (unless (.dead e) (arguments! e s i 0 t params c (mut in) (mut back)))
+    (unless (.dead e)
+      (if (put-in-place? e s p)
+          (do
+            (ty/note! (.reads e) (.id p) ty/BODY)
+            (set! (.spent e) (+ (.spent e) (tree/size t)))
+            (push! (field e within) (.id p))
+            (let [(mut inner) (scope p (+ (.deep s) 1)) (mut mine) (places)]
+              (inputs! e (mut inner) params (mut in) (mut mine))
+              (body! e (mut inner) out)
+              (for [j (range 0 (len back))] (write-place! e (get back j) (read-place e (get mine j))))
+              (free! (mut (.bound inner))) (free! (mut mine)))
+            (pop! (field e within)))
+          (let [(mut x) (shape-of e t params (ty/type-at t (tree/kid t (base/root p) 1) (.reads e)) c) (mut r) (values)]
+            (call-shape! e (slot-of e (.id p) world/MAIN) (mut x) (mut in) (mut r))
+            (unless (.dead e)
+              (let [own (- (len r) (len back))]
+                (for [j (range 0 own)] (push! out (leaf-of r j)))
+                (for [j (range 0 (len back))] (write-place! e (get back j) (leaf-of r (+ own j))))))
+            (free-shape! (mut x)) (free! (mut r)))))
+    (free! (mut in)) (free! (mut back))))
+
+;;; What is not said yet, or wrong, of what goes in and out of a function; NONE if all
+;;; is well. Without it nobody knows how to hand values over, so neither side begins to.
+(defn unsaid [(p (ptr base/Part))] (-> i64)
+  (let [t (.tree p) c (cast (ptr check/Check) (.check p)) root (base/root p)]
+    (block :found
+      (for [i (range 0 (tree/size t))]
+        (when (or (get (.bad c) i) (= (tree/kind-of t i) k/HOLE))
+          (let [(mut x) i]
+            (while (and (!= x tree/NONE) (!= (tree/parent t x) root)) (set! x (tree/parent t x)))
+            (when (and (!= x tree/NONE) (or (= x (tree/kid t root 0)) (= x (tree/kid t root 1)))) (return-from :found i)))))
+      tree/NONE)))
+(defn stop-unsaid! [(e (ptr E)) (p (ptr base/Part))] (-> void)
+  (let [bad (unsaid p)]
+    (when (!= bad tree/NONE) (let [(mut s) (scope p 0)] (ty/note! (.reads e) (.id p) ty/BODY) (stop! e (mut s) bad world/UNFINISHED)))))
+
+(defn body! [(e (ptr E)) (s (ptr Scope)) (out (ptr (ArrayList u32)))] (-> void)
+  (let [root (base/root (.part s)) before (len out)]
+    (value! e s (kid s root 2) out)
+    ; what the last step gives is nobody's, if the function gives nothing
+    (when (= (.tag (ty/type-at (.t s) (kid s root 1) (.reads e))) ty/NOTHING) (while (> (len out) before) (pop! out)))
+    (do)))
+
+(defn put-in-place? [(e (ptr E)) (s (ptr Scope)) (p (ptr base/Part))] (-> bool)
+  (and (= (.how e) world/FAST) (not (.worked-on p)) (< (.deep s) PUT-DEEP) 
+       ; what a kind's part means is as large as the kind makes it, and that is no reason to call it
+       (if (= (.made-by p) 0) (<= (tree/size (.tree p)) PUT-SIZE) (< (+ (.spent e) (tree/size (.tree p))) PUT-MOST)) (< (.spent e) PUT-MOST)
+       (block :new (for [x (.within e)] (when (= x (.id p)) (return-from :new false))) true)))
+
+;;; The values of what node `i` gives, from child `from` on, to the inputs `params`; and the
+;;; places of the leaves that come back.
+(defn arguments! [(e (ptr E)) (s (ptr Scope)) (i i64) (from i64) (t (ptr tree/Tree)) (params i64) (c (ptr check/Check)) (in (ptr (ArrayList u32))) (back (ptr (ArrayList Place)))] (-> void)
+  (let [(mut which) 0]
+    (for [j (range 0 (tree/kid-count t params))]
+      (let [a (kid s i (+ from j))]
+        (if (= (tree/kind-of t (tree/kid t params j)) k/CHANGE)
+            (let [(mut x) (places)]
+              (when (and (not (place! e s a (mut x))) (not (.dead e))) (stop! e s (culprit s a) world/UNFINISHED))
+              (unless (.dead e)
+                (for [q (range 0 (len x))]
+                  (push! in (read-place e (get x q)))
+                  (when (check/leaf-in? (get (.changes c) which) q) (push! back (get x q)))))
+              (set! which (+ which 1))
+              (free! (mut x)))
+            (value! e s a in)))))
+  (do))
+
+;;; Gives a function's inputs, in its own tree, the values `in`. The places of the leaves it
+;;; gives back are put in `mine`.
+(defn inputs! [(e (ptr E)) (s (ptr Scope)) (params i64) (in (ptr (ArrayList u32))) (mine (ptr (ArrayList Place)))] (-> void)
+  (let [(mut at) 0 (mut which) 0]
+    (for [j (range 0 (kids s params))]
+      (let [x (kid s params j) t (ty/type-at (.t s) (kid s x 0) (.reads e)) (mut l) (leaves e t) (mut v) (values)]
+        (unless (.dead e) (when (> (+ at (len l)) (len in)) (as-many e s x (len in) (+ at (len l)))))
+        (for [q (range 0 (len l))] (push! (mut v) (get in (+ at q))))
+        (set! at (+ at (len l)))
+        (if (= (kind s x) k/CHANGE)
+            (let [(mut own) (places)]
+              (variables! e (mut l) (mut v) (mut own))
+              (bind! e s (.uid (tree/node (.t s) x)) (mut own) (no-value) 0)
+              (for [q (range 0 (len l))] (when (check/leaf-in? (get (.changes (.c s)) which) q) (push! mine (get own q))))
+              (set! which (+ which 1))
+              (free! (mut own)))
+            (bind-values! e s (.uid (tree/node (.t s) x)) t (mut v)))
+        (free! (mut l)) (free! (mut v)))))
+  (do))
+
+(defn call-shape! [(e (ptr E)) (callee Callee) (x (ptr Shape)) (in (ptr (ArrayList u32))) (r (ptr (ArrayList u32)))] (-> void)
+  (unless (.dead e)
+    (let [(mut args) (values) (mut types) (ArrayList::new [u8] (malloc-allocator))
+          room (if (.through x) (cir/alloca! (.f e) (* 8 (len (.out x))) 8) (no-value))]
+      (for [v in] (push! (mut args) v))
+      (if (.through x) (push! (mut args) room) (for [l (.out x)] (push! (mut types) (cast u8 (cir-type l)))))
+      (let [v (call-at! e callee (mut args) (mut types))]
+        (for [j (range 0 (len (.out x)))]
+          (push! r (if (.through x) (get-at e (through-type (get (.out x) j)) room (* 8 j)) (cir/call-result (.f e) v j)))))
+      (free! (mut args)) (free! (mut types)))))
+(defn through-type [(l i64)] (-> i64) (if (= l ty/BOOL) ty/I64 l))
+
+;;; Ends a function with what it gives.
+(defn give-back! [(e (ptr E)) (x (ptr Shape)) (room u32) (r (ptr (ArrayList u32)))] (-> void)
+  (unless (.dead e)
+    (if (.through x)
+        (do (for [j (range 0 (len r))] (put-at! e (through-type (get (.out x) j)) room (* 8 j) (leaf-of r j))) (cir/ret0! (.f e)))
+        (if (= (len r) 0) (cir/ret0! (.f e)) (cir/ret! (.f e) r)))
+    (set! (.dead e) true)))
+
+;;; ---- collections ----------------------------------------------------------------------------
+
+;;; A collection's header: how many rows have been used, how many of them are free, and the
+;;; first free one, plus 1. A row's generation is 4 bytes, and then come 4 for the next free.
+(defn header [(e (ptr E)) (h (ptr world/Home)) (n i64)] (-> u32) (let [at (+ (.header h) (* 8 n))] (get-from e ty/I64 (number e at) at)))
+(defn set-header! [(e (ptr E)) (h (ptr world/Home)) (n i64) (v u32)] (-> void) (let [at (+ (.header h) (* 8 n))] (put-to! e ty/I64 (number e at) at v)))
+(defn generation-at [(e (ptr E)) (h (ptr world/Home)) (row u32)] (-> u32)
+  (if (.dead e) (no-value) (cir/op2! (.f e) cop/OP-PTRADD cop/T-I64 (number e (.generations h)) row 8 0)))
+;;; A half of what is kept of a row: its generation, or if `off` is 4 the next free row.
+(defn half [(e (ptr E)) (h (ptr world/Home)) (at u32) (off i64)] (-> u32)
+  (if (.dead e) (no-value) (apart! e (cir/load-mem! (.f e) cop/T-I64 at off 4 false) 4 (+ (.generations h) off) MAY-READ)))
+(defn set-half! [(e (ptr E)) (h (ptr world/Home)) (at u32) (off i64) (v u32)] (-> void)
+  (unless (.dead e) (apart! e (cir/store-mem! (.f e) at v off 4) 4 (+ (.generations h) off) 2))
+  (do))
+
+(defn reference [(e (ptr E)) (h (ptr world/Home)) (row u32)] (-> u32)
+  (whole2 e cop/OP-OR row (whole2 e cop/OP-SHL (half e h (generation-at e h row) 0) (number e 32))))
+
+;;; Whether it is said yet of what type a cell is, or a collection's rows are.
+(defn typed? [(e (ptr E)) (p (ptr base/Part))] (-> bool) (ty/known? (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 0) (.reads e))))
+
+(defn add-row! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [(mut v) (values)]
+    (value! e s (kid s i 1) (mut v))
+    (let [to (.part (tree/node (.t s) (kid s i 0))) part (base/find-id (.b e) to) h (home! e to)]
+      (unless (typed? e part) (stop! e s (kid s i 0) world/UNFINISHED))
+      (push! out (if (.dead e) (no-value) (new-row! e s i h (mut v)))))
+    (free! (mut v))))
+
+(defn new-row! [(e (ptr E)) (s (ptr Scope)) (i i64) (h (ptr world/Home)) (v (ptr (ArrayList u32)))] (-> u32)
+  (let [row (variable! e ty/I64) (mut again) (join e) (mut fresh) (join e) (mut full) (join e) (mut fits) (join e) (mut on) (join e) free (header e h 2)]
+    (choose! e free (mut again) (mut fresh))
+    (land! e (mut again))
+    (let [r (whole2 e cop/OP-SUB free (number e 1))]
+      (define! e row r)
+      (set-header! e h 2 (half e h (generation-at e h r) 4))
+      (set-header! e h 1 (whole2 e cop/OP-SUB (header e h 1) (number e 1)))
+      (go! e (mut on)))
+    (land! e (mut fresh))
+    (let [r (header e h 0)]
+      (choose! e (compare e ty/I64 cir/P-SGE 0 r (number e world/MOST-ROWS)) (mut full) (mut fits))
+      (land! e (mut full))
+      (stop! e s i world/FULL)
+      (land! e (mut fits))
+      (define! e row r)
+      (set-header! e h 0 (whole2 e cop/OP-ADD r (number e 1)))
+      (go! e (mut on)))
+    (land! e (mut on))
+    (let [r (used e row) g (generation-at e h r) (mut x) (places) now (whole2 e cop/OP-ADD (half e h g 0) (number e 1))]
+      (set-half! e h g 0 now)
+      (home-places! h r (mut x))
+      (as-many e s i (len (load v)) (len x))
+      (for [j (range 0 (len x))] (write-place! e (get x j) (leaf-of v j)))
+      (free! (mut x))
+      (whole2 e cop/OP-OR r (whole2 e cop/OP-SHL now (number e 32))))))
+
+;;; Takes a row away, if it is still there.
+(defn remove! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> void)
+  (let [x (kid s i 0) t (type-of s x) by-name (!= (.tag t) ty/ROW)
+        b (if by-name (bound-to s (.member (tree/node (.t s) x))) (zeroed Bound))
+        v (if by-name (.row b) (single! e s x))
+        h (home! e (if by-name (.of b) (.of t)))
+        row (if by-name v (whole2 e cop/OP-AND v (number e 0xffffffff)))
+        g (generation-at e h row) there (half e h g 0)
+        odd (whole2 e cop/OP-AND there (number e 1))
+        (mut go) (join e) (mut on) (join e)]
+    (choose! e (if by-name odd (whole2 e cop/OP-AND odd (compare e ty/I64 cir/P-EQ 0 there (whole2 e cop/OP-LSHR v (number e 32))))) (mut go) (mut on))
+    (land! e (mut go))
+    (set-half! e h g 0 (whole2 e cop/OP-ADD there (number e 1)))
+    (set-half! e h g 4 (header e h 2))
+    (set-header! e h 2 (whole2 e cop/OP-ADD row (number e 1)))
+    (set-header! e h 1 (whole2 e cop/OP-ADD (header e h 1) (number e 1)))
+    (go! e (mut on))
+    (land! e (mut on))))
+
+;;; Everything in a region, and in those inside it, begins anew.
+;;; First nothing in it has a value, and then each thing gets its first one, unless another's asked
+;;; for it before. After that all have one, as code that is made to be fast takes for granted.
+(defn clear-region! [(e (ptr E)) (region u64)] (-> void)
+  (ty/note! (.reads e) region ty/MEMBERS)
+  (for [p (.parts (.b e))]
+    (when (in-region? (.reads e) p region)
+      (ty/note! (.reads e) (.id p) ty/FORM)
+      (ty/note! (.reads e) (.id p) ty/ADDRESS)
+      (let [h (world/home-of p)]
+        (when (= (base/root-kind p) k/COLLECTION) (call-out! e (outside e "parts_emptied" (.empty e)) [(number e (.header h)) (number e (.generations h))] cop/T-VOID) 0)
+        (put-at! e ty/BOOL (number e (.begun h)) 0 (number e 0)))))
+  (for [p (.parts (.b e))]
+    (when (in-region? (.reads e) p region)
+      (let [(mut begin) (join e) (mut on) (join e)]
+        (choose! e (is e (get-at e ty/BOOL (number e (.begun (world/home-of p))) 0) 2) (mut on) (mut begin))
+        (land! e (mut begin))
+        (call-slot! e (.id p) world/BEGIN)
+        (go! e (mut on))
+        (land! e (mut on)))))
+  (do))
+
+(defn in-region? [(r (ptr ty/Reads)) (p (ptr base/Part)) (region u64)] (-> bool)
+  (and (not (.gone p)) (or (= (base/root-kind p) k/CELL) (= (base/root-kind p) k/COLLECTION))
+       (check/outlives? r region (check/region-of (.b r) (.id p)))))
+
+(defn with! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [t (type-of s (kid s i 0)) v (single! e s (kid s i 0)) h (home! e (.of t))
+        row (whole2 e cop/OP-AND v (number e 0xffffffff)) there (half e h (generation-at e h row) 0)
+        ok (whole2 e cop/OP-AND (whole2 e cop/OP-AND there (number e 1)) (compare e ty/I64 cir/P-EQ 0 there (whole2 e cop/OP-LSHR v (number e 32))))
+        (mut yes) (join e) (mut no) (join e) (mut on) (join e) (mut r) (results! e (type-of s i)) (mut x) (places)]
+    (choose! e ok (mut yes) (mut no))
+    (land! e (mut yes))
+    (home-places! h row (mut x))
+    (bind! e s (.uid (tree/node (.t s) i)) (mut x) row (.of t))
+    (way! e s (kid s i 1) (mut r))
+    (go! e (mut on))
+    (land! e (mut no))
+    (when (> (kids s i) 2) (way! e s (kid s i 2) (mut r)))
+    (go! e (mut on))
+    (land! e (mut on))
+    (results-of! e (mut r) out)
+    (free! (mut r)) (free! (mut x))))
+
+;;; ---- pipelines ------------------------------------------------------------------------------
+
+;;; What a pipeline has gathered so far: a count or a sum; a row and what it was chosen by.
+(defstruct Gathered [(vars (ArrayList u32)) (types (ArrayList i64)) (row u32)])
+
+(defn pipe! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [end (kid s i (- (kids s i) 1)) best (or (= (kind s end) k/LEAST) (= (kind s end) k/GREATEST))
+        t (if best (type-of s (kid s end 0)) (type-of s i))
+        (mut g) (Gathered :vars (results! e t) :types (leaves e t) :row (variable! e ty/I64))
+        (mut done) (join e)]
+    (define! e (.row g) (number e 0))
+    (for [j (range 0 (len (.vars g)))] (define! e (get (.vars g) j) (constant e (get (.types g) j) 0.0)))
+    (stage! e s i 0 (mut g) (mut done) (mut done))
+    (land! e (mut done))
+    (if best (push! out (used e (.row g))) (for [v (.vars g)] (push! out (used e v))))
+    (free! (mut (.vars g))) (free! (mut (.types g)))))
+
+;;; Stage `j` of pipeline `i` and all after it, for one row. It goes to `next` for another
+;;; row, and to `done` when no more are needed.
+(defn stage! [(e (ptr E)) (s (ptr Scope)) (i i64) (j i64) (g (ptr Gathered)) (next (ptr Join)) (done (ptr Join))] (-> void)
+  (if (>= j (kids s i)) (go! e next)
+    (let [x (kid s i j) uid (.uid (tree/node (.t s) x))]
+      (if (or (get (.bad (.c s)) x) (= (kind s x) k/HOLE)) (stop! e s (culprit s x) world/UNFINISHED)
+        (case (kind s x)
+          k/FROM (if (or (unusable? s x) (= (.part (tree/node (.t s) (kid s x 0))) 0)) (stop! e s (culprit s x) world/UNFINISHED) (rows! e s i j x g next done))
+          k/RANGE
+            (let [a (single! e s (kid s x 0)) b (single! e s (kid s x 1)) at (variable! e ty/I64)
+                  (mut head) (join e) (mut body) (join e) (mut on) (join e)]
+              (define! e at a)
+              (go-round! e (mut head))
+              (land! e (mut head))
+              (let [n (used e at) (mut v) (values)]
+                (choose! e (compare e ty/I64 cir/P-SLT 0 n b) (mut body) next)
+                (land! e (mut body))
+                (push! (mut v) n)
+                (bind-values! e s uid (ty/simple ty/WHOLE) (mut v))
+                (see! e s x (ty/simple ty/WHOLE) 0 (mut v))
+                (stage! e s i (+ j 1) g (mut on) done)
+                (land! e (mut on))
+                (define! e at (whole2 e cop/OP-ADD n (number e 1)))
+                (go! e (mut head))
+                (set! (.looping e) (- (.looping e) 1))
+                (free! (mut v))))
+          k/WHERE
+            (let [(mut yes) (join e)]
+              (choose! e (single! e s (kid s x 0)) (mut yes) next)
+              (land! e (mut yes))
+              (saw! e s x)
+              (stage! e s i (+ j 1) g next done))
+          k/LET (do (step! e s x) (stage! e s i (+ j 1) g next done))
+          k/COUNT (do (saw! e s x) (define! e (get (.vars g) 0) (whole2 e cop/OP-ADD (used e (get (.vars g) 0)) (number e 1))) (go! e next))
+          k/SUM (let [(mut v) (values)]
+                  (saw! e s x)
+                  (value! e s (kid s x 0) (mut v))
+                  (for [q (range 0 (len (.vars g)))]
+                    (let [l (get (.types g) q)]
+                      (define! e (get (.vars g) q) (two e (if (float? l) cop/OP-FADD cop/OP-ADD) (cir-type l) (used e (get (.vars g) q)) (leaf-of v q)))))
+                  (free! (mut v))
+                  (go! e next))
+          k/SOME (do (saw! e s x) (define! e (get (.vars g) 0) (number e 1)) (go! e done))
+          k/EACH (do (saw! e s x) (for [q (range 0 (kids s x))] (step! e s (kid s x q))) (go! e next))
+          (best! e s i x g next))))))
+
+;;; Notes that a row came as far as node `x`.
+(defn saw! [(e (ptr E)) (s (ptr Scope)) (x i64)] (-> void)
+  (let [(mut v) (values)] (see! e s x (ty/simple ty/NOTHING) 0 (mut v)) (free! (mut v))))
+
+(defn rows! [(e (ptr E)) (s (ptr Scope)) (i i64) (j i64) (x i64) (g (ptr Gathered)) (next (ptr Join)) (done (ptr Join))] (-> void)
+  (let [id (.part (tree/node (.t s) (kid s x 0))) h (home! e id) high (header e h 0) at (variable! e ty/I64)
+        (mut head) (join e) (mut body) (join e) (mut gaps) (join e) (mut there) (join e) (mut on) (join e) (mut q) (places)]
+    (define! e at (number e 0))
+    (go-round! e (mut head))
+    (land! e (mut head))
+    (let [row (used e at)]
+      (choose! e (compare e ty/I64 cir/P-SLT 0 row high) (mut body) next)
+      (land! e (mut body))
+      ; a row can be free only if there are free ones
+      (choose! e (header e h 1) (mut gaps) (mut there))
+      (land! e (mut gaps))
+      (choose! e (whole2 e cop/OP-AND (half e h (generation-at e h row) 0) (number e 1)) (mut there) (mut on))
+      (land! e (mut there))
+      (home-places! h row (mut q))
+      (bind! e s (.uid (tree/node (.t s) x)) (mut q) row id)
+      (when (!= (.watch e) 0)
+        (let [(mut v) (values)] (push! (mut v) row) (see! e s x (ty/simple ty/WHOLE) 0 (mut v)) (free! (mut v))))
+      (stage! e s i (+ j 1) g (mut on) done)
+      (land! e (mut on))
+      (define! e at (whole2 e cop/OP-ADD row (number e 1)))
+      (go! e (mut head)))
+    (set! (.looping e) (- (.looping e) 1))
+    (free! (mut q))))
+
+(defn best! [(e (ptr E)) (s (ptr Scope)) (i i64) (x i64) (g (ptr Gathered)) (next (ptr Join))] (-> void)
+  (saw! e s x)
+  (let [v (single! e s (kid s x 0))]
+    (unless (.dead e)
+      (let [leaf (get (.types g) 0) var (get (.vars g) 0) (mut take) (join e) least (= (kind s x) k/LEAST)
+            from (block :last (for [back (range 1 (+ 1 (kids s i)))] (let [q (kid s i (- (kids s i) back))] (when (= (kind s q) k/FROM) (return-from :last q)))) tree/NONE)
+            b (bound-to s (.uid (tree/node (.t s) from)))]
+        (choose! e (whole2 e cop/OP-OR (is e (used e (.row g)) 0) (compare e leaf (if least cir/P-SLT cir/P-SGT) (if least cir/F-OLT cir/F-OGT) v (used e var))) (mut take) next)
+        (land! e (mut take))
+        (define! e var v)
+        (define! e (.row g) (reference e (home! e (.of b)) (.row b)))
+        (go! e next)))))
+
+;;; ---- one of several ------------------------------------------------------------------------
+
+(defn in! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [t (type-of s (kid s i 0)) n (tree/node (.t s) i) m (base/find-id (.b e) (.part n)) (mut v) (values) (mut l) (numbers)]
+    (value! e s (kid s i 0) (mut v))
+    (when (!= (.of t) (.id m)) (check/leaves-of-type! (.reads e) t (.id m) (mut l)))
+    (unless (.dead e) (push! out (is e (leaf-of v (if (> (len l) 0) (get l 0) 0)) (ty/variant-index (.tree m) (.member n)))))
+    (free! (mut v)) (free! (mut l))))
+
+;;; ---- whole functions ------------------------------------------------------------------------
+
+;;; Makes function `which` of a part in `e`'s Func.
+(defn emit! [(e (ptr E)) (part (ptr base/Part)) (which i64)] (-> void)
+  (let [f (.f e) (mut s) (scope part 0) sp (cast (ptr Scope) (mut s)) t (.tree part) root (base/root part) c (.c s)]
+    (cir/set-block! f (cir/new-block! f))
+    (set! (.dead e) false)
+    (push! (field e within) (.id part))
+    (cond
+      (= which world/BEGIN) (if (= (base/root-kind part) k/REGION) (do (clear-region! e (.id part)) (cir/ret0! f)) (begin! e sp))
+      (= which world/FRESH)
+        (let [(mut v) (values) t (ty/type-at t (kid sp root 0) (.reads e)) (mut l) (leaves e t)]
+          (fresh! e t (mut v))
+          (for [j (range 0 (len l))] (put-at! e (through-type (get l j)) (number e (+ (.at (.w e)) world/RESULTS)) (* 8 j) (leaf-of v j)))
+          (unless (.dead e) (cir/ret0! f) (set! (.dead e) true))
+          (free! (mut v)) (free! (mut l)))
+      (= (base/root-kind part) k/TEST)
+        (let [(mut v) (values) b (kid sp root 0)]
+          (enter! e part which)
+          (value! e sp b (mut v))
+          (when (and (= (.tag (type-of sp b)) ty/YES-NO) (not (.dead e)))
+            (let [(mut yes) (join e) (mut no) (join e)]
+              (choose! e (leaf-of v 0) (mut yes) (mut no))
+              (land! e (mut no))
+              (stop! e sp b world/FAILED)
+              (land! e (mut yes))))
+          (unless (.dead e) (cir/ret0! f) (set! (.dead e) true))
+          (free! (mut v)))
+      (= (base/root-kind part) k/FUNCTION)
+        (let [(mut x) (shape-of e t (kid sp root 0) (ty/type-at t (kid sp root 1) (.reads e)) c)
+              (mut in) (values) (mut mine) (places) (mut r) (values) room (take-in! e (mut x) (mut in))]
+          (enter! e part which)
+          (when (!= (.watch e) 0)
+            (let [(mut from) 0 ps (kid sp root 0)]
+              (for [j (range 0 (kids sp ps))]
+                (let [q (kid sp ps j) ptype (ty/type-at t (kid sp q 0) (.reads e)) (mut l) (leaves e ptype)]
+                  (see! e sp q ptype from (mut in))
+                  (set! from (+ from (len l)))
+                  (free! (mut l))))))
+          (stop-unsaid! e part)
+          (inputs! e sp (kid sp root 0) (mut in) (mut mine))
+          (body! e sp (mut r))
+          (for [q mine] (push! (mut r) (read-place e q)))
+          (give-back! e (mut x) room (mut r))
+          (free-shape! (mut x)) (free! (mut in)) (free! (mut mine)) (free! (mut r)))
+      :else (panic "{} is a {}, which is no function" (.name part) (k/kind-name (base/root-kind part))))
+    (free! (mut (.bound s)))
+    (cir/finish! f)))
+
+;;; What a value of type `t` is where nobody says: what its shape's fields say, the first of a
+;;; choice, and nothing at all for the rest.
+(defn fresh! [(e (ptr E)) (t Type) (out (ptr (ArrayList u32)))] (-> void)
+  (if (or (!= (.tag t) ty/PART) (.dead e))
+      (let [(mut l) (leaves e t)] (for [x l] (push! out (constant e x 0.0))) (free! (mut l)))
+      (let [owner (base/find-id (.b e) (.of t)) tr (.tree owner) root (.root tr)]
+        (ty/note! (.reads e) (.of t) ty/BODY)
+        (if (= (tree/kind-of tr root) k/SHAPE)
+            (for [f (range 0 (tree/kid-count tr root))]
+              (let [x (tree/kid tr root f) (mut s) (scope owner 1)]
+                (if (and (> (tree/kid-count tr x) 1) (not (get (.bad (.c s)) (tree/kid tr x 1))))
+                    (value! e (mut s) (tree/kid tr x 1) out)
+                    (fresh! e (ty/type-at tr (tree/kid tr x 0) (.reads e)) out))
+                (free! (mut (.bound s)))))
+            (let [(mut l) (leaves e t) before (len out)]
+              (for [x l] (push! out (constant e x 0.0)))
+              (free! (mut l))
+              (when (= (tree/kind-of tr root) k/CHOICE) (shared! e (.of t) 1 out before))))))
+  (do))
+
+;;; In code that is tested, says that the function was entered.
+(defn enter! [(e (ptr E)) (part (ptr base/Part)) (which i64)] (-> void)
+  (when (and (= (.how e) world/PLAIN) (alone? e))
+    (put-at! e ty/BOOL (number e (world/mark-address (.w e) (world/slot! (.w e) (.id part) which))) 0 (number e 1)))
+  (do))
+
+(defn take-in! [(e (ptr E)) (x (ptr Shape)) (in (ptr (ArrayList u32)))] (-> u32)
+  (for [l (.in x)] (push! in (cir/arg! (.f e) (cir-type l) false)))
+  (if (.through x) (cir/arg! (.f e) cop/T-I64 false) (no-value)))
+
+;;; How a cell or a collection gets its first value.
+(defn begin! [(e (ptr E)) (s (ptr Scope))] (-> void)
+  (let [part (.part s) root (base/root part)
+        ; to ask where it is may be what gives it its place
+        h (do (ty/note! (.reads e) (.id part) ty/ADDRESS) (world/home-of part)) flag (number e (.begun h)) (mut x) (places)]
+    (enter! e part world/BEGIN)
+    (when (= (.how e) world/PLAIN)
+      (let [(mut again) (join e) (mut on) (join e)]
+        (choose! e (is e (get-at e ty/BOOL flag 0) 1) (mut again) (mut on))
+        (land! e (mut again))
+        (stop! e s root world/OWN-START)
+        (land! e (mut on))
+        (put-at! e ty/BOOL flag 0 (number e 1))))
+    (cond
+      (get (.bad (.c s)) (kid s root 0)) (stop! e s (kid s root 0) world/UNFINISHED)
+      (not (typed? e part)) (do)                 ; until it has a type there is no room for a value
+      (= (kind s root) k/CELL)
+        (let [(mut v) (values)]
+          (value! e s (kid s root 2) (mut v))
+          (home-places! h (no-value) (mut x))
+          (unless (.dead e) (for [j (range 0 (len x))] (write-place! e (get x j) (leaf-of v j))))
+          (free! (mut v)))
+      :else
+        (let [rows (kid s root 3)]
+          (for [j (range 0 (kids s rows))]
+            (let [(mut v) (values)]
+              (value! e s (kid s rows j) (mut v))
+              (unless (.dead e) (new-row! e s (kid s rows j) h (mut v)) 0)
+              (free! (mut v))))))
+    (put-at! e ty/BOOL flag 0 (number e 2))
+    (unless (.dead e) (cir/ret0! (.f e)) (set! (.dead e) true))
+    (free! (mut x))))

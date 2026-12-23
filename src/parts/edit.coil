@@ -1,0 +1,1107 @@
+;;; Editing a part with a keyboard, one key at a time.
+;;;
+;;; What is typed is read from left to right, as in a text, and is a tree all the while:
+;;; `a + b * c` is `a`, then a sum with a hole, then a sum of `a` and a product. Nothing here
+;;; is about a particular construct. What a word makes, what a node looks like and in what
+;;; order one goes through it are in `parts.looks`; what fits where is in `parts.kinds`.
+;;;
+;;; While it is edited a tree may have holes where nothing but a field or a state can be. Those
+;;; are left out of what the rest of the system sees (`shown`).
+;;;
+;;; An edit is made on a draft, a tree whose nodes can be changed, and becomes a tree at the
+;;; end of the key. Trees that were are kept, so undoing is taking up the one before.
+(module parts.edit)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format format!])
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree :use [Tree Node])
+(import "parts.text" :as text)
+(import "parts.base" :as base :use [Base])
+(import "parts.looks" :as looks :use [Spot Piece])
+
+(defstruct Draft [(nodes (ArrayList Node)) (kids (ArrayList (ArrayList i64))) (root i64) (next-uid i64)])
+
+(defstruct Moment [(tree (ptr Tree)) (at Spot)])
+
+(defstruct Edit
+  [(b (ptr Base))
+   (tree (ptr Tree))
+   (at Spot)
+   (writing bool) (word StringBuilder)      ; the word being typed there
+   (open (ArrayList i64))                   ; what a `(` was typed for and no `)` yet: uids, the last one innermost
+   (past (ArrayList Moment)) (future (ArrayList Moment))
+   (most i64)                               ; the highest number a member ever had
+   (d Draft) (cur i64) (atom bool)          ; during a key: the draft, and where it is in it
+   (dirty bool)])
+
+(defn edit [(b (ptr Base)) (t (ptr Tree))] (-> (ptr Edit))
+  (let [a (malloc-allocator)
+        e (alloc/box! a Edit
+            (Edit :b b :tree t :at (Spot :uid (.uid (tree/node t (.root t))) :atom false) :writing false :word (StringBuilder::new a) :open (ArrayList::new [i64] a)
+                  :past (ArrayList::new [Moment] a) :future (ArrayList::new [Moment] a) :most 0
+                  :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :dirty false))]
+    (first-place! e)
+    e))
+
+;;; Puts the cursor at the first thing to fill in, or else at the first place there is.
+(defn first-place! [(e (ptr Edit))] (-> void)
+  (let [(mut l) (spots e)]
+    (block :found
+      (for [s l] (when (gap? e s) (set! (.at e) s) (return-from :found 0)))
+      (set! (.at e) (get l 0)) 0)
+    (free! (mut l))))
+(defn spots [(e (ptr Edit))] (-> (ArrayList Spot))
+  (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))] (looks/spots! (.tree e) (.root (.tree e)) (mut l)) l))
+(defn gap? [(e (ptr Edit)) (s Spot)] (-> bool)
+  (let [n (tree/node (.tree e) (tree/find-uid (.tree e) (.uid s)))] (or (= (.kind n) k/HOLE) (and (.atom s) (= (.name n) "?")))))
+
+(defn word [(e (ptr Edit))] (-> String) (as-str (.word e)))
+
+;;; ---- drafts -----------------------------------------------------------------------------------
+
+(defn begin! [(e (ptr Edit))] (-> void)
+  (let [d (field e d) t (.tree e)]
+    (for [i (range 0 (len (.kids d)))] (free! (elem (field d kids) i)))
+    (clear! (field d nodes)) (clear! (field d kids))
+    (for [i (range 0 (tree/size t))]
+      (push! (field d nodes) (tree/node t i))
+      (let [(mut l) (ArrayList::new [i64] (malloc-allocator))]
+        (for [c (range 0 (tree/kid-count t i))] (push! (mut l) (tree/kid t i c)))
+        (push! (field d kids) l)))
+    (set! (.root d) (.root t))
+    (set! (.next-uid d) (.next-uid t))
+    (set! (.cur e) (tree/find-uid t (.uid (.at e))))
+    (when (= (.cur e) tree/NONE) (panic "the cursor is at a node that is not in the tree"))
+    (set! (.atom e) (.atom (.at e)))
+    (set! (.dirty e) false)))
+
+(defn node [(e (ptr Edit)) (i i64)] (-> (ptr Node)) (elem (field (field e d) nodes) i))
+(defn kids [(e (ptr Edit)) (i i64)] (-> (ptr (ArrayList i64))) (elem (field (field e d) kids) i))
+(defn kind [(e (ptr Edit)) (i i64)] (-> i64) (.kind (node e i)))
+(defn up [(e (ptr Edit)) (i i64)] (-> i64) (.parent (node e i)))
+(defn count [(e (ptr Edit)) (i i64)] (-> i64) (len (.nodes (.d e))))
+(defn kid [(e (ptr Edit)) (i i64) (n i64)] (-> i64) (get (kids e i) n))
+(defn kid-count [(e (ptr Edit)) (i i64)] (-> i64) (len (kids e i)))
+(defn place [(e (ptr Edit)) (i i64)] (-> i64)
+  (let [p (up e i)]
+    (block :found
+      (when (= p tree/NONE) (return-from :found -1))
+      (for [n (range 0 (kid-count e p))] (when (= (kid e p n) i) (return-from :found n)))
+      (panic "a node of a draft is not among its parent's children"))))
+
+(defn new! [(e (ptr Edit)) (n0 Node)] (-> i64)
+  (let [d (field e d) (mut n) n0]
+    (set! (.uid n) (.next-uid d)) (set! (.parent n) tree/NONE)
+    (set! (.next-uid d) (+ (.next-uid d) 1))
+    (push! (field d nodes) n)
+    (push! (field d kids) (ArrayList::new [i64] (malloc-allocator)))
+    (set! (.dirty e) true)
+    (- (len (.nodes d)) 1)))
+(defn hole! [(e (ptr Edit))] (-> i64) (new! e (tree/blank k/HOLE)))
+(defn named! [(e (ptr Edit)) (what i64) (name String)] (-> i64)
+  (let [(mut n) (tree/blank what)] (set! (.name n) (text/copy name)) (new! e n)))
+
+(defn insert! [(e (ptr Edit)) (p i64) (at i64) (c i64)] (-> void)
+  (let [l (kids e p)]
+    (push! l c)
+    (let [(mut j) (- (len l) 1)]
+      (while (> j at) (set! l j (get l (- j 1))) (set! j (- j 1)))
+      (set! l at c))
+    (set! (.parent (node e c)) p)
+    (set! (.dirty e) true)
+    ; a table has a column for each thing it looks at
+    (when (= (kind e p) k/WHEN)
+      (let [t (up e p)]
+        (when (!= t tree/NONE)
+          (for [r (range 1 (kid-count e t))] (let [cells (kid e (kid e t r) 0)] (when (< (kid-count e cells) (kid-count e p)) (insert! e cells at (hole! e))))))))
+    (do)))
+(defn add! [(e (ptr Edit)) (p i64) (c i64)] (-> void) (insert! e p (kid-count e p) c))
+(defn take-out! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [p (up e i) at (place e i) l (kids e p)]
+    (for [j (range at (- (len l) 1))] (set! l j (get l (+ j 1))))
+    (pop! l)
+    (set! (.parent (node e i)) tree/NONE)
+    (set! (.dirty e) true)
+    (when (= (kind e p) k/WHEN)
+      (let [t (up e p)] (for [r (range 1 (kid-count e t))] (let [cells (kid e (kid e t r) 0)] (when (> (kid-count e cells) at) (take-out! e (kid e cells at)))))))
+    (do)))
+;;; Puts `new` where `old` is.
+(defn put! [(e (ptr Edit)) (old i64) (new i64)] (-> void)
+  (let [p (up e old)]
+    (if (= p tree/NONE) (set! (.root (field e d)) new) (set! (kids e p) (place e old) new))
+    (set! (.parent (node e new)) p)
+    (set! (.parent (node e old)) tree/NONE)
+    (set! (.dirty e) true)))
+;;; Makes the node at `i` another, which keeps its identity.
+(defn become! [(e (ptr Edit)) (i i64) (new i64)] (-> i64)
+  (put! e i new)
+  (set! (.uid (node e new)) (.uid (node e i)))
+  new)
+
+;;; What a text says, as new nodes of the draft.
+(defn graft! [(e (ptr Edit)) (s String)] (-> i64)
+  (match (text/tree-of s true)
+    (Err [f] (panic "what is new cannot be read: {}, in {}" (.says f) s))
+    (Ok [t] (let [i (graft-tree! e t (.root t))] (tree/free-tree! t) i))))
+(defn graft-tree! [(e (ptr Edit)) (t0 (ptr Tree)) (i0 i64)] (-> i64)
+  (let [t (tree/new-tree) i (tree/copy! t t0 i0 false) i2 (from-tree! e t i) first (.next-uid (field e d))]
+    (tree/free-tree! t)
+    i2))
+;;; The nodes of a tree whose uids are its own; references among them are kept.
+(defn from-tree! [(e (ptr Edit)) (t (ptr Tree)) (i i64)] (-> i64)
+  (let [base (.next-uid (field e d)) from (len (.nodes (.d e)))]
+    (for [j (range 0 (tree/size t))]
+      (let [(mut n) (tree/node t j)] (new! e n) 0))
+    (for [j (range 0 (tree/size t))]
+      (let [n (node e (+ from j))]
+        (set! (.uid n) (+ base j))
+        (when (and (= (.part n) 0) (>= (.member n) 0)) (let [d (tree/find-uid t (.member n))] (set! (.member n) (if (= d tree/NONE) -1 (+ base d)))))
+        (for [c (range 0 (tree/kid-count t j))] (push! (kids e (+ from j)) (+ from (tree/kid t j c))) (set! (.parent (node e (+ from (tree/kid t j c)))) (+ from j)))))
+    (+ from i)))
+
+;;; The draft as a tree, children before parents.
+(defn finish [(e (ptr Edit))] (-> (ptr Tree))
+  (let [t (tree/new-tree) d (field e d)]
+    (set! (.next-uid t) (.next-uid d))
+    (set! (.root t) (finish-node! e t (.root d)))
+    ; what a reference was to may be gone; then it is a name again
+    (for [i (range 0 (tree/size t))]
+      (let [n (tree/live t i)]
+        (when (tree/member? (.kind n))
+          (if (>= (.uid n) tree/MEMBERS)
+              (let [was (.uid n)]
+                (set! (.most e) (+ (.most e) 1))
+                (set! (.uid n) (.most e))
+                (for [j (range 0 (len (.open e)))] (when (= (get (.open e) j) was) (set! (field e open) j (.most e))))
+                ; the draft goes by it too: the cursor's place, and what it is in, are looked up there
+                (for [j (range 0 (len (.nodes d)))] (when (= (.uid (node e j)) was) (set! (.uid (node e j)) (.most e)))))
+              (when (> (.uid n) (.most e)) (set! (.most e) (.uid n)))))))
+    (for [i (range 0 (tree/size t))]
+      (let [n (tree/live t i)]
+        (when (and (= (.atom (k/kind (.kind n))) #\r) (= (.part n) 0) (>= (.member n) 0) (= (tree/find-uid t (.member n)) tree/NONE)) (set! (.member n) -1))))
+    (tree/resolve-here! t)
+    (let [(mut none) (ArrayList::new [base/Use] (malloc-allocator))] (base/link-tree! (.b e) t (mut none)))
+    t))
+(defn finish-node! [(e (ptr Edit)) (t (ptr Tree)) (i i64)] (-> i64)
+  (let [(mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (for [c (range 0 (kid-count e i))] (push! (mut l) (finish-node! e t (kid e i c))))
+    (let [r (tree/add! t (load (node e i)) (slice l))] (free! (mut l)) r)))
+
+;;; Ends a key: what the draft has become is the tree, and what was is kept.
+(defn end! [(e (ptr Edit))] (-> void)
+  (when (.dirty e)
+    (push! (field e past) (Moment :tree (.tree e) :at (.at e)))
+    (clear! (field e future))
+    (set! (.tree e) (finish e)))
+  (set! (.at e) (Spot :uid (.uid (node e (.cur e))) :atom (.atom e)))
+  ; a `(` counts only while the cursor is in what it was typed for
+  (while (and (> (len (.open e)) 0) (not (within? e (get (.open e) (- (len (.open e)) 1))))) (pop! (field e open)))
+  (do))
+(defn within? [(e (ptr Edit)) (uid i64)] (-> bool)
+  (let [(mut i) (.cur e)]
+    (while (and (!= i tree/NONE) (!= (.uid (node e i)) uid)) (set! i (up e i)))
+    (!= i tree/NONE)))
+
+;;; What the rest of the system is to see: without the holes where only a field, a state or
+;;; the like can be.
+(defn shown [(e (ptr Edit))] (-> (ptr Tree))
+  (let [t (tree/new-tree) from (.tree e)]
+    (set! (.root t) (shown-node! t from (.root from)))
+    (set! (.next-uid t) (.next-uid from))
+    t))
+(defn shown-node! [(t (ptr Tree)) (from (ptr Tree)) (i i64)] (-> i64)
+  (let [(mut l) (ArrayList::new [i64] (malloc-allocator)) n (tree/node from i)]
+    (for [c (range 0 (.kids n))]
+      (let [x (tree/kid from i c) slot (k/slot-at (.kind n) c)]
+        (cond (or (!= (tree/kind-of from x) k/HOLE) (or (not (starts-with? slot "k:")) (not (text/starred? (.kind n) c)))) (push! (mut l) (shown-node! t from x))
+              (= slot "k:any") (let [(mut a) (tree/blank k/ANY)] (set! (.uid a) (.uid (tree/node from x))) (push! (mut l) (tree/add! t a [])))
+              :else (do))))
+    (let [r (tree/add! t n (slice l))] (free! (mut l)) r)))
+
+;;; Takes over what the checker found the names in what was shown to be.
+(defn absorb! [(e (ptr Edit)) (t (ptr Tree))] (-> void)
+  (let [mine (.tree e) (mut j) 0]
+    (for [i (range 0 (tree/size mine))]
+      (let [n (tree/live mine i)]
+        ; both are in the same order, but for what is not shown
+        (when (and (< j (tree/size t)) (= (.uid (tree/node t j)) (.uid n)))
+          (let [o (tree/node t j)]
+            (when (and (= (.kind o) (.kind n)) (= (.atom (k/kind (.kind n))) #\r)) (set! (.part n) (.part o)) (set! (.member n) (.member o)) (set! (.name n) (.name o)))
+            ; a kind says its forms by name, and those that were called something else are said anew
+            (when (and (= (.kind o) (.kind n)) (or (= (.kind n) k/TEXT) (= (.atom (k/kind (.kind n))) #\q))) (set! (.name n) (.name o))))
+          (set! j (+ j 1))))))
+  (do))
+
+;;; ---- what fits where ------------------------------------------------------------------------
+
+(defn slot-of [(e (ptr Edit)) (i i64)] (-> String) (let [p (up e i)] (if (= p tree/NONE) "" (k/slot-at (kind e p) (place e i)))))
+(defn slot-letter [(s String)] (-> u8) (if (= (len s) 0) #\- (get s 0)))
+(defn listed? [(e (ptr Edit)) (i i64)] (-> bool) (let [p (up e i)] (and (!= p tree/NONE) (listed-at? (kind e p) (place e i)))))
+;;; A pipeline must have a first step, but it is one of its lines as the others are.
+(defn listed-at? [(what i64) (at i64)] (-> bool) (or (= what k/PIPE) (text/starred? what at)))
+;;; Whether what is in this place is one of a list that Enter adds to: steps, fields, states.
+(defn line? [(e (ptr Edit)) (i i64)] (-> bool) (and (listed? e i) (looks/lines-at? (kind e (up e i)) (place e i))))
+
+;;; Whether node `i` is in what a kind means or checks.
+(defn templated? [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [(mut x) i] (while (and (!= x tree/NONE) (not (template-in? (kind e x)))) (set! x (up e x))) (!= x tree/NONE)))
+(defn template-in? [(what i64)] (-> bool) (or (= what k/MEANS) (= what k/CHECKS)))
+(defn applied? [(e (ptr Edit)) (i i64)] (-> bool)
+  (or (= (kind e i) k/CALL) (or (= (kind e i) k/MAKE) (and (= (kind e i) k/OP) (= (looks/op-form (.whole (node e i))) looks/APPLIED)))))
+
+;;; The list in a node that `(` and `,` add to: the node itself or a group in it; NONE if none.
+(defn inside [(e (ptr Edit)) (i i64)] (-> i64)
+  (let [slots (.slots (k/kind (kind e i)))]
+    (cond (or (= (kind e i) k/CALL) (= (kind e i) k/MAKE)) i
+          (= (kind e i) k/OP) (if (= (looks/op-form (.whole (node e i))) looks/APPLIED) i tree/NONE)
+          (= (kind e i) k/FUNCTION) (kid e i 0)
+          (>= (looks/list-after (kind e i) true) 0) (if (= (looks/list-after (kind e i) true) 0) i (kid e i 0))
+          (= (kind e i) k/IS) i
+          (contains? slots "k:param*") i
+          :else tree/NONE)))
+
+;;; ---- words --------------------------------------------------------------------------------------
+
+;;; The kind that a word makes in this place, or -1.
+(defn kind-typed [(e (ptr Edit)) (w String) (slot String) (in i64)] (-> i64)
+  (let [template (templated? e (.cur e))]
+  (block :found
+    (for [i (range 0 (k/kind-count))]
+      (let [l (looks/look-of i)]
+        (when (and (= (.typed l) w) (> (len w) 0))
+          (cond (= (.where l) #\p) (when (or (= in k/PIPE) (= slot "e") (= slot "s")) (when (or (= in k/PIPE) (= i k/FROM) (= i k/RANGE)) (return-from :found i)))
+                (= (.where l) #\y) (when (= slot "y") (return-from :found i))
+                (= slot "y") (do)
+                :else (when (looks/fits? slot i in template) (return-from :found i))))))
+    -1)))
+
+;;; Something in scope at `i` with this name.
+(defn in-scope? [(e (ptr Edit)) (i i64) (name String)] (-> bool)
+  (let [t (.tree e) at (tree/find-uid t (.uid (node e i))) (mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (if (= at tree/NONE)
+        ; it came into the draft with this key: what is above it counts
+        (if (= (up e i) tree/NONE) false (in-scope? e (up e i) name))
+        (do
+          (tree/in-scope! t at (mut l))
+          (let [r (block :yes (for [b l] (when (= (.name (tree/node t b)) name) (return-from :yes true))) false)]
+            (free! (mut l)) r)))))
+
+(defn known? [(e (ptr Edit)) (i i64) (w String) (slot String)] (-> bool)
+  (or (text/number-word? w) (or (in-scope? e i w) (or (base/there? (base/find-name (.b e) w))
+      (or (> (base/built-in w) 0) (or (>= (ops/op-named w) 0) (or (= w "yes") (or (= w "no") (>= (kind-typed e w slot (if (= (up e i) tree/NONE) -1 (kind e (up e i))))  0)))))))))
+
+(defn letter? [(c u8)] (-> bool) (or (and (>= c #\a) (<= c #\z)) (or (and (>= c #\A) (<= c #\Z)) (or (= c #\_) (>= c 128)))))
+(defn digit? [(c u8)] (-> bool) (and (>= c #\0) (<= c #\9)))
+
+;;; Puts what a word says in place of node `i`, and the cursor after it, or at the first thing
+;;; to fill in in it. `applied`: a `(` follows.
+(defn fill! [(e (ptr Edit)) (i i64) (w String) (applied bool)] (-> void)
+  (let [slot (slot-of e i) in (if (= (up e i) tree/NONE) -1 (kind e (up e i))) made (kind-typed e w slot in) scoped (and (!= in k/PIPE) (in-scope? e i w))
+        a (malloc-allocator)]
+    (cond
+      (and (= slot "k:any") (or (text/number-word? w) (= (get w 0) #\"))) (let [new (expression! e i w false slot)] (become! e i new) (land! e new))
+      (and (= slot "k:give") (or (text/number-word? w) (= (get w 0) #\"))) (in-order! e i w)
+      (and (starts-with? slot "k:") (< made 0)) (fill-inner! e i w (sub slot 2 (len slot)))
+      (and (>= made 0) (not scoped))
+        (let [new (graft! e (if (and (= (.where (looks/look-of made)) #\p) (!= in k/PIPE)) (format a "(pipe {})" (.fresh (looks/look-of made))) (.fresh (looks/look-of made))))]
+          (become! e i new)
+          (fill-case! e new)
+          (to-first-gap! e new))
+      :else
+        (let [new (expression! e i w applied slot)]
+          (become! e i new)
+          (if (applied? e new)
+              (do (push! (field e open) (.uid (node e new)))
+                  (unless applied (pop! (field e open)))
+                  (to-first-gap! e new))
+              (if (= (kind e new) k/OP) (to-first-gap! e new) (land! e new)))))))
+
+;;; A value where the name of a field can be: it is for the first field that has none yet.
+(defn in-order! [(e (ptr Edit)) (i i64) (w String)] (-> void)
+  (let [make (up e i) p (base/find-name (.b e) (.name (node e make))) name (if (and (base/there? p) (= (base/root-kind p) k/SHAPE)) (first-not-given e make p) "?")
+        n (named! e k/GIVE name) v (expression! e i w false "e")]
+    (add! e n v)
+    (become! e i n)
+    (land! e v)))
+(defn first-not-given [(e (ptr Edit)) (make i64) (p (ptr base/Part))] (-> String)
+  (let [t (.tree p) root (base/root p)]
+    (block :found
+      (for [f (range 0 (tree/kid-count t root))]
+        (let [x (tree/node t (tree/kid t root f))]
+          (when (and (= (.kind x) k/FIELD) (block :none (for [g (range 0 (kid-count e make))] (when (= (.name (node e (kid e make g))) (.name x)) (return-from :none false))) true)) (return-from :found (.name x)))))
+      "?")))
+
+;;; Where only a piece of something can be: a field, a variant, a pattern…
+(defn fill-inner! [(e (ptr Edit)) (i i64) (w String) (wanted String)] (-> void)
+  (let [what (cond (= wanted "any") (cond (= w "yes") k/YES (= w "no") k/NO (= w "any") k/ANY :else k/IS) :else (k/first-for wanted))
+        fresh (.fresh (looks/look-of what))
+        new (cond (or (= what k/PARAM) (= what k/GIVE)) (let [n (named! e what w)] (add! e n (hole! e)) n)
+                  (> (len fresh) 0) (let [n (graft! e fresh)] (when (!= (.atom (k/kind what)) #\-) (set! (.name (node e n)) (text/copy w))) n)
+                  (= (.atom (k/kind what)) #\-) (new! e (tree/blank what))
+                  :else (named! e what w))]
+    (become! e i new)
+    (fill-case! e new)
+    (to-first-gap! e new)))
+
+(defn expression! [(e (ptr Edit)) (i i64) (w String) (applied bool) (slot String)] (-> i64)
+  (let [op (ops/op-named w) scoped (in-scope? e i w) part (base/find-name (.b e) w)]
+    (cond
+      (text/number-word? w)
+        (match (text/tree-from w)
+          (Ok [t] (let [n (new! e (tree/node t (.root t)))] (tree/free-tree! t) n))
+          (Err [_] (named! e k/WRONG w)))
+      (= (get w 0) #\") (named! e k/TEXT (unquoted w))
+      (and (= slot "y") true) (named! e k/REF w)
+      scoped (named! e k/REF w)
+      (= w "yes") (new! e (tree/blank k/YES))
+      (= w "no") (new! e (tree/blank k/NO))
+      (and (>= op 0) (not (ops/infix? op)))
+        (let [(mut n) (tree/blank k/OP)]
+          (set! (.whole n) op)
+          (let [x (new! e n)] (for [_ (range 0 (len (.takes (ops/op op))))] (add! e x (hole! e))) x))
+      (base/there? (base/called (.b e) part))
+        (let [x (named! e k/CALL w) f (base/called (.b e) part)] (for [_ (range 0 (tree/kid-count (.tree f) (tree/kid (.tree f) (base/root f) 0)))] (add! e x (hole! e))) x)
+      (and applied (base/there? part) (= (base/root-kind part) k/SHAPE)) (with-gives! e (named! e k/MAKE w) (.tree part) (base/root part))
+      (variant-in e w)
+        (let [dot (match (find w ".") (Some [d] d) (None [] 0)) p (base/choice-of (.b e) (base/find-name (.b e) (sub w 0 dot))) (mut v) tree/NONE]
+          (for [c (range 0 (tree/kid-count (.tree p) (base/root p)))]
+            (let [x (tree/kid (.tree p) (base/root p) c)] (when (= (.name (tree/node (.tree p) x)) (sub w (+ dot 1) (len w))) (set! v x))))
+          (with-gives! e (named! e k/MAKE w) (.tree p) v))
+      ; `@(` in a template: what is made is of what it is at
+      applied (let [x (named! e (if (= w "@") k/MAKE k/CALL) w)] (when (= w "@") (add! e x (hole! e))) x)
+      :else (named! e k/REF w))))
+
+;;; `Figure.disc`: whether it names a variant of a choice
+(defn variant-in [(e (ptr Edit)) (w String)] (-> bool)
+  (match (find w ".")
+    (None [] false)
+    (Some [dot]
+      (let [p (base/choice-of (.b e) (base/find-name (.b e) (sub w 0 dot)))]
+        (and (base/there? p)
+             (block :yes
+               (for [c (range 0 (tree/kid-count (.tree p) (base/root p)))]
+                 (let [x (tree/node (.tree p) (tree/kid (.tree p) (base/root p) c))]
+                   (when (and (tree/member? (.kind x)) (= (.name x) (sub w (+ dot 1) (len w)))) (return-from :yes true))))
+               false))))))
+
+;;; Gives a hole to each field that has nothing of its own.
+(defn with-gives! [(e (ptr Edit)) (x i64) (t (ptr Tree)) (fields i64)] (-> i64)
+  (for [c (range 0 (tree/kid-count t fields))]
+    (let [f (tree/kid t fields c)]
+      (when (and (= (tree/kind-of t f) k/FIELD) (= (tree/kid-count t f) 1))
+        (let [g (named! e k/GIVE (.name (tree/node t f)))] (add! e g (hole! e)) (add! e x g)))))
+  x)
+
+(defn unquoted [(w String)] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) (mut i) 1 end (if (closed? w) (- (len w) 1) (len w)) s w]
+    (while (< i end)
+      (when (and (= (get s i) #\\) (< (+ i 1) end)) (set! i (+ i 1)))
+      (push! (mut b) (get s i)) (set! i (+ i 1)))
+    (finish! (mut b))))
+;;; Whether a text that is typed has its closing quote.
+(defn closed? [(w String)] (-> bool)
+  (let [s w (mut i) 1 (mut yes) false]
+    (while (< i (len s))
+      (cond (= (get s i) #\\) (set! i (+ i 2))
+            (= (get s i) #\") (do (set! yes true) (set! i (len s)))
+            :else (set! i (+ i 1))))
+    yes))
+
+;;; ---- where the cursor goes ------------------------------------------------------------------------
+
+(defn land! [(e (ptr Edit)) (i i64)] (-> void) (set! (.cur e) i) (set! (.atom e) false))
+
+;;; The places in node `i` of the draft, in the order in which they are read.
+(defn places! [(e (ptr Edit)) (i i64) (out (ptr (ArrayList Spot)))] (-> void)
+  ; the looks work on trees, so the draft is made one
+  (let [t (tree/new-tree) r (finish-node! e t i)] (looks/spots! t r out) (tree/free-tree! t)))
+(defn draft-uid [(e (ptr Edit)) (uid i64)] (-> i64)
+  (block :found
+    (let [n (len (.nodes (.d e)))]
+      ; the last with this identity is the one that is in use
+      (for [j (range 0 n)] (let [i (- (- n j) 1)] (when (= (.uid (node e i)) uid) (return-from :found i)))))
+    (panic "a place is not in the draft")))
+(defn gap-in? [(e (ptr Edit)) (s Spot)] (-> bool)
+  (let [n (node e (draft-uid e (.uid s)))] (or (= (.kind n) k/HOLE) (and (.atom s) (tree/unsaid? (load n))))))
+(defn go! [(e (ptr Edit)) (s Spot)] (-> void) (set! (.cur e) (draft-uid e (.uid s))) (set! (.atom e) (.atom s)))
+
+(defn to-first-gap! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]
+    (places! e i (mut l))
+    (block :found
+      (for [s l] (when (gap-in? e s) (go! e s) (return-from :found 0)))
+      (land! e i) 0)
+    (free! (mut l))))
+
+;;; Goes to the next thing to fill in after the cursor, in node `i`; false if there is none.
+(defn next-gap! [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [(mut l) (ArrayList::new [Spot] (malloc-allocator)) (mut from) -1]
+    (places! e i (mut l))
+    (set! from (last-place-in e (mut l)))
+    (let [r (block :found
+              (for [j (range (+ from 1) (len l))] (when (gap-in? e (get l j)) (go! e (get l j)) (return-from :found true)))
+              false)]
+      (free! (mut l))
+      r)))
+;;; Which of these places is the last that is where the cursor is, or in it.
+(defn last-place-in [(e (ptr Edit)) (l (ptr (ArrayList Spot)))] (-> i64)
+  (let [(mut last) -1 uid (.uid (node e (.cur e)))]
+    (for [j (range 0 (len l))]
+      (let [s (get l j)]
+        (when (or (and (= (.uid s) uid) (= (.atom s) (.atom e))) (and (not (.atom e)) (under? e (draft-uid e (.uid s)) (.cur e)))) (set! last j))))
+    last))
+(defn under? [(e (ptr Edit)) (i i64) (top i64)] (-> bool)
+  (let [(mut x) i] (while (and (!= x tree/NONE) (!= x top)) (set! x (up e x))) (!= x tree/NONE)))
+
+;;; Goes to where one would be after typing node `i`: at its last operand, so that an operator
+;;; typed next binds as it would have.
+(defn after! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [(mut x) i]
+    (while (and (= (kind e x) k/OP) (and (!= (looks/op-form (.whole (node e x))) looks/APPLIED) (not (in-brackets? e x (kid e x (- (kid-count e x) 1))))))
+      (set! x (kid e x (- (kid-count e x) 1))))
+    (land! e x)))
+;;; Whether operand `c` of operator `p` needs brackets around it.
+(defn in-brackets? [(e (ptr Edit)) (p i64) (c i64)] (-> bool)
+  (brackets? (.whole (node e p)) (place e c) (kind e c) (if (= (kind e c) k/OP) (.whole (node e c)) -1)))
+(defn brackets? [(op i64) (place i64) (what i64) (inner i64)] (-> bool)
+  (let [binds (.binds (ops/op op))]
+    (cond (= binds 0) false
+          (= what k/OP) (let [b (.binds (ops/op inner))]
+                          (and (> b 0) (if (and (= place 1) (ops/infix? op)) (<= b binds) (< b binds))))
+          :else (spread? what))))
+;;; What has no end of its own, so that brackets are needed to say where it is.
+(defn spread? [(what i64)] (-> bool) (let [w (.where (looks/look-of what))] (or (= w #\e) (or (= what k/IN) (= what k/PIPE)))))
+
+;;; ---- keys --------------------------------------------------------------------------------------------
+
+;;; Ends the word being typed, and does what it says. `applied`: a `(` follows.
+(defn commit! [(e (ptr Edit)) (applied bool)] (-> void)
+  (when (.writing e)
+    (let [w (text/copy (word e)) i (.cur e)]
+      (set! (.writing e) false)
+      (clear! (field e word))
+      (cond
+        (= (len w) 0) (do)
+        (= w "-") (when (!= (slot-of e i) "k:any") (minus! e))
+        (.atom e) (when (or (text/name? w) (or (= (atom-of e i) #\t) (or (= (atom-of e i) #\w) (= w "@")))) (name-it! e i w))
+        (!= (kind e i) k/HOLE) (after-word! e i w applied)
+        ; `a-b`, where there is an `a` and no `a-b`
+        (split-at-minus e i w) (let [at (cut-at e i w) (mut rest) (sub w (+ at 1) (len w))]
+                                 (fill! e i (sub w 0 at) false)
+                                 (operator! e ops/SUBTRACT)
+                                 (when (> (len rest) 0) (write! e rest) (commit! e applied)))
+        :else (fill! e i w applied))))
+  (do))
+(defn atom-of [(e (ptr Edit)) (i i64)] (-> u8) (.atom (k/kind (kind e i))))
+(defn write! [(e (ptr Edit)) (w String)] (-> void) (set! (.writing e) true) (clear! (field e word)) (push-str! (field e word) w))
+
+(defn cut-at [(e (ptr Edit)) (i i64) (w String)] (-> i64)
+  (let [slot (slot-of e i)]
+    (block :at
+      (when (or (known? e i w slot) (or (= slot "y") (starts-with? slot "k:"))) (return-from :at -1))
+      (for [j (range 1 (len w))]
+        (when (and (= (get w j) #\-) (known? e i (sub w 0 j) slot)
+                   (or (= (+ j 1) (len w)) (or (known? e i (sub w (+ j 1) (len w)) slot) (>= (cut-at e i (sub w (+ j 1) (len w))) 0))))
+          (return-from :at j)))
+      -1)))
+(defn split-at-minus [(e (ptr Edit)) (i i64) (w String)] (-> bool) (and (letter? (get w 0)) (> (cut-at e i w) 0)))
+
+;;; `-` where something should be: what follows, negated.
+(defn minus! [(e (ptr Edit))] (-> void)
+  (let [i (.cur e) (mut n) (tree/blank k/OP)]
+    (set! (.whole n) ops/NEGATE)
+    (let [x (new! e n) h (hole! e)] (add! e x h) (become! e i x) (land! e h))))
+
+(defn name-it! [(e (ptr Edit)) (i i64) (w String)] (-> void)
+  (let [n (node e i)]
+    (case (atom-of e i)
+      #\t (do (set! (.name n) (unquoted w)) (set! (.whole n) 0))
+      #\w (set! (.whole n) (match (parse-int w) (Some [x] x) (None [] tree/UNSAID)))
+      (set! (.name n) (text/copy w)))
+    (when (= (atom-of e i) #\r) (set! (.part n) 0) (set! (.member n) -1))
+    (set! (.dirty e) true)
+    ; on to what it is the name of, if that is still to be said
+    (when (or (= (.kind n) k/GET) (not (next-gap! e i))) (set! (.atom e) false))
+    (do)))
+
+;;; A word after something that is complete: an operator, what leads on to the next piece, a
+;;; kind of thing that can follow it; or else what is to be here instead.
+(defn after-word! [(e (ptr Edit)) (i i64) (w String) (applied bool)] (-> void)
+  (let [op (ops/op-named w)]
+    (cond (and (>= op 0) (ops/infix? op)) (operator! e op)
+          (= w "is") (wrap! e (climb e i 4) k/IN 0)
+          (leads-on! e i w) (do)
+          (group-here? e i) (do)
+          :else (do (let [h (hole! e)] (become! e i h) (land! e h) (fill! e h w applied))))))
+
+;;; Whether node `i` is a piece that what it is in cannot do without, and that nothing else can be.
+(defn group-here? [(e (ptr Edit)) (i i64)] (-> bool)
+  (or (= (up e i) tree/NONE) (and (starts-with? (slot-of e i) "k:") (and (>= (k/kind-named (sub (slot-of e i) 2 (len (slot-of e i)))) 0) (not (listed? e i))))))
+
+;;; Goes on to the piece that a word comes before, in what node `i` is in; or adds what it makes
+;;; to a list there. False if the word means nothing here.
+(defn leads-on! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
+  (let [(mut from) i (mut x) i (mut done) false]
+    (while (and (not done) (!= x tree/NONE))
+      (set! done (or (follow! e x from w) (append! e x from w)))
+      (set! from x)
+      (set! x (up e x)))
+    done))
+
+;;; The piece of node `x` after the word `w` in its look, if that comes after child `from`.
+(defn follow! [(e (ptr Edit)) (x i64) (from i64) (w String)] (-> bool)
+  (let [t (tree/new-tree) r (finish-node! e t x) pieces (looks/pieces-of t r) (mut past) (= x from) (mut found) -1 (mut which) looks/KID here (if (= x from) -1 (place e from))]
+    (tree/free-tree! t)
+    (block :found
+      (for [j (range 0 (len pieces))]
+        (let [p (get pieces j)]
+          (when (and past (= (.what p) looks/WORD) (= (.word p) w))
+            (for [q (range (+ j 1) (len pieces))]
+              (when (>= (.kid (get pieces q)) 0) (set! found (.kid (get pieces q))) (set! which (.what (get pieces q))) (return-from :found 0))))
+          (when (and (>= here 0) (or (= (.kid p) here) (and (> here (.kid p)) (or (= (.what p) looks/BESIDE) (= (.what p) looks/LINES))))) (set! past true))))
+      0)
+    (cond
+      (< found 0) false
+      (>= found (kid-count e x)) (let [h (hole! e)] (add! e x h) (land! e h) true)
+      (and (k/can-be-empty? (kind e (kid e x found))) (= (kid-count e (kid e x found)) 0))
+        (let [h (hole! e)] (add! e (kid e x found) h) (land! e h) true)
+      (= which looks/BESIDE) (do (to-first-gap! e (kid e x found)) true)
+      :else (do (to-first-gap! e (kid e x found)) true))))
+
+;;; Adds a node of the kind that `w` makes to a list of `x`, after child `from`.
+(defn append! [(e (ptr Edit)) (x i64) (from i64) (w String)] (-> bool)
+  (block :done
+    (for [n (range 0 (+ (kid-count e x) 1))]
+      ; the list of the node itself, and those of the groups in it
+      (let [group (if (< n (kid-count e x)) (kid e x n) x)]
+        (when (or (= group x) (and (!= (kind e group) k/HOLE) (group? (kind e group))))
+          (let [slot (list-slot (kind e group)) made (if (> (len slot) 0) (kind-typed e w slot (kind e group)) -1)]
+            (when (and (>= made 0) (!= (.where (looks/look-of made)) #\m) (or (starts-with? slot "k:") (and (= (kind e group) k/PIPE) (= (.where (looks/look-of made)) #\p))))
+              (let [new (graft! e (.fresh (looks/look-of made))) at (if (and (= group x) (and (!= from x) (listed? e from))) (+ (place e from) 1) (kid-count e group))]
+                (insert! e group at new)
+                (fill-case! e new)
+                (to-first-gap! e new)
+                (return-from :done true)))))))
+    false))
+(defn group? [(what i64)] (-> bool) (k/can-be-empty? what))
+;;; What the list of a kind takes, "" if it has none.
+(defn list-slot [(what i64)] (-> String)
+  (block :found
+    (for [s (split (.slots (k/kind what)) " ")] (when (ends-with? s "*") (return-from :found (sub s 0 (- (len s) 1)))))
+    ""))
+;;; A new case of a table has a cell for each column.
+(defn fill-case! [(e (ptr Edit)) (i i64)] (-> void)
+  (when (= (kind e i) k/CASE)
+    ; in a template the table can be further up
+    (let [(mut table) (up e i)]
+      (while (and (!= table tree/NONE) (= (.where (looks/look-of (kind e table))) #\m)) (set! table (up e table)))
+      (when (and (!= table tree/NONE) (= (kind e table) k/TABLE))
+        (let [cells (kid e i 0) when (kid e table 0)]
+          (while (< (kid-count e cells) (kid-count e when)) (add! e cells (hole! e)))))))
+  (do))
+
+;;; The outermost expression that ends with `i` and holds together at least as an operator that
+;;; binds this much.
+(defn climb [(e (ptr Edit)) (i i64) (binds i64)] (-> i64)
+  (let [(mut x) i (mut going) true]
+    (while going
+      (let [p (up e x)]
+        (if (and (!= p tree/NONE) (and (= (kind e p) k/OP) (and (>= (.binds (ops/op (.whole (node e p)))) binds) (and (= (place e x) (- (kid-count e p) 1)) (not (open? e x))))))
+            (set! x p)
+            (set! going false))))
+    x))
+(defn open? [(e (ptr Edit)) (i i64)] (-> bool) (block :yes (for [u (.open e)] (when (= u (.uid (node e i))) (return-from :yes true))) false))
+
+;;; Puts `x` in a new node of this kind, as its first child, with a hole after it or a name to
+;;; be given.
+(defn wrap! [(e (ptr Edit)) (x i64) (what i64) (op i64)] (-> void)
+  (when (and (looks/fits? "e" (kind e x) -1 (templated? e x)) (or (= (slot-of e x) "e") (= (slot-of e x) "s"))) (wrap-it! e x what op)))
+(defn wrap-it! [(e (ptr Edit)) (x i64) (what i64) (op i64)] (-> void)
+  (let [(mut n) (tree/blank what)]
+    (set! (.whole n) op)
+    (when (or (= what k/GET) (= what k/IN)) (set! (.name n) "?"))
+    (let [w (new! e n) was (.uid (node e x))]
+      (put! e x w)
+      (add! e w x)
+      (for [j (range 0 (len (.open e)))] (when (= (get (.open e) j) was) (set! (field e open) j (.uid (node e w)))))
+      (if (or (= what k/GET) (= what k/IN)) (do (land! e w) (set! (.atom e) true))
+          (let [h (hole! e)] (add! e w h) (land! e h))))))
+
+(defn operator! [(e (ptr Edit)) (op i64)] (-> void)
+  (let [slot (slot-of e (.cur e))]
+    (when (and (or (= slot "e") (= slot "s")) (not (.atom e)))
+      (wrap! e (climb e (.cur e) (.binds (ops/op op))) k/OP op)))
+  (do))
+
+(defn sign [(c u8)] (-> i64)
+  (case c #\+ ops/ADD #\- ops/SUBTRACT #\* ops/TIMES #\/ ops/DIVIDE #\< ops/LESS #\> ops/MORE #\= ops/EQUAL #\! ops/DIFFERS -1))
+
+;;; A key that writes something.
+(defn type! [(e (ptr Edit)) (c u8)] (-> void)
+  (begin! e)
+  (char! e c)
+  (end! e))
+
+(defn char! [(e (ptr Edit)) (c u8)] (-> void)
+  (let [w (word e) quoted (and (.writing e) (and (> (len w) 0) (= (get w 0) #\")))]
+    (cond
+      quoted (do (push! (field e word) c) (when (closed? (word e)) (commit! e false)))
+      ; text is all that is typed up to a quote, or a key that writes nothing
+      (and (.atom e) (= (atom-of e (.cur e)) #\t)) (do (write! e "\"") (when (!= c #\") (push! (field e word) c)))
+      (and (.atom e) (and (= (atom-of e (.cur e)) #\w) (or (digit? c) (letter? c)))) (when (digit? c) (start! e) (push! (field e word) c))
+      ; no name begins with a digit
+      (and (digit? c) (and (.atom e) (= (len w) 0))) (do)
+      ; in a template, the name of whatever it is at
+      (and (= c #\@) (and (= (len w) 0) (templated? e (.cur e)))) (do (start! e) (push! (field e word) c))
+      (or (letter? c) (digit? c)) (do (start! e) (when (= (word e) "-") (unless (digit? c) (commit! e false) (set! (.writing e) true))) (push! (field e word) c))
+      (and (= c #\-) (and (.writing e) (and (> (len w) 0) (or (letter? (get w 0)) (ends-with? w "e"))))) (push! (field e word) c)
+      (and (= c #\.) (and (.writing e) (and (text/number-word? w) (not (contains? w "."))))) (push! (field e word) c)
+      (and (= c #\.) (and (.writing e) (and (not (.atom e)) (of-choice? e w)))) (push! (field e word) c)
+      (and (= c #\") (and (not (.writing e)) (for-value? e))) (do (write! e "") (push! (field e word) c))
+      (and (= c #\-) (and (not (.writing e)) (for-value? e))) (do (write! e "") (push! (field e word) c))
+      :else (mark! e c)))
+  (do))
+
+;;; Whether the cursor is at a hole that a value goes in.
+(defn for-value? [(e (ptr Edit))] (-> bool)
+  (and (not (.atom e)) (and (= (kind e (.cur e)) k/HOLE) (or (= (slot-of e (.cur e)) "e") (= (slot-of e (.cur e)) "s") (= (slot-of e (.cur e)) "k:any")))))
+
+;;; Whether a word is the name of a type that is one of several things, so that `.` goes on to one of it.
+(defn of-choice? [(e (ptr Edit)) (w String)] (-> bool)
+  (let [p (base/find-name (.b e) w)]
+    (and (base/there? (base/choice-of (.b e) p)) (not (in-scope? e (.cur e) w)))))
+
+;;; Begins a word, if there is none yet. Just inside brackets it is that of the first thing in
+;;; them.
+(defn start! [(e (ptr Edit))] (-> void)
+  (unless (.writing e)
+    (let [i (.cur e) list (inside e i)]
+      (when (and (not (.atom e)) (and (!= list tree/NONE) (and (open? e i) (= (kid-count e list) 0))))
+        (let [h (hole! e)] (add! e list h) (land! e h))))
+    (set! (.writing e) true)
+    (clear! (field e word)))
+  (do))
+
+(defn mark! [(e (ptr Edit)) (c u8)] (-> void)
+  (let [wrote (.writing e)]
+    (cond
+      (= c #\space) (if (and (.atom e) (not wrote)) (do) (commit! e false))
+      (= c #\() (bracket! e)
+      (= c #\)) (do (commit! e false) (close! e))
+      (= c #\,) (do (commit! e false) (comma! e))
+      (= c #\.) (do (commit! e false)
+                    (when (and (not (.atom e)) (and (!= (kind e (.cur e)) k/HOLE) (or (= (slot-of e (.cur e)) "e") (= (slot-of e (.cur e)) "s")))) (wrap! e (.cur e) k/GET 0)))
+      (and (= c #\:) (names-field? e)) (to-field! e)
+      (= c #\:) (let [named (.atom e)]
+                  (commit! e false)
+                  (when (and (not named) (and (= (slot-of e (.cur e)) "s") (!= (kind e (.cur e)) k/HOLE))) (wrap! e (.cur e) k/SET 0)))
+      (= c #\=) (equals! e)
+      (>= (sign c) 0) (do (commit! e false) (when (!= (kind e (.cur e)) k/HOLE) (operator! e (sign c))))
+      :else (do))))
+
+;;; `name:` where the value of a field is still to come: it is another field that is meant.
+(defn names-field? [(e (ptr Edit))] (-> bool)
+  (let [i (.cur e) g (up e i)]
+    (and (.writing e) (and (not (.atom e)) (and (= (kind e i) k/HOLE) (and (!= g tree/NONE) (and (= (kind e g) k/GIVE) (text/name? (word e)))))))))
+(defn to-field! [(e (ptr Edit))] (-> void)
+  (let [w (text/copy (word e)) make (up e (up e (.cur e))) (mut at) -1]
+    (set! (.writing e) false) (clear! (field e word))
+    (for [j (range 0 (kid-count e make))] (when (= (.name (node e (kid e make j))) w) (set! at (kid e make j))))
+    (if (>= at 0) (to-first! e (kid e at 0))
+        (let [g (named! e k/GIVE w) h (hole! e)] (add! e g h) (add! e make g) (land! e h)))))
+
+(defn equals! [(e (ptr Edit))] (-> void)
+  (let [named (.atom e) wrote (.writing e)]
+    (commit! e false)
+    (let [i (.cur e) p (up e i)]
+      (cond
+        named (do)                                        ; `let x =`
+        (= (kind e i) k/HOLE)
+          ; `<=`, `>=`, `!=`; anywhere else it says nothing
+          (when (and (!= p tree/NONE) (and (= (kind e p) k/OP) (= (place e i) 1)))
+            (let [o (.whole (node e p)) new (cond (= o ops/LESS) ops/AT-MOST (= o ops/MORE) ops/AT-LEAST :else o)]
+              (when (!= o new) (set! (.whole (node e p)) new) (set! (.dirty e) true))))
+        (and (= (slot-of e i) "y") (leads-on! e i "=")) (do)
+        :else (operator! e ops/EQUAL)))
+    (do)))
+
+(defn bracket! [(e (ptr Edit))] (-> void)
+  (if (.writing e)
+      (let [named (.atom e) i (.cur e) uid (.uid (node e i))]
+        (commit! e true)
+        (cond named (within! e i)
+              ; what was made has a list after its name, and it is that which the brackets are of
+              (let [x (draft-uid e uid)] (and (!= x (.cur e)) (and (>= (looks/list-after (kind e x) true) 0) (not (applied? e x))))) (within! e (draft-uid e uid))
+              ; `not (`, `-(`, `if (`: brackets around what follows
+              (and (= (kind e (.cur e)) k/HOLE) (not (and (!= (up e (.cur e)) tree/NONE) (open? e (up e (.cur e)))))) (push! (field e open) (.uid (node e (.cur e))))
+              (and (not (.atom e)) (and (!= (kind e (.cur e)) k/HOLE) (not (open? e (.cur e))))) (within! e (.cur e))
+              :else (do)))
+      (let [i (.cur e)]
+        (if (or (.atom e) (!= (kind e i) k/HOLE)) (within! e i)
+            (push! (field e open) (.uid (node e i))))))
+  (do))
+;;; Goes into the brackets of node `i`, if it has such.
+(defn within! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [list (inside e i)]
+    (when (!= list tree/NONE)
+      (if (= (kid-count e list) 0) (let [h (hole! e)] (add! e list h) (land! e h)) (to-first-gap! e (kid e list 0)))
+      (push! (field e open) (.uid (node e i)))))
+  (do))
+
+;;; `)`: out of the innermost brackets.
+(defn close! [(e (ptr Edit))] (-> void)
+  (let [(mut x) (.cur e) (mut going) true]
+    (while (and going (!= x tree/NONE))
+      (let [p (up e x)]
+        (cond
+          (open? e x)
+            (do
+              ; an empty place that was only begun is not one
+              (when (and (= (kind e (.cur e)) k/HOLE) (and (!= (.cur e) x) (and (listed? e (.cur e)) (= (inside e x) (up e (.cur e)))))) (unless (fixed? e x) (take-out! e (.cur e))))
+              (forget! e x) (land! e x) (set! going false))
+          (and (!= p tree/NONE) (applied? e p)) (do (land! e p) (forget! e p) (set! going false))
+          :else (set! x p)))))
+  (do))
+(defn forget! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [l (field e open) (mut at) -1]
+    (for [j (range 0 (len l))] (when (= (get l j) (.uid (node e i))) (set! at j)))
+    (when (>= at 0) (while (> (len l) at) (pop! l))))
+  (do))
+;;; Whether how many are in its brackets is not for one to say: a function's inputs.
+(defn fixed? [(e (ptr Edit)) (i i64)] (-> bool) (or (= (kind e i) k/OP) (and (= (kind e i) k/CALL) (>= (wanted e i) 0))))
+(defn wanted [(e (ptr Edit)) (i i64)] (-> i64)
+  (let [n (node e i) p (base/called (.b e) (if (= (.part n) 0) (base/find-name (.b e) (.name n)) (base/find-id (.b e) (.part n))))]
+    (if (= (.kind n) k/OP) (len (.takes (ops/op (.whole n))))
+        (if (base/there? p) (tree/kid-count (.tree p) (tree/kid (.tree p) (base/root p) 0)) -1))))
+
+;;; Whether node `i` is an operator with no brackets of its own, so that a `,` is of what it is in.
+(defn between-signs? [(e (ptr Edit)) (i i64)] (-> bool) (and (= (kind e i) k/OP) (!= (looks/op-form (.whole (node e i))) looks/APPLIED)))
+;;; `,`: on to the next of what is beside each other, or another one.
+(defn comma! [(e (ptr Edit))] (-> void)
+  (let [i (.cur e)]
+    (if (and (not (.atom e)) (and (open? e i) (and (!= (inside e i) tree/NONE) (= (kid-count e (inside e i)) 0))))
+        (within! e i)
+        (let [(mut x) i (mut going) true]
+          (while (and going (!= x tree/NONE))
+            (if (and (listed? e x) (and (!= (slot-of e x) "s") (not (between-signs? e (up e x)))))
+                (let [p (up e x) at (+ (place e x) 1)]
+                  (cond (< at (kid-count e p)) (to-first! e (kid e p at))
+                        (and (fixed? e p) (>= at (wanted e p))) (do)
+                        (and (= (kind e x) k/HOLE) (= x i)) (do)       ; this one is still empty
+                        (or (not (line? e x)) (or (= (slot-of e x) "e") (= (slot-of e x) "k:field"))) (let [h (hole! e)] (insert! e p at h) (land! e h))
+                        :else (do))
+                  (set! going false))
+                (set! x (up e x)))))))
+  (do))
+;;; At the first thing to fill in in `i`, or else at its first place.
+(defn to-first! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]
+    (places! e i (mut l))
+    (block :found (for [s l] (when (gap-in? e s) (go! e s) (return-from :found 0))) (go! e (get l 0)) 0)
+    (free! (mut l))))
+
+;;; ---- keys that are no characters --------------------------------------------------------------------------
+
+(const ENTER 1) (const TAB 2) (const BACK-TAB 3) (const BACKSPACE 4) (const LEFT 5) (const RIGHT 6)
+(const WIDER 7) (const ESCAPE 8) (const UNDO 9) (const REDO 10) (const EARLIER 11) (const LATER 12) (const DELETE 13)
+
+(defn key! [(e (ptr Edit)) (key i64)] (-> void)
+  (cond
+    (or (= key UNDO) (= key REDO)) (again! e (= key UNDO))
+    (and (= key ESCAPE) (.writing e)) (do (set! (.writing e) false) (clear! (field e word)))
+    (and (= key BACKSPACE) (and (.writing e) (> (len (.word e)) 0)))
+      (let [w (text/copy (word e)) (mut n) (- (len w) 1)]
+        ; a character may be several bytes
+        (while (and (> n 0) (= (& (get w n) 0xc0) 0x80)) (set! n (- n 1)))
+        (clear! (field e word)) (push-str! (field e word) (sub w 0 n))
+        (when (and (= n 0) (not (.atom (.at e)))) (set! (.writing e) false)))
+    :else
+      (do
+        (begin! e)
+        (case key
+          ENTER (enter! e)
+          TAB (do (commit! e false) (unless (next-gap! e (.root (field e d))) (first-gap! e)))
+          BACK-TAB (do (commit! e false) (beside! e -1 true))
+          BACKSPACE (do (set! (.writing e) false) (back! e))
+          DELETE (do (write! e "") (set! (.writing e) false) (empty! e (.cur e)))
+          LEFT (do (commit! e false) (beside! e -1 false))
+          RIGHT (do (commit! e false) (beside! e 1 false))
+          WIDER (do (commit! e false) (wider! e))
+          EARLIER (do (commit! e false) (move! e -1))
+          LATER (do (commit! e false) (move! e 1))
+          (do))
+        (end! e)))
+  (do))
+
+(defn first-gap! [(e (ptr Edit))] (-> void)
+  (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]
+    (places! e (.root (field e d)) (mut l))
+    (block :found (for [s l] (when (gap-in? e s) (go! e s) (return-from :found 0))) 0)
+    (free! (mut l))))
+
+(defn beside! [(e (ptr Edit)) (way i64) (gaps bool)] (-> void)
+  (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]
+    (places! e (.root (field e d)) (mut l))
+    (let [last (last-place-in e (mut l)) (mut j) (+ last way)]
+      ; a whole node is left by its last place, and entered from behind by it
+      (when (and (< way 0) (and (not (.atom e)) (> (kid-count e (.cur e)) 0))) (set! j last))
+      (when gaps (while (and (>= j 0) (and (< j (len l)) (not (gap-in? e (get l j))))) (set! j (+ j way))))
+      (when (and (>= j 0) (< j (len l))) (go! e (get l j))))
+    (free! (mut l))))
+
+(defn wider! [(e (ptr Edit))] (-> void)
+  (if (.atom e) (set! (.atom e) false)
+      (let [p (up e (.cur e))]
+        (when (!= p tree/NONE)
+          (land! e p)
+          (when (and (!= (up e p) tree/NONE) (group-here? e p)) (wider! e))))))
+
+;;; Moves one of a list before or after the one next to it.
+(defn move! [(e (ptr Edit)) (way i64)] (-> void)
+  (let [(mut x) (.cur e)]
+    (while (and (!= x tree/NONE) (not (listed? e x))) (set! x (up e x)))
+    (when (!= x tree/NONE)
+      (let [p (up e x) at (place e x) to (+ at way) l (kids e p)]
+        (when (and (>= to 0) (and (< to (len l)) (listed-at? (kind e p) to)))
+          (if (= (kind e p) k/WHEN)
+              (let [t (up e p)]
+                (for [r (range 1 (kid-count e t))] (exchange! (kids e (kid e (kid e t r) 0)) at to)))
+              (do))
+          (exchange! l at to)
+          (set! (.dirty e) true)))))
+  (do))
+(defn exchange! [(l (ptr (ArrayList i64))) (a i64) (b i64)] (-> void) (let [x (get l a)] (set! l a (get l b)) (set! l b x) (do)))
+
+;;; Enter: the next thing to fill in in this line; or else another line. On a line with nothing
+;;; in it yet, out of the list it is in.
+(defn enter! [(e (ptr Edit))] (-> void)
+  (commit! e false)
+  (let [at (.cur e) case (empty-case e at) i (if (= case tree/NONE) at case) empty (or (!= case tree/NONE) (and (= (kind e i) k/HOLE) (line? e i)))
+        (mut x) (if empty (leave! e i) (line-of e i))]
+    (cond
+      ; something that is a list with nothing in it yet gets its first
+      (and (not (.atom e)) (and (= (kid-count e i) 0) (and (!= (kind e i) k/HOLE) (looks/lines-at? (kind e i) LAST)))) (own-line! e)
+      (= x tree/NONE) (when (not empty) (own-line! e))
+      (and (not empty) (next-gap! e x)) (do)
+      (line? e x) (let [slot (slot-of e x) p (up e x) new (blank! e slot)]
+                    (insert! e p (+ (place e x) 1) new)
+                    (fill-case! e new)
+                    (to-first-gap! e new))
+      :else (let [(mut n) (tree/blank k/DO) w (new! e n) h (hole! e)]
+              (put! e x w) (add! e w x) (add! e w h) (land! e h))))
+  (do))
+;;; The case of a table that node `i` is in, if nothing is said in it yet and there are others.
+(defn empty-case [(e (ptr Edit)) (i i64)] (-> i64)
+  (let [x (line-of e i)] (if (and (= (kind e i) k/HOLE) (and (!= x tree/NONE) (and (= (kind e x) k/CASE) (and (bare? e x) (> (kid-count e (up e x)) 2))))) x tree/NONE)))
+;;; What a new line of a list is: a hole, or a new node where only one kind fits that has no name.
+(defn blank! [(e (ptr Edit)) (slot String)] (-> i64) (if (= slot "k:case") (graft! e (.fresh (looks/look-of k/CASE))) (hole! e)))
+;;; The line that node `i` is in: one of a list, or the only step there is.
+(defn line-of [(e (ptr Edit)) (i i64)] (-> i64)
+  (let [(mut x) i]
+    (while (and (!= x tree/NONE) (not (or (line? e x) (and (= (slot-of e x) "s") (not (listed? e x)))))) (set! x (up e x)))
+    x))
+;;; Takes an empty line out, and says which line it is that another comes after.
+(defn leave! [(e (ptr Edit)) (i i64)] (-> i64)
+  (let [p (up e i) outer (if (= (kind e p) k/DO) (up e p) p) at (if (= outer tree/NONE) tree/NONE (line-of e outer))]
+    (cond (= at tree/NONE) tree/NONE
+          (= (kid-count e p) 1) tree/NONE          ; there is nothing else in it
+          :else (do (take-out! e i)
+                    (when (and (= (kind e p) k/DO) (= (kid-count e p) 1)) (let [only (kid e p 0)] (when (looks/fits? (slot-of e p) (kind e only) (kind e (up e p)) (templated? e p)) (take-out! e only) (put! e p only) (when (= at p) (land! e only)))))
+                    (land! e at)
+                    at))))
+;;; A first line in a list that has none.
+(const LAST 1000)      ; further on than any child that is there: what a list goes on with
+(defn own-line! [(e (ptr Edit))] (-> void)
+  (let [i (.cur e) slot (list-slot (kind e i))]
+    (when (and (> (len slot) 0) (looks/lines-at? (kind e i) LAST)) (let [h (hole! e)] (add! e i h) (land! e h))))
+  (do))
+
+;;; Whether there is nothing in a node but what is still to be filled in.
+(defn bare? [(e (ptr Edit)) (i i64)] (-> bool)
+  (block :yes
+    (for [c (range 0 (kid-count e i))]
+      (let [x (kid e i c)] (unless (or (= (kind e x) k/HOLE) (and (looks/inner? (kind e x)) (bare? e x))) (return-from :yes false))))
+    true))
+
+;;; Backspace where no word is being typed: undoes what typing would have done last.
+(defn back! [(e (ptr Edit))] (-> void)
+  (let [i (.cur e) p (up e i) n (node e i)]
+    (cond
+      (.atom e)
+        (cond (and (= (len (atom-text (load n))) 0) (bare? e i)) (back-out! e i)
+              (= (len (atom-text (load n))) 0) (if (> (kid-count e i) 0) (if (= (.kind n) k/GET) (let [c (kid e i 0)] (take-out! e c) (put! e i c) (land! e c)) (beside! e -1 false)) (do))
+              :else (reopen! e (atom-text (load n))))
+      (and (= (kid-count e i) 0) (and (or (= (.kind n) k/REF) (or (= (.kind n) k/NUM) (or (= (.kind n) k/INT) (= (.kind n) k/TEXT)))) (!= p tree/NONE)))
+        (let [(mut b) (StringBuilder::new (malloc-allocator)) t (tree/new-tree)]
+          (text/write! (mut b) t (tree/add! t (load n) []) 0)
+          (tree/free-tree! t)
+          (let [h (hole! e)] (become! e i h) (land! e h))
+          (reopen! e (finish! (mut b))))
+      (and (applied? e i) (and (open? e i) (= (kid-count e i) 0))) (unapply! e i)
+      (!= (.kind n) k/HOLE) (empty! e i)
+      :else (back-out! e i))))
+
+;;; How the atom of a node is typed; "" if it is not said yet.
+(defn atom-text [(n Node)] (-> String)
+  (if (tree/unsaid? n) ""
+      (case (.atom (k/kind (.kind n)))
+        #\w (format (malloc-allocator) "{}" (.whole n))
+        #\t (let [(mut b) (StringBuilder::new (malloc-allocator))] (text/write-text! (mut b) (.name n)) (finish! (mut b)))
+        (.name n))))
+
+;;; Goes on with a word that was there, without its last character.
+(defn reopen! [(e (ptr Edit)) (w String)] (-> void)
+  (write! e (sub w 0 (- (len w) 1)))
+  (when (and (= (len (.word e)) 0) (not (.atom e))) (set! (.writing e) false))
+  (do))
+
+;;; Takes out node `i`: a hole is left where there must be something.
+(defn empty! [(e (ptr Edit)) (i i64)] (-> void)
+  (if (or (= (up e i) tree/NONE) (and (k/can-be-empty? (kind e i)) (and (= (kid-count e i) 0) (not (listed? e i))))) (do)
+      (if (group-here? e i)
+          (empty! e (up e i))
+          (let [h (hole! e)] (become! e i h) (land! e h)))))
+
+;;; Backspace at a hole, or at something with nothing in it.
+(defn back-out! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [p (up e i)]
+    (cond
+      (= p tree/NONE) (do)
+      (and (open? e i) (= (kind e i) k/HOLE)) (forget! e i)
+      (!= (kind e i) k/HOLE) (empty! e i)
+      (and (= (kind e p) k/OP) (= (looks/op-form (.whole (node e p))) looks/INFIX))
+        (let [other (kid e p (- 1 (place e i)))] (take-out! e other) (put! e p other) (keep-open! e p other) (after! e other))
+      (listed? e i)
+        (cond
+          (and (applied? e p) (and (fixed? e p) (bare? e p))) (unapply! e p)
+          (or (fixed? e p) (= (kind e p) k/CELLS)) (beside! e -1 false)
+          (and (= (kid-count e p) 1) (must-have? (kind e p))) (if (group? (kind e p)) (do) (unless (= (up e p) tree/NONE) (empty! e (if (looks/inner? (kind e p)) (up e p) p))))
+          :else (let [at (place e i)]
+                  (take-out! e i)
+                  (cond (> at 0) (to-end! e (kid e p (- at 1)))
+                        (> (kid-count e p) 0) (to-first! e (kid e p 0))
+                        (applied? e p) (do (land! e p) (unless (open? e p) (push! (field e open) (.uid (node e p)))))
+                        (looks/inner? (kind e p)) (let [q (if (and (group? (kind e p)) (!= (up e p) tree/NONE)) (up e p) p)] (land! e q) (set! (.atom e) (looks/own-atom? (kind e q))))
+                        :else (land! e p))))
+      (optional? e i) (let [at (place e i)] (take-out! e i) (if (> at 0) (to-end! e (kid e p (- at 1))) (land! e p)))
+      (and (= (kind e p) k/GIVE) (listed? e p)) (do (let [h (hole! e)] (become! e p h) (land! e h) (back-out! e h)))
+      (and (= (kind e p) k/OP) (bare? e p)) (if (= (looks/op-form (.whole (node e p))) looks/PREFIX) (empty! e p) (unapply! e p))
+      (and (bare? e p) (not (named? e p))) (if (= (up e p) tree/NONE) (beside! e -1 false) (empty! e p))
+      :else (beside! e -1 false))))
+(defn named? [(e (ptr Edit)) (i i64)] (-> bool) (and (looks/own-atom? (kind e i)) (!= (.name (node e i)) "?")))
+(defn must-have? [(what i64)] (-> bool) (or (= what k/DO) (or (= what k/EACH) (or (= what k/PIPE) (= what k/WHEN)))))
+(defn optional? [(e (ptr Edit)) (i i64)] (-> bool)
+  (let [slots (.slots (k/kind (kind e (up e i)))) at (place e i) (mut n) 0]
+    (block :found
+      (for [s (split slots " ")] (when (= n at) (return-from :found (ends-with? s "?"))) (set! n (+ n 1)))
+      false)))
+(defn keep-open! [(e (ptr Edit)) (from i64) (to i64)] (-> void)
+  (for [j (range 0 (len (.open e)))] (when (= (get (.open e) j) (.uid (node e from))) (set! (field e open) j (.uid (node e to)))))
+  (do))
+;;; Where one would be after typing `i`.
+(defn to-end! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]
+    (places! e i (mut l))
+    (go! e (get l (- (len l) 1)))
+    (free! (mut l))))
+;;; `f(` with nothing in it becomes the word it was typed as.
+(defn unapply! [(e (ptr Edit)) (p i64)] (-> void)
+  (let [n (node e p) w (if (= (.kind n) k/OP) (.name (ops/op (.whole n))) (text/copy (.name n))) h (hole! e)]
+    (become! e p h)
+    (land! e h)
+    (forget! e h)
+    (write! e w)))
+
+(defn again! [(e (ptr Edit)) (undo bool)] (-> void)
+  (block :again
+  (if (.writing e)
+      (do (set! (.writing e) false) (clear! (field e word)))
+      (let [from (if undo (field e past) (field e future)) to (if undo (field e future) (field e past))]
+        (when (> (len from) 0)
+          (let [(mut m) (get from (- (len from) 1))]
+            ; one that has something in it that no form has a place for now is not to be had back,
+            ; and so none before it
+            (when (tree/outdated? (.tree m))
+              (match (tree/fitted (.tree m)) (Some [t] (set! (.tree m) t)) (None [] (do (clear! from) (return-from :again 0)))))
+            (pop! from)
+            (push! to (Moment :tree (.tree e) :at (.at e)))
+            (set! (.tree e) (.tree m))
+            (set! (.at e) (.at m))
+            (stay! e)
+            (clear! (field e open)))))) 0)
+  (do))
+
+;;; Has what is edited be in the forms there are now; whether it was not. `t` is what the part is.
+(defn keep-up! [(e (ptr Edit)) (t (ptr Tree))] (-> bool)
+  (and (tree/outdated? (.tree e))
+       (do
+         (push! (field e past) (Moment :tree (.tree e) :at (.at e)))
+         (clear! (field e future))
+         (set! (.tree e) (match (tree/fitted (.tree e)) (Some [x] x) (None [] (tree/same-tree t))))
+         (set! (.writing e) false) (clear! (field e word)) (clear! (field e open))
+         (stay! e)
+         true)))
+;;; Has the cursor be somewhere, if what it was at is there no more.
+(defn stay! [(e (ptr Edit))] (-> void)
+  (let [(mut l) (spots e) i (tree/find-uid (.tree e) (.uid (.at e)))]
+    (unless (and (!= i tree/NONE) (or (not (.atom (.at e))) (block :there (for [s l] (when (and (= (.uid s) (.uid (.at e))) (.atom s)) (return-from :there true))) false))) (first-place! e))
+    (free! (mut l))))
+
+;;; ---- changes that are not typed in this part ---------------------------------------------------
+
+;;; Another field, whose type is still to be said.
+(defn new-field! [(e (ptr Edit)) (name String)] (-> void)
+  (begin! e)
+  (let [n (named! e k/FIELD name)] (add! e n (hole! e)) (add! e (.root (field e d)) n))
+  (end! e))
+;;; What type a field has.
+(defn say-type! [(e (ptr Edit)) (uid i64) (name String)] (-> void)
+  (begin! e)
+  (let [f (draft-uid e uid) old (kid e f 0) new (named! e k/REF name)]
+    (put! e old new)
+    (when (= (.cur e) old) (land! e new)))
+  (end! e))
+;;; Gives every row that says nothing of a field a place for it. It belongs to the key before it.
+(defn give-each! [(e (ptr Edit)) (shape String) (name String)] (-> void)
+  (begin! e)
+  (let [rows (kid e (.root (field e d)) 3)]
+    (for [i (range 0 (kid-count e rows))]
+      (let [row (kid e rows i)]
+        (when (and (= (kind e row) k/MAKE) (= (.name (node e row)) shape))
+          (when (block :none (for [j (range 0 (kid-count e row))] (when (= (.name (node e (kid e row j))) name) (return-from :none false))) true)
+            (let [g (named! e k/GIVE name)] (add! e g (hole! e)) (add! e row g)))))))
+  (let [n (len (.past e))]
+    (end! e)
+    (when (and (> n 0) (> (len (.past e)) n)) (pop! (field e past)) (do))))
+
+;;; Puts what a text says where the cursor is; false if it cannot be there.
+(defn paste! [(e (ptr Edit)) (s String)] (-> bool)
+  (match (text/tree-of s (templated? e (.cur e)))
+    (Err [_] false)
+    (Ok [t]
+      (do
+        (begin! e)
+        (let [i (.cur e) ok (and (not (.atom e)) (and (!= (up e i) tree/NONE) (looks/fits? (slot-of e i) (tree/kind-of t (.root t)) (kind e (up e i)) (templated? e i))))]
+          (when ok (let [new (graft-tree! e t (.root t))] (become! e i new) (land! e new)))
+          (end! e)
+          (tree/free-tree! t)
+          ok)))))
+(defn copied [(e (ptr Edit))] (-> String) (text/to-text (.tree e) (tree/find-uid (.tree e) (.uid (.at e)))))
+
+;;; ---- whether all is well -------------------------------------------------------------------------------------
+
+;;; "" for a tree in which everything is where it can be; or what is not.
+(defn trouble [(t (ptr Tree)) (i i64) (inside bool)] (-> String)
+  (let [n (tree/node t i) template (or inside (template-in? (.kind n))) (mut need) 0 a (malloc-allocator)]
+    (block :all
+      (for [s (split (.slots (k/kind (.kind n))) " ")] (when (and (> (len s) 0) (not (or (ends-with? s "*") (ends-with? s "?")))) (set! need (+ need 1))))
+      (when (< (.kids n) need) (return-from :all (format a "a `{}` has {} of the {} things it needs" (k/kind-name (.kind n)) (.kids n) need)))
+      (for [c (range 0 (.kids n))]
+        (let [x (tree/kid t i c) slot (k/slot-at (.kind n) c)]
+          (when (= (len slot) 0) (return-from :all (format a "a `{}` has too much in it" (k/kind-name (.kind n)))))
+          (unless (looks/fits? slot (tree/kind-of t x) (.kind n) template) (return-from :all (format a "a `{}` is in a `{}`, where `{}` goes" (k/kind-name (tree/kind-of t x)) (k/kind-name (.kind n)) slot)))
+          (when (!= (tree/parent t x) i) (return-from :all "a node does not know its parent"))
+          (let [w (trouble t x template)] (when (> (len w) 0) (return-from :all w)))))
+      "")))

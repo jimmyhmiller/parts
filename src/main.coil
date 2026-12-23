@@ -1,0 +1,180 @@
+;;; parts: a codebase from the command line. Without arguments it says what it can do.
+(module parts.main)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format format!])
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.args" :as args)
+(import "coil.os" :as os)
+(import "coil.time" :as time)
+(import "parts.base" :as base :use [Base Part])
+(import "parts.check" :as check)
+(import "parts.engine" :as engine :use [Engine])
+(import "parts.export" :as export)
+(import "parts.packed" :as packed)
+(import "parts.kinds" :as k)
+(import "parts.library" :as library)
+(import "parts.program" :as program)
+(import "parts.inputs" :as inputs)
+(import "parts.selftest" :as selftest)
+(import "parts.show" :as show)
+(import "parts.times" :as times)
+(import "parts.tree" :as tree)
+(import "parts.typist" :as typist)
+(import "parts.world" :as world)
+(import "ui.app" :as app)
+
+(defn said [(s String)] (-> i64) (println "{}" s) 1)
+
+;;; The codebase in a folder, or the parts in one file, and an engine for it.
+(defn open! [(path String)] (-> (ptr Engine))
+  (let [b (base/new-base path) e (engine/engine b) (mut wrong) (ArrayList::new [String] (malloc-allocator))]
+    (library/load! b)
+    (if (ends-with? path ".parts")
+        (do
+          (set! (.folder b) "")
+          (match (base/read-file path)
+            (None [] (do (println "there is no {}" path) (os/exit 2)))
+            (Some [s] (match (base/read-parts! b s false) (Ok [_] (do)) (Err [f] (do (println "{}, at byte {}: {}" path (.at f) (.says f)) (os/exit 2)))))))
+        (unless (base/load-folder! b (mut wrong)) (println "there is no folder {}" path) (os/exit 2)))
+    (for [w wrong] (println "{}" w))
+    (when (> (len wrong) 0) (os/exit 2))
+    (engine/arrived! e 0)
+    (engine/settle! e)
+    e))
+
+(defn problems! [(e (ptr Engine))] (-> i64)
+  (let [(mut n) 0]
+    (for [p (.parts (.b e))]
+      (unless (.gone p)
+        (for [q (.problems (engine/check-of p))]
+          (unless (.gap q) (set! n (+ n 1)))
+          (let [w (show/written (.b e) p (tree/find-uid (.tree p) (.uid q)))]
+            (println "{}: {}{}" (.name (.part w)) (if (.gap q) "unfinished: " "") (.says q))
+            (println "    {}" (show/line (.b e) (.part w) (.node w)))))))
+    n))
+
+(defn tests! [(e (ptr Engine)) (every bool) (fast bool)] (-> i64)
+  (let [start (time/Instant::now)]
+    (unless every (show/load-outcomes! e))
+    (let [ran (if fast (engine/run-fast! e) (engine/run-tests! e every)) (mut all) 0 (mut failed) 0]
+      (for [p (.parts (.b e))]
+        (when (and (= (base/root-kind p) k/TEST) (not (.gone p)))
+          (let [o (engine/outcome-of e (.id p))]
+            (set! all (+ all 1))
+            (unless (engine/passed? o) (set! failed (+ failed 1)) (println "{}: {}" (.name p) (show/outcome e o))))))
+      (unless fast (show/save-outcomes! e))
+      (println "{} tests, {} failed; {} had to run ({:.1} ms)" all failed ran (/ (cast f64 (time/Duration::as-micros (time/Instant::elapsed start))) 1000.0))
+      failed)))
+
+;;; Reads parts from what comes in, and puts each where the one of its name or identity is.
+(defn put! [(e (ptr Engine))] (-> i64)
+  (match (io/read-to-string (malloc-allocator) (mut (io/stdin)))
+    (Err [_] (said "what comes in is no text"))
+    (Ok [s]
+      (let [other (base/new-base "")]
+        (set! (.under other) (cast (ptr i8) (.b e)))
+        (match (base/read-parts! other s false)
+          (Err [f] (do (println "at byte {}: {}" (.at f) (.says f)) 1))
+          (Ok [_]
+            (do
+              (for [q (.parts other)]
+                (let [by-id (base/find-id (.b e) (.id q)) old (if (base/there? by-id) by-id (base/find-name (.b e) (.name q)))]
+                  (if (and (base/there? old) (not (.library old)))
+                      (do (engine/replace! e old (.tree q))
+                          (for [u (.uses q)] (push! (field old uses) u))
+                          (when (!= (.name old) (.name q)) (engine/rename! e old (.name q))))
+                      (let [from (len (.parts (.b e))) p (base/add-part! (.b e) (.id q) (.name q) (.tree q) false)]
+                        (for [u (.uses q)] (push! (field p uses) u))
+                        (engine/arrived! e from)))))
+              (engine/settle! e)
+              (for [p (.parts (.b e))] (base/save-part! (.b e) p))
+              (problems! e)
+              0)))))))
+
+(defn run! [(e (ptr Engine)) (frames i64) (code String)] (-> i64)
+  (let [p (program/program e) (mut n) 0 (mut took) (ArrayList::new [f64] (malloc-allocator))]
+    (set! (.most p) 100)
+    (program/follow! p)
+    (engine/rest! e)
+    (while (and (< n frames) (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.016666667 :now 0.0))) (set! n (+ n 1)) (push! (mut took) (.time p)))
+    (times/say! (mut took))
+    (when (.any (.stop p)) (println "stopped: {}" (show/stop e (.stop p))))
+    (show/state! e)
+    (let [(mut all) (export/stored e)] (println "state {:016x}" (packed/digest (mut all))))
+    (when (> (len code) 0) (code! e code))
+    (engine/close! e)
+    (if (.any (.stop p)) 1 0)))
+
+;;; Writes the machine code of every function that was compiled to run fast: a line with its name,
+;;; which of the part's functions it is and its address, then its bytes. See code.sh.
+(defn code! [(e (ptr Engine)) (path String)] (-> i64)
+  (let [(mut b) (StringBuilder::new (malloc-allocator))]
+    (for [u (.units e)]
+      (when (and (!= u (engine/no-unit)) (and (= (.how u) world/FAST) (.good u)))
+        (let [named (get (.named (.w e)) (.slot u)) at (world/code-at (.w e) (.piece u))]
+          (format! (mut b) "; {} {} {:x}\n" (.name (base/find-id (.b e) (.part named))) (.which named) at)
+          (for [i (range 0 (.size (.piece u)))] (format! (mut b) "0x{:02x} " (load (cast (ptr u8) (+ at i)))))
+          (push! (mut b) #\newline))))
+    (match (fs/write-file (malloc-allocator) path (as-str b)) (Ok [_] 0) (Err [_] (said "the file cannot be written")))))
+
+(defn number-of [(s String) (otherwise i64)] (-> i64) (match (parse-int s) (Some [n] n) (None [] otherwise)))
+
+(defn usage [] (-> i64)
+  (said "parts FOLDER                a window with its parts on a canvas
+parts FOLDER shot FILE.png [STEPS…]   the same as a picture, after type:TEXT key:NAME click:X,Y …
+parts FOLDER check          what is wrong or unfinished
+parts FOLDER test [all]      runs the tests that something changed for, or all;
+                             `test fast` runs all as the program is compiled
+parts FOLDER find WORDS…     parts by name, or by what they take and give: \"Guard -> number\"
+parts FOLDER show NAME       a part as text, what it uses and what uses it
+parts FOLDER put             adds or replaces parts, read from what comes in
+parts FOLDER rename OLD NEW
+parts FOLDER remove NAME
+parts FOLDER run [FRAMES [FILE]]   runs `play` without a window, and says what there is after it;
+                             the machine code goes to FILE (see code.sh)
+parts FOLDER hands [SEED [ACTIONS [FILE]]]   random keys and mouse in the window, which FILE says
+parts FOLDER export FILE     the program as an executable of its own
+parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER] | keys SEED [PRESSES] | kinds SEED [PRESSES]"))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [(mut a) (ArrayList::new [String] (malloc-allocator))]
+    (for [i (range 1 (args/count))] (push! (mut a) (args/nth i)))
+    (let [n (len a) what (if (> n 1) (get a 1) "") rest (if (> n 2) (get a 2) "")]
+      (cond
+        (= n 0) (usage)
+        (= n 1) (app/open! (open! (get a 0)))
+        (= (get a 0) "selftest")
+          (case-text what rest (if (> n 3) (get a 3) ""))
+        :else
+          (let [e (open! (get a 0))]
+            (cond
+              (= what "check") (if (= (problems! e) 0) 0 1)
+              (= what "test") (if (= (tests! e (or (= rest "all") (= rest "fast")) (= rest "fast")) 0) 0 1)
+              (= what "find") (let [(mut words) (ArrayList::new [String] (malloc-allocator))] (for [i (range 2 n)] (push! (mut words) (get a i))) (show/find! e (mut words)))
+              (= what "show") (let [p (base/find-name (.b e) rest)] (if (base/there? p) (show/part! e p) (said "there is no such part")))
+              (= what "shot") (let [(mut steps) (ArrayList::new [String] (malloc-allocator))] (for [i (range 3 n)] (push! (mut steps) (get a i))) (show/load-outcomes! e) (app/shot! e rest (mut steps)))
+              (= what "hands") (app/hands! e (number-of rest 1) (number-of (if (> n 3) (get a 3) "") 500) (if (> n 4) (get a 4) "/dev/null"))
+              (= what "put") (put! e)
+              (= what "rename") (let [p (base/find-name (.b e) rest)]
+                                  (if (or (< n 4) (not (base/there? p)) (.library p)) (said "there is no such part, or no new name")
+                                      (do (engine/rename! e p (get a 3)) (engine/settle! e) (for [q (.parts (.b e))] (base/save-part! (.b e) q)) 0)))
+              (= what "remove") (let [p (base/find-name (.b e) rest)]
+                                  (cond (or (not (base/there? p)) (.library p)) (said "there is no such part")
+                                        (base/there? (base/user-of-kind (.b e) p)) (do (println "{} is of this kind" (.name (base/user-of-kind (.b e) p))) 1)
+                                        :else
+                                      (do (engine/set-gone! e p true) (engine/settle! e) (base/save-part! (.b e) p) (problems! e) 0)))
+              (= what "export") (let [ok (export/export! e rest)] (engine/close! e) (if ok 0 1))
+              (= what "run") (run! e (number-of rest 1) (if (> n 3) (get a 3) ""))
+              :else (usage)))))))
+
+(defn case-text [(what String) (x String) (y String)] (-> i64)
+  (cond (= what "live") (selftest/live!)
+        (= what "random") (if (= (selftest/random! (number-of x 1) 40 60 (number-of y 10) 10) 0) 0 1)
+        (= what "retype") (if (= (typist/retype-all! (.b (open! (if (> (len x) 0) x "tests/first.parts")))) 0) 0 1)
+        (= what "keys") (if (= (typist/keys! (.b (open! "tests/first.parts")) (number-of x 1) (number-of y 20000)) 0) 0 1)
+        (= what "kinds") (if (= (selftest/kinds! (open! (if (= (% (number-of x 1) 2) 0) "examples/nightwatch.parts" "tests/kinds.parts")) (number-of x 1) (number-of y 4000)) 0) 0 1)
+        (= what "times") (let [n (number-of x 1000)] (selftest/times! n n 300))
+        :else (usage)))

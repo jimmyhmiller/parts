@@ -1,0 +1,314 @@
+;;; Types, and the plain machine values each comes down to.
+;;;
+;;; A value of any type is a row of leaves, each a number or a word that fits a register: a
+;;; shape is its fields' leaves one after another; a choice is a tag, then slots its variants
+;;; share, each leaf of a variant in the first slot of its sort that the variant has not used.
+;;; Everything after the checker works on leaves, so no value of a program is ever in memory
+;;; but in its collections, whatever its type.
+;;;
+;;; Reading what another part says goes through a Reads, which notes that it was read. What
+;;; was made from it is good for as long as all it read says the same (parts.engine).
+(module parts.types)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [format])
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree)
+(import "parts.base" :as base)
+
+;;; ---- what was read ---------------------------------------------------------------------
+
+;;; The sides of a part that something can depend on.
+(const FORM 0)     ; what a value of it is made of; where a cell or collection is
+(const SIGN 1)     ; what a function takes, gives and changes
+(const BODY 2)     ; all of it
+(const INIT 3)     ; what a cell or a collection begins with
+(const ADDRESS 5)  ; where a cell or a collection is
+(const MEMBERS 6)  ; which cells and collections are in a region, and those inside it
+(const NAME 4)     ; which part a name is: the "part" is the name's digest
+
+(defstruct Read [(part u64) (side i64) (says u64)])
+
+;;; Says what a side of a part is now, as a number (parts.engine's, which knows signatures).
+(import "coil.cc" :as cc)
+(defstruct Reads
+  [(b (ptr base/Base))
+   (all (ArrayList Read))
+   (say (fnptr (cc/NativeCc::C) [(ptr base/Base) u64 i64] u64))])
+
+(defn reads [(b (ptr base/Base)) (say (fnptr (cc/NativeCc::C) [(ptr base/Base) u64 i64] u64))] (-> Reads)
+  (Reads :b b :all (ArrayList::new [Read] (malloc-allocator)) :say say))
+
+(defn note! [(r (ptr Reads)) (part u64) (side i64)] (-> void)
+  (when (>= part (cast u64 (len base/BUILT-IN)))
+    (block :once
+      (for [x (.all r)] (when (and (= (.part x) part) (= (.side x) side)) (return-from :once 0)))
+      (let [f (.say r)] (push! (field r all) (Read :part part :side side :says (f (.b r) part side))))
+      0))
+  (do))
+
+;;; ---- types -----------------------------------------------------------------------------
+
+(const UNKNOWN 0)    ; of something wrong, or that nothing is said of
+(const NUMBER 1) (const PRECISE 2) (const WHOLE 3) (const YES-NO 4) (const WORDS 5) (const NOTHING 6)
+(const PART 10)      ; a value of a shape or a choice
+(const ROW 11)       ; a reference to a row of a collection
+(const TABLE 12)     ; a collection itself
+(const REGION 13)    ; a region
+(const VARIANT 14)   ; the fields of one variant of a choice
+
+(defstruct Type [(tag i64) (of u64) (m i64)])
+(derive Eq Type)
+
+(defn simple [(tag i64)] (-> Type) (Type :tag tag :of 0 :m -1))
+(defn part-type [(id u64)] (-> Type) (Type :tag PART :of id :m -1))
+(defn row-type [(id u64)] (-> Type) (Type :tag ROW :of id :m -1))
+(defn number? [(t Type)] (-> bool) (or (= (.tag t) NUMBER) (or (= (.tag t) PRECISE) (= (.tag t) WHOLE))))
+(defn known? [(t Type)] (-> bool) (!= (.tag t) UNKNOWN))
+
+(defn type-name [(b (ptr base/Base)) (t Type)] (-> String)
+  (cond (= (.tag t) UNKNOWN) "something unknown"
+        (< (.tag t) 7) (get base/BUILT-IN (.tag t))
+        (= (.tag t) PART) (base/name-of b (.of t))
+        (= (.tag t) ROW) (format (malloc-allocator) "row of {}" (base/name-of b (.of t)))
+        (= (.tag t) TABLE) (format (malloc-allocator) "the collection {}" (base/name-of b (.of t)))
+        (= (.tag t) VARIANT) (let [p (base/find-id b (.of t))]
+                               (format (malloc-allocator) "{} {}" (.name p) (base/member-name p (.m t))))
+        :else "a region"))
+
+;;; A field that begins as something, and it is not said yet as what: it is no field until then,
+;;; or what there is of its shape would get something that nobody said.
+(defn half-said? [(t (ptr tree/Tree)) (f i64)] (-> bool)
+  (and (!= f tree/NONE) (and (= (tree/kind-of t f) k/FIELD) (and (> (tree/kid-count t f) 1) (= (tree/kind-of t (tree/kid t f 1)) k/HOLE)))))
+
+;;; The type that node `i` of a tree writes.
+(defn type-at [(t (ptr tree/Tree)) (i i64) (r (ptr Reads))] (-> Type)
+  (let [n (tree/node t i)]
+    (cond
+      (half-said? t (.parent n)) (simple UNKNOWN)
+      (= (.kind n) k/ROW-TYPE)
+        (let [c (tree/node t (tree/kid t i 0)) p (base/find-id (.b r) (.part c))]
+          (if (and (base/there? p) (= (base/root-kind p) k/COLLECTION)) (row-type (.part c)) (simple UNKNOWN)))
+      (!= (.kind n) k/REF) (simple UNKNOWN)
+      (= (.part n) 0) (simple UNKNOWN)
+      (< (.part n) 7) (simple (cast i64 (.part n)))
+      :else
+        (let [q (base/find-id (.b r) (.part n)) p (base/as (.b r) q "type")]
+          ; of what there is no meaning of yet, there may be one later
+          (when (and (base/there? q) (not (k/built-in? (base/root-kind q)))) (note! r (base/made-id (.id q) "type") FORM))
+          (if (and (base/there? p) (not (.gone p)))
+              (let [kind (base/root-kind p)]
+                (if (or (= kind k/SHAPE) (= kind k/CHOICE)) (part-type (.id p)) (simple UNKNOWN)))
+              (simple UNKNOWN))))))
+
+;;; ---- leaves ----------------------------------------------------------------------------
+
+(const F32 0) (const F64 1) (const I64 2) (const BOOL 3)
+
+;;; The language's type of a leaf that memory has as `p`: not of rows and words, which are several.
+(defn of-leaf [(p i64)] (-> i64) (case p F32 NUMBER F64 PRECISE I64 WHOLE BOOL YES-NO (panic "no leaf is a {}" p)))
+(defn leaf-size [(p i64)] (-> i64) (case p F32 4 BOOL 1 8))
+
+(defn flat! [(r (ptr Reads)) (t Type) (out (ptr (ArrayList i64)))] (-> void) (flat-in! r t out 0))
+
+(defn flat-in! [(r (ptr Reads)) (t Type) (out (ptr (ArrayList i64))) (deep i64)] (-> void)
+  (when (> deep 24) (panic "{} is inside itself, which the checker should have refused" (type-name (.b r) t)))
+  (case (.tag t)
+    NUMBER (push! out F32)
+    PRECISE (push! out F64)
+    WHOLE (push! out I64)
+    YES-NO (push! out BOOL)
+    WORDS (do (push! out I64) (push! out I64))
+    ROW (push! out I64)
+    PART (do
+      (note! r (.of t) FORM)
+      (let [p (base/find-id (.b r) (.of t))]
+        (when (base/there? p)
+          (let [tr (.tree p) root (base/root p)]
+            (if (= (tree/kind-of tr root) k/SHAPE)
+                (for [c (range 0 (tree/kid-count tr root))]
+                  (flat-in! r (type-at tr (tree/kid tr (tree/kid tr root c) 0) r) out (+ deep 1)))
+                (do
+                  (push! out I64)                                                    ; which one
+                  (for [c (range 0 (shared-count tr))] (flat-in! r (type-at tr (tree/kid tr (tree/kid tr root c) 0) r) out (+ deep 1)))
+                  (let [(mut slots) (ArrayList::new [i64] (malloc-allocator))]
+                    (for [v (range 0 (variant-count tr))] (place-variant! r tr (variant-node tr v) (mut slots) (none-wanted) (+ deep 1)))
+                    (for [s slots] (push! out s))
+                    (free! (mut slots)))
+                  (do)))))))
+    0)
+  (do))
+
+(defn none-wanted [] (-> (ptr (ArrayList i64))) (cast (ptr (ArrayList i64)) 0))
+
+;;; How many leaves of a choice come before the slots its variants share.
+(defn before-slots [(r (ptr Reads)) (tr (ptr tree/Tree))] (-> i64)
+  (let [(mut n) 1] (for [c (range 0 (shared-count tr))] (set! n (+ n (leaf-count r (type-at tr (tree/kid tr (tree/kid tr (.root tr) c) 0) r))))) n))
+;;; How many fields a choice has that are in all its variants. They come before those.
+(defn shared-count [(tr (ptr tree/Tree))] (-> i64)
+  (let [root (.root tr) (mut n) 0]
+    (when (= (tree/kind-of tr root) k/CHOICE)
+      (while (and (< n (tree/kid-count tr root)) (= (tree/kind-of tr (tree/kid tr root n)) k/FIELD)) (set! n (+ n 1))))
+    n))
+
+;;; The variants of a choice.
+(defn variant-count [(tr (ptr tree/Tree))] (-> i64)
+  (let [root (.root tr) (mut n) 0] (for [c (range 0 (tree/kid-count tr root))] (when (= (tree/kind-of tr (tree/kid tr root c)) k/VARIANT) (set! n (+ n 1)))) n))
+(defn first-variant [(tr (ptr tree/Tree))] (-> i64) (shared-count tr))
+;;; A field between them, which is a mistake, is none of them.
+(defn variant-node [(tr (ptr tree/Tree)) (v i64)] (-> i64)
+  (let [root (.root tr) (mut left) v]
+    (block :found
+      (for [c (range (first-variant tr) (tree/kid-count tr root))]
+        (let [x (tree/kid tr root c)] (when (= (tree/kind-of tr x) k/VARIANT) (when (= left 0) (return-from :found x)) (set! left (- left 1)))))
+      (panic "a choice has no variant {}" v))))
+;;; Which variant has this member number; -1 if none does. This is its tag.
+(defn variant-index [(tr (ptr tree/Tree)) (m i64)] (-> i64)
+  (block :found
+    (for [v (range 0 (variant-count tr))] (when (= (.uid (tree/node tr (variant-node tr v))) m) (return-from :found v)))
+    -1))
+
+;;; Finds each leaf of a variant a slot, adding those there are not enough of. Where they are
+;;; is put in `where`, if that is given.
+(defn place-variant! [(r (ptr Reads)) (tr (ptr tree/Tree)) (v i64) (slots (ptr (ArrayList i64))) (where (ptr (ArrayList i64))) (deep i64)] (-> void)
+  (let [(mut mine) (ArrayList::new [i64] (malloc-allocator))
+        (mut used) (ArrayList::new [bool] (malloc-allocator))
+        fields v]
+    (for [c (range 0 (tree/kid-count tr fields))]
+      (flat-in! r (type-at tr (tree/kid tr (tree/kid tr fields c) 0) r) (mut mine) deep))
+    (for [_ (range 0 (len slots))] (push! (mut used) false))
+    (for [want mine]
+      (let [at (block :found
+                 (for [s (range 0 (len slots))] (when (and (not (get used s)) (= (get slots s) want)) (return-from :found s)))
+                 (push! slots want)
+                 (push! (mut used) false)
+                 (- (len slots) 1))]
+        (set! (mut used) at true)
+        (when (!= where (none-wanted)) (push! where at))))
+    (free! (mut mine))
+    (free! (mut used))))
+
+(defn leaf-count [(r (ptr Reads)) (t Type)] (-> i64)
+  (let [(mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (flat! r t (mut l))
+    (let [n (len l)] (free! (mut l)) n)))
+
+;;; Where field `m` of a value of type `t` is among its leaves: their places, in order.
+;;; False if it has no such field.
+(defn field-leaves! [(r (ptr Reads)) (t Type) (m i64) (out (ptr (ArrayList i64)))] (-> bool)
+  (let [p (base/find-id (.b r) (.of t)) tr (.tree p)]
+    (note! r (.of t) FORM)
+    (if (= (.tag t) VARIANT)
+        (let [(mut slots) (ArrayList::new [i64] (malloc-allocator))
+              (mut found) false]
+          (for [v (range 0 (variant-count tr))]
+            (let [node (variant-node tr v)]
+              (if (= (.uid (tree/node tr node)) (.m t))
+                  (let [(mut where) (ArrayList::new [i64] (malloc-allocator))
+                        fields node
+                        (mut from) 0]
+                    (place-variant! r tr node (mut slots) (mut where) 0)
+                    (for [c (range 0 (tree/kid-count tr fields))]
+                      (let [f (tree/kid tr fields c) n (leaf-count r (type-at tr (tree/kid tr f 0) r))]
+                        (when (= (.uid (tree/node tr f)) m)
+                          (set! found true)
+                          (for [j (range from (+ from n))] (push! out (+ (before-slots r tr) (get where j)))))
+                        (set! from (+ from n))))
+                    (free! (mut where)))
+                  (place-variant! r tr node (mut slots) (none-wanted) 0))))
+          (free! (mut slots))
+          found)
+        (let [root (.root tr) choice (= (tree/kind-of tr root) k/CHOICE) (mut from) (if choice 1 0) (mut found) false]
+          (for [c (range 0 (if choice (shared-count tr) (tree/kid-count tr root)))]
+            (let [f (tree/kid tr root c) n (leaf-count r (type-at tr (tree/kid tr f 0) r))]
+              (when (= (.uid (tree/node tr f)) m)
+                (set! found true)
+                (for [j (range from (+ from n))] (push! out j)))
+              (set! from (+ from n))))
+          found))))
+
+;;; What holds the fields of a value of this type, NONE if it has none.
+(defn fields-of [(r (ptr Reads)) (t Type)] (-> i64)
+  (let [p (base/find-id (.b r) (.of t))]
+    (note! r (.of t) FORM)
+    (cond (not (base/there? p)) tree/NONE
+          (= (.tag t) VARIANT) (let [v (variant-index (.tree p) (.m t))] (if (< v 0) tree/NONE (variant-node (.tree p) v)))
+          (and (= (.tag t) PART) (= (base/root-kind p) k/SHAPE)) (base/root p)
+          :else tree/NONE)))
+
+;;; The field called `name`, or with member number `m`, of a value of type `t`: its node in
+;;; the tree of the part the type is of. NONE if there is no such field.
+(defn find-field [(r (ptr Reads)) (t Type) (name String) (m i64)] (-> i64)
+  (let [p (base/find-id (.b r) (.of t)) choice (and (= (.tag t) PART) (base/there? p) (= (base/root-kind p) k/CHOICE)) at (if choice (base/root p) (fields-of r t))]
+    (if (= at tree/NONE) tree/NONE
+        (let [tr (.tree p)]
+          (block :found
+            (when choice (note! r (.of t) FORM))
+            (for [c (range 0 (if choice (shared-count tr) (tree/kid-count tr at)))]
+              (let [f (tree/kid tr at c) n (tree/node tr f)]
+                (when (if (>= m 0) (= (.uid n) m) (= (.name n) name)) (return-from :found f))))
+            tree/NONE)))))
+
+;;; The function that a value of type `t` is told `name` with: one of those that the type means, or
+;;; the type of its one field that has such a one. `member` is what in its part is meant, if known.
+(defn told [(r (ptr Reads)) (t Type) (name String) (member i64)] (-> (ptr base/Part))
+  (if (!= (.tag t) PART) (base/no-part)
+    (let [own (told-of r (.of t) name member)]
+      (if (base/there? own) own
+          (let [at (fields-of r t) tr (.tree (base/find-id (.b r) (.of t))) (mut found) (base/no-part)]
+            (for [c (range 0 (if (= at tree/NONE) 0 (tree/kid-count tr at)))]
+              (let [ft (type-at tr (tree/kid tr (tree/kid tr at c) 0) r)]
+                (when (= (.tag ft) PART) (let [f (told-of r (.of ft) name member)] (when (base/there? f) (set! found f))))))
+            found)))))
+(defn told-of [(r (ptr Reads)) (type u64) (name String) (member i64)] (-> (ptr base/Part))
+  (let [p (base/find-id (.b r) type)]
+    (if (or (not (base/there? p)) (= (.made-by p) 0)) (base/no-part)
+        (let [src (base/find-id (.b r) (.made-by p)) tr (.tree src) plain (base/made-id (.id src) name)]
+          (note! r plain FORM)
+          (if (base/there? (base/made (.b r) (.id src) name)) (base/find-id (.b r) plain)
+              (block :found
+                (for [i (range 0 (tree/size tr))]
+                  (let [n (tree/node tr i)]
+                    (when (and (k/member? (.kind n)) (if (>= member 0) (= (.uid n) member) (= (.name n) name)))
+                      (let [role (format (malloc-allocator) "{}" (.uid n)) f (base/made (.b r) (.id src) role)]
+                        (note! r (base/made-id (.id src) role) FORM)
+                        (when (and (base/there? f) (= (base/root-kind f) k/FUNCTION)) (return-from :found f))))))
+                (base/no-part)))))))
+
+;;; Which leaves of a value of type `t` are of type `of`: all of them, or those of the one field
+;;; that is. False if there is no such field, or more than one.
+(defn held-leaves! [(r (ptr Reads)) (t Type) (of u64) (out (ptr (ArrayList i64)))] (-> bool)
+  (cond
+    (!= (.tag t) PART) false
+    (= (.of t) of) (do (for [l (range 0 (leaf-count r t))] (push! out l)) true)
+    :else
+      (let [at (fields-of r t) tr (.tree (base/find-id (.b r) (.of t))) (mut n) 0]
+        (for [c (range 0 (if (= at tree/NONE) 0 (tree/kid-count tr at)))]
+          (let [f (tree/kid tr at c) ft (type-at tr (tree/kid tr f 0) r)]
+            (when (and (= (.tag ft) PART) (= (.of ft) of))
+              (set! n (+ n 1))
+              (when (= n 1) (field-leaves! r t (.uid (tree/node tr f)) out) 0))))
+        (when (> n 1) (clear! out))
+        (= n 1))))
+
+;;; Whether every leaf of a shape is a number: such shapes can be added up.
+(defn all-numbers? [(r (ptr Reads)) (t Type)] (-> bool)
+  (and (= (.tag t) PART)
+       (let [(mut l) (ArrayList::new [i64] (malloc-allocator))]
+         (flat! r t (mut l))
+         (let [yes (and (> (len l) 0) (all? (fn [x] (= x F32)) l))] (free! (mut l)) yes))))
+
+;;; Whether a type has itself inside it, which would be without end.
+(defn endless? [(r (ptr Reads)) (id u64) (of u64) (deep i64)] (-> bool)
+  (let [p (base/find-id (.b r) of)]
+    (and (base/there? p)
+      (or (> deep 24)
+        (let [tr (.tree p)]
+          (block :found
+            (for [i (range 0 (tree/size tr))]
+              (when (= (tree/kind-of tr i) k/FIELD)
+                (let [ft (type-at tr (tree/kid tr i 0) r)]
+                  (when (= (.tag ft) PART)
+                    (note! r (.of ft) FORM)
+                    (when (or (= (.of ft) id) (endless? r id (.of ft) (+ deep 1))) (return-from :found true))))))
+            false))))))

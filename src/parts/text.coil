@@ -1,0 +1,380 @@
+;;; Trees as text: how a part is saved, and how one is written by hand.
+;;;
+;;; Both come from the table of kinds. Everything has the plain form
+;;; `(kind atom child…)`, and a few things have a shorter one:
+;;;
+;;;   12   1.5   "text"   yes   no   any   ?        numbers, text and leaves
+;;;   name                                          a reference
+;;;   (+ a b)                                       an operator
+;;;   (can-see g p)                                 a call: a head that is nothing else
+;;;   (. g at)                                      a field
+;;;   (Guard :at p :sight 90.0)                     a new value, by fields
+;;;
+;;; A group that a kind must have and that is empty (a machine's events, a move's guard) is
+;;; left out, and put back when read. A member's number follows its name, `at#3`.
+(module parts.text)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format format!])
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree)
+
+;;; What is wrong with a text, and where: bytes from its beginning.
+(defstruct Fault [(at i64) (says String)])
+
+(defstruct Reader [(text String) (at i64) (t (ptr tree/Tree)) (fault (Option Fault))
+  (template bool)])       ; within what a kind means
+
+;;; ---- reading ----------------------------------------------------------------------------
+
+(defn blank? [(c u8)] (-> bool) (or (= c #\space) (= c #\newline) (= c #\tab) (= c (: 13 u8))))
+(defn ends-word? [(c u8)] (-> bool) (or (blank? c) (= c #\() (= c #\)) (= c #\") (= c #\;)))
+
+(defn skip! [(r (ptr Reader))] (-> void)
+  (let [s (.text r)]
+    (loop
+      (while (and (< (.at r) (len s)) (blank? (get s (.at r)))) (set! (.at r) (+ (.at r) 1)))
+      (if (and (< (.at r) (len s)) (= (get s (.at r)) #\;))
+          (while (and (< (.at r) (len s)) (!= (get s (.at r)) #\newline)) (set! (.at r) (+ (.at r) 1)))
+          (break)))))
+
+;;; What comes next, 0 at the end.
+(defn peek! [(r (ptr Reader))] (-> u8)
+  (skip! r)
+  (if (< (.at r) (len (.text r))) (get (.text r) (.at r)) (: 0 u8)))
+
+(defn fail! [(r (ptr Reader)) (says String)] (-> i64)
+  (when (none? (.fault r)) (set! (.fault r) (Some (Fault :at (.at r) :says says))))
+  (set! (.at r) (len (.text r)))
+  tree/NONE)
+(defn failed? [(r (ptr Reader))] (-> bool) (not (none? (.fault r))))
+(defn none? [(f (Option Fault))] (-> bool) (match f (None [] true) (Some [_] false)))
+
+(defn word! [(r (ptr Reader))] (-> String)
+  (skip! r)
+  (let [from (.at r) s (.text r)]
+    (while (and (< (.at r) (len s)) (not (ends-word? (get s (.at r))))) (set! (.at r) (+ (.at r) 1)))
+    (sub s from (.at r))))
+
+;;; The word after `(`, without going past it; "" if it is no word.
+(defn head [(r (ptr Reader))] (-> String)
+  (let [was (.at r)]
+    (skip! r)
+    (set! (.at r) (+ (.at r) 1))
+    (let [w (word! r)] (set! (.at r) was) w)))
+
+(defn quoted! [(r (ptr Reader))] (-> String)
+  (skip! r)
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) s (.text r)]
+    (set! (.at r) (+ (.at r) 1))
+    (while (and (< (.at r) (len s)) (!= (get s (.at r)) #\"))
+      (if (and (= (get s (.at r)) #\\) (< (+ (.at r) 1) (len s)))
+          (do (push! (mut b) (let [c (get s (+ (.at r) 1))] (if (= c #\n) #\newline c)))
+              (set! (.at r) (+ (.at r) 2)))
+          (do (push! (mut b) (get s (.at r))) (set! (.at r) (+ (.at r) 1)))))
+    (if (< (.at r) (len s)) (set! (.at r) (+ (.at r) 1)) (do (fail! r "text without its closing quote") (do)))
+    (finish! (mut b))))
+
+(defn copy [(s String)] (-> String) (String::copy (malloc-allocator) (cast (slice u8) s)))
+
+;;; The number after a member's name, `at#3`: 3; -1 if there is none.
+(defn member-number [(w String)] (-> i64)
+  (match (find w "#") (Some [i] (match (parse-int (sub w (+ i 1) (len w))) (Some [n] n) (None [] -1))) (None [] -1)))
+(defn member-name [(w String)] (-> String)
+  (match (find w "#") (Some [i] (sub w 0 i)) (None [] w)))
+
+(defn digit? [(c u8)] (-> bool) (and (>= c #\0) (<= c #\9)))
+(defn number-word? [(w String)] (-> bool)
+  (and (> (len w) 0)
+       (or (digit? (get w 0)) (and (= (get w 0) #\-) (> (len w) 1) (digit? (get w 1))))))
+
+;;; A decimal number: digits, perhaps a point and more, perhaps an exponent.
+(defn decimal [(w String)] (-> (Option f64))
+  (let [(mut i) 0 (mut x) 0.0 (mut scale) 1.0 (mut minus) false (mut any) false (mut power) 0]
+    (when (and (< i (len w)) (= (get w i) #\-)) (set! minus true) (set! i 1))
+    (while (and (< i (len w)) (digit? (get w i)))
+      (set! x (+ (* x 10.0) (cast f64 (- (get w i) #\0)))) (set! any true) (set! i (+ i 1)))
+    (when (and (< i (len w)) (= (get w i) #\.))
+      (set! i (+ i 1))
+      (while (and (< i (len w)) (digit? (get w i)))
+        (set! x (+ (* x 10.0) (cast f64 (- (get w i) #\0)))) (set! scale (* scale 10.0)) (set! any true) (set! i (+ i 1))))
+    (when (and (< i (len w)) (or (= (get w i) #\e) (= (get w i) #\E)))
+      (match (parse-int (sub w (+ i 1) (len w)))
+        (Some [e] (do (set! power e) (set! i (len w))))
+        (None [] (set! any false))))
+    (let [y (/ x scale)
+          (mut z) (if minus (- y) y)]
+      (while (> power 0) (set! z (* z 10.0)) (set! power (- power 1)))
+      (while (< power 0) (set! z (/ z 10.0)) (set! power (+ power 1)))
+      (if (and any (= i (len w))) (Some z) (None)))))
+
+(defn named! [(r (ptr Reader)) (kind i64) (w String)] (-> tree/Node)
+  (let [(mut n) (tree/blank kind)] (set! (.name n) (copy w)) n))
+
+;;; One thing, in a slot that takes `slot`.
+(defn read! [(r (ptr Reader)) (slot String)] (-> i64)
+  (let [c (peek! r) t (.t r)]
+    (cond (failed? r) tree/NONE
+          (= c (: 0 u8)) (fail! r "the text ends where something should be")
+          (= c #\)) (fail! r "a `)` where something should be")
+          (= c #\") (let [n (named! r k/TEXT "")] (let [(mut m) n] (set! (.name m) (quoted! r)) (tree/add! t m [])))
+          (= c #\() (list! r slot)
+          :else (atom! r (word! r)))))
+
+(defn atom! [(r (ptr Reader)) (w String)] (-> i64)
+  (let [t (.t r)]
+    (cond (= w "yes") (tree/leaf! t k/YES)
+          (= w "no") (tree/leaf! t k/NO)
+          (= w "any") (tree/leaf! t k/ANY)
+          (= w "?") (tree/leaf! t k/HOLE)
+          (number-word? w) (number! r w)
+          :else (tree/add! t (named! r k/REF w) []))))
+
+(defn number! [(r (ptr Reader)) (w String)] (-> i64)
+  (if (or (contains? w ".") (contains? w "e"))
+      (match (decimal w)
+        (Some [x] (let [(mut n) (tree/blank k/NUM)] (set! (.num n) x) (tree/add! (.t r) n [])))
+        (None [] (fail! r "this is no number")))
+      (match (parse-int w)
+        (Some [x] (let [(mut n) (tree/blank k/INT)] (set! (.whole n) x) (tree/add! (.t r) n [])))
+        (None [] (fail! r "this is no whole number")))))
+
+(defn close! [(r (ptr Reader))] (-> void)
+  (if (= (peek! r) #\)) (set! (.at r) (+ (.at r) 1)) (do (fail! r "a `)` should be here") (do))))
+
+(defn list! [(r (ptr Reader)) (slot String)] (-> i64)
+  (skip! r)
+  (set! (.at r) (+ (.at r) 1))
+  (let [t (.t r)
+        w (word! r)
+        ; the words of templates are names like others everywhere else
+        kind (let [k (k/kind-named w)] (if (and (>= k 0) (k/template? k) (not (.template r))) -1 k))
+        op (ops/op-named w)
+        (mut kids) (ArrayList::new [i64] (malloc-allocator))]
+    (defer (free! (mut kids)))
+    (cond
+      (= (len w) 0) (fail! r "a `(` must be followed by a word")
+      (= w ".")
+        (let [e (read! r "e") (mut n) (named! r k/GET (word! r))]
+          (close! r)
+          (if (failed? r) tree/NONE (tree/add! t n [e])))
+      (>= op 0)
+        (let [(mut n) (tree/blank k/OP)]
+          (set! (.whole n) op)
+          (rest! r "e" (mut kids))
+          ; `(+ a b c)` is a + b + c, which is (a + b) + c wherever it is written
+          (if (and (not (failed? r)) (and (> (len kids) 2) (ops/chains? op)))
+              (let [(mut x) (get kids 0)]
+                (for [j (range 1 (len kids))] (set! x (tree/add! t n [x (get kids j)])))
+                x)
+              (if (failed? r) tree/NONE (tree/add! t n (slice kids)))))
+      (and (>= kind 0) (!= kind k/CALL) (!= kind k/MAKE) (!= kind k/REF) (!= kind k/OP)) (if (and (!= kind k/MEANS) (!= kind k/CHECKS)) (plain! r kind (mut kids))
+        (do (let [was (.template r)] (set! (.template r) true) (let [x (plain! r kind (mut kids))] (set! (.template r) was) x))))
+      :else
+        (let [make (or (= (peek! r) #\:) (= kind k/MAKE) (contains? w "."))
+              name (if (or (= kind k/MAKE) (= kind k/CALL)) (word! r) w)
+              (mut n) (named! r (if make k/MAKE k/CALL) name)]
+          (if make (gives! r (mut kids)) (rest! r "e" (mut kids)))
+          (if (failed? r) tree/NONE (tree/add! t n (slice kids)))))))
+
+;;; Everything up to the closing `)`, and it.
+(defn rest! [(r (ptr Reader)) (slot String) (kids (ptr (ArrayList i64)))] (-> void)
+  (while (and (not (failed? r)) (!= (peek! r) #\)))
+    (push! kids (read! r slot)))
+  (unless (failed? r) (close! r)))
+
+;;; `:field value` as often as it comes, and the closing `)`.
+(defn gives! [(r (ptr Reader)) (kids (ptr (ArrayList i64)))] (-> void)
+  (while (and (not (failed? r)) (!= (peek! r) #\)))
+    (if (= (peek! r) #\:)
+        (let [w (word! r)
+              n (named! r k/GIVE (sub w 1 (len w)))
+              e (read! r "e")]
+          (unless (failed? r) (push! kids (tree/add! (.t r) n [e]))))
+        (if (or (and (.template r) (accepts? r "give")) (= (peek! r) #\?)) (push! kids (read! r "e"))
+            (do (fail! r "a field, `:name`, should be here") (do)))))
+  (unless (failed? r) (close! r)))
+
+(defn plain! [(r (ptr Reader)) (kind i64) (kids (ptr (ArrayList i64)))] (-> i64)
+  (let [(mut n) (tree/blank kind) what (k/kind kind) t (.t r)]
+    (case (.atom what)
+      #\- 0
+      #\t (cond (= (peek! r) #\") (do (set! (.name n) (quoted! r)) 0) (= (word! r) "?") (do (set! (.whole n) tree/UNSAID) 0) :else (fail! r "text should be here"))
+      #\n (match (decimal (word! r)) (Some [x] (do (set! (.num n) x) 0)) (None [] (fail! r "a number should be here")))
+      #\w (let [w (word! r)] (match (parse-int w) (Some [x] (do (set! (.whole n) x) 0)) (None [] (if (= w "?") (do (set! (.whole n) tree/UNSAID) 0) (fail! r "a whole number should be here")))))
+      (if (or (= (peek! r) #\() (= (peek! r) #\)))
+          (fail! r "a name should be here")
+          (let [w (word! r)]
+            (set! (.name n) (copy (if (k/binder? kind) (member-name w) w)))
+            (when (k/binder? kind) (set! (.uid n) (member-number w)))
+            0)))
+    (if (= (k/slot-at kind 0) "k:give")
+        (gives! r kids)
+        (do
+          (for [s (split (.slots what) " ")]
+            (when (and (> (len s) 0) (not (failed? r))) (slot! r s kids)))
+          (unless (failed? r) (close! r))))
+    (if (failed? r) tree/NONE (tree/add! t n (slice kids)))))
+
+;;; What fills one written slot, `e`, `s*`, `k:guard`, `e?`.
+(defn slot! [(r (ptr Reader)) (written String) (kids (ptr (ArrayList i64)))] (-> void)
+  (let [last (get written (- (len written) 1))
+        what (if (or (= last #\*) (= last #\?)) (sub written 0 (- (len written) 1)) written)
+        wanted (if (starts-with? what "k:") (sub what 2 (len what)) "")]
+    (cond
+      (= last #\*) (while (and (not (failed? r)) (!= (peek! r) #\)) (or (= (len wanted) 0) (= wanted "any") (accepts? r wanted)))
+                     (push! kids (read! r what)))
+      (= last #\?) (when (!= (peek! r) #\)) (push! kids (read! r what)))
+      (= (len wanted) 0) (push! kids (read! r what))
+      ; a hole, where there must be one of several kinds
+      (or (accepts? r wanted) (and (= (peek! r) #\?) (< (k/kind-named wanted) 0))) (push! kids (read! r what))
+      (k/can-be-empty? (k/kind-named wanted)) (push! kids (empty! r (k/kind-named wanted)))
+      :else (do (fail! r (format (malloc-allocator) "a `({} …)` should be here" wanted)) (do)))))
+
+;;; Whether what comes next is of the kind named; a member of a table of kinds goes by its name.
+(defn accepts? [(r (ptr Reader)) (wanted String)] (-> bool)
+  (and (= (peek! r) #\()
+       (let [h (head r)]
+         (or (= h wanted) (let [k (k/kind-named h)] (and (>= k 0) (or (k/stands-for? k wanted) (and (.template r) (k/template? k)))))))))
+
+(defn empty! [(r (ptr Reader)) (kind i64)] (-> i64)
+  (let [(mut kids) (ArrayList::new [i64] (malloc-allocator))]
+    (for [s (split (.slots (k/kind kind)) " ")]
+      (when (and (> (len s) 0) (starts-with? s "k:") (!= (get s (- (len s) 1)) #\*))
+        (push! (mut kids) (empty! r (k/kind-named (sub s 2 (len s)))))))
+    (let [n (tree/add! (.t r) (tree/blank kind) (slice kids))]
+      (free! (mut kids))
+      n)))
+
+;;; One tree from text, its names not looked up yet.
+(defn tree-from [(text String)] (-> (Result (ptr tree/Tree) Fault)) (tree-of text false))
+;;; The same for what is, or is not, within a template: only there do its words mean something.
+(defn tree-of [(text String) (template bool)] (-> (Result (ptr tree/Tree) Fault))
+  (let [t (tree/new-tree)
+        (mut r) (Reader :text text :at 0 :t t :fault (None) :template template)
+        root (read! (mut r) "s")]
+    (unless (failed? (mut r)) (when (!= (peek! (mut r)) (: 0 u8)) (do (fail! (mut r) "there is something after the end") (do))))
+    (match (.fault r)
+      (Some [f] (do (tree/free-tree! t) (Err f)))
+      (None [] (do (set! (.root t) root) (tree/resolve-here! t) (Ok t))))))
+
+;;; ---- writing ----------------------------------------------------------------------------
+
+;;; Writes node `i`, starting at column `in`. Something too long for a line has each child on
+;;; one of its own.
+(defn write! [(b (ptr StringBuilder)) (t (ptr tree/Tree)) (i i64) (in i64)] (-> void)
+  (let [n (tree/node t i) kind (.kind n)]
+    (case kind
+      k/NUM (write-number! b (.num n))
+      k/INT (format! b "{}" (.whole n))
+      k/TEXT (write-text! b (.name n))
+      k/REF (push-str! b (.name n))
+      k/YES (push-str! b "yes")
+      k/NO (push-str! b "no")
+      k/ANY (push-str! b "any")
+      k/HOLE (push-str! b "?")
+      k/GET (do (push-str! b "(. ") (write! b t (tree/kid t i 0) (+ in 3)) (format! b " {})" (.name n)))
+      (do
+        (push! b #\()
+        (let [from (len (as-str b))]
+          (case kind
+            k/OP (push-str! b (.name (ops/op (.whole n))))
+            k/CALL (if (means-more? (.name n)) (format! b "call {}" (.name n)) (push-str! b (.name n)))
+            k/MAKE (if (or (= (.kids n) 0) (or (!= (tree/kind-of t (tree/kid t i 0)) k/GIVE) (means-more? (.name n)))) (format! b "make {}" (.name n)) (push-str! b (.name n)))
+            (do
+              (push-str! b (k/kind-name kind))
+              (case (.atom (k/kind kind))
+                #\- 0
+                #\t (do (push! b #\space) (if (tree/unsaid? n) (push! b #\?) (write-text! b (.name n))) 0)
+                #\w (do (if (tree/unsaid? n) (push-str! b " ?") (format! b " {}" (.whole n))) 0)
+                #\n (do (push! b #\space) (write-number! b (.num n)) 0)
+                (do (push! b #\space) (push-str! b (.name n))
+                    (when (and (k/binder? kind) (< (.uid n) tree/MEMBERS)) (format! b "#{}" (.uid n)))
+                    0))))
+          (let [wide (> (width t i) (- 92 in))]
+            (for [c (range 0 (.kids n))]
+              (let [x (tree/kid t i c)]
+                (unless (left-out? t x)
+                  (if (and wide (own-line? kind c))
+                      (do (push! b #\newline) (for [_ (range 0 (+ in 2))] (push! b #\space)))
+                      (push! b #\space))
+                  (if (= (tree/kind-of t x) k/GIVE)
+                      (let [g (tree/node t x)]
+                        (format! b ":{} " (.name g))
+                        (write! b t (tree/kid t x 0) (+ in 4)))
+                      (write! b t x (+ in 2))))))))
+        (push! b #\))
+        0))
+    (do)))
+
+;;; Whether a word means something else than a name after a `(`.
+(defn means-more? [(w String)] (-> bool) (or (>= (k/kind-named w) 0) (or (>= (ops/op-named w) 0) (or (contains? w ".") (number-word? w)))))
+;;; Whether a word can be the name of something.
+;; what a name can have in it: a file is called after it, and it is typed among operators
+(defn name-character? [(c u8)] (-> bool)
+  (or (and (>= c #\a) (<= c #\z)) (or (and (>= c #\A) (<= c #\Z)) (or (digit? c) (or (= c #\-) (or (= c #\_) (>= c 128)))))))
+(const LONGEST-NAME 100)
+(defn name? [(w String)] (-> bool)
+  (and (> (len w) 0) (<= (len w) LONGEST-NAME)
+       (not (or (= w "yes") (= w "no") (= w "any") (digit? (get w 0)) (= (get w 0) #\-)))
+       (block :all (for [c (bytes w)] (unless (name-character? c) (return-from :all false))) true)))
+
+;;; The first child of some stays beside the head even when the rest do not.
+(defn own-line? [(kind i64) (c i64)] (-> bool)
+  (case kind k/OP (> c 0) k/IF (> c 0) k/WHILE (> c 0) k/LET false k/VAR false k/ALIAS false k/PIPE (> c 0) k/CASE false k/WITH (> c 0) true))
+
+;;; A group with nothing in it, which reading puts back.
+(defn left-out? [(t (ptr tree/Tree)) (i i64)] (-> bool)
+  (and (k/can-be-empty? (tree/kind-of t i))
+       (let [p (tree/parent t i)
+             s (k/slot-at (tree/kind-of t p) (tree/place-in-parent t i))]
+         (and (starts-with? s "k:") (= (k/kind-named (sub s 2 (len s))) (tree/kind-of t i))
+              (not (starred? (tree/kind-of t p) (tree/place-in-parent t i)))))
+       (block :empty
+         (for [c (range 0 (tree/kid-count t i))]
+           (unless (left-out? t (tree/kid t i c)) (return-from :empty false)))
+         true)))
+
+;;; Whether child `i` of a node of this kind is one of any number.
+(defn starred? [(kind i64) (i i64)] (-> bool)
+  (let [(mut at) 0]
+    (block :found
+      (for [s (split (.slots (k/kind kind)) " ")]
+        (when (> (len s) 0)
+          (when (or (= at i) (= (get s (- (len s) 1)) #\*)) (return-from :found (= (get s (- (len s) 1)) #\*)))
+          (set! at (+ at 1))))
+      false)))
+
+;;; About how wide it is on one line.
+(defn width [(t (ptr tree/Tree)) (i i64)] (-> i64)
+  (let [n (tree/node t i)
+        (mut w) (+ 3 (if (= (.kind n) k/OP) (len (.name (ops/op (.whole n))))
+                         (if (or (= (.kind n) k/REF) (= (.kind n) k/CALL) (= (.kind n) k/MAKE)) (len (.name n))
+                             (+ (len (k/kind-name (.kind n))) (len (.name n))))))]
+    (for [c (range 0 (.kids n))] (set! w (+ w (width t (tree/kid t i c)))))
+    w))
+
+(defn write-number! [(b (ptr StringBuilder)) (x f64)] (-> void)
+  (let [from (len (as-str b))]
+    (format! b "{:?}" x)
+    (let [w (sub (as-str b) from (len (as-str b)))]
+      (unless (or (contains? w ".") (contains? w "e")) (push-str! b ".0")))))
+
+;;; The same for a reader: no more digits than say something.
+(defn write-short! [(b (ptr StringBuilder)) (x f64)] (-> void)
+  (if (= x (floor-of x)) (format! b "{:.0}" x) (format! b "{:.3}" x)))
+(defn floor-of [(x f64)] (-> f64) (if (< (if (< x 0.0) (- x) x) 1.0e15) (cast f64 (cast i64 x)) x))
+
+(defn write-text! [(b (ptr StringBuilder)) (s String)] (-> void)
+  (push! b #\")
+  (for [c (bytes s)]
+    (cond (= c #\newline) (push-str! b "\\n")
+          (or (= c #\") (= c #\\)) (do (push! b #\\) (push! b c))
+          :else (push! b c)))
+  (push! b #\"))
+
+(defn to-text [(t (ptr tree/Tree)) (i i64)] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator))]
+    (write! (mut b) t i 0)
+    (finish! (mut b))))

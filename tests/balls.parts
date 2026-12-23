@@ -1,0 +1,11 @@
+(part level (region forever))
+(part ball (shape (field at#1 point) (field way#2 point) (field size#3 number 8.0)))
+(part balls (collection ball level (stored rows) (rows (ball :at (at 100.0 80.0) :way (at 90.0 60.0)) (ball :at (at 300.0 200.0) :way (at -50.0 80.0) :size 14.0))))
+(part bounce (function (params (param x number) (param way number) (param most number)) number
+  (table (when (< x 0.0) (> x most)) (case (cells yes any) (abs way)) (case (cells no yes) (- 0.0 (abs way))) (case (cells no no) way))))
+(part play (function (params) nothing
+  (pipe (from b balls)
+    (each (set (. b at) (+ (. b at) (* (. b way) passed)))
+          (set (. b way) (at (bounce (. (. b at) x) (. (. b way) x) 640.0) (bounce (. (. b at) y) (. (. b way) y) 400.0)))
+          (draw-disc (. b at) (. b size) (rgb 0.9 0.6 0.2))))))
+(part hits-wall (test (expect (bounce -1.0 -5.0 10.0) 5.0)))

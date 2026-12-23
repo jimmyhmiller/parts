@@ -1,0 +1,34 @@
+;;; The library that comes with the language: the parts in library/base.parts.
+(module parts.library)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.cc" :as cc)
+(import "coil.string" :use [format StringBuilder])
+(import "parts.base" :as base)
+
+(extern _NSGetExecutablePath :cc (cc/NativeCc::C) [(ptr u8) (ptr u32)] (-> i32))
+
+;;; The project's folder, found from where the program is: it is built into build/.
+(defn home-folder [] (-> String)
+  (let [(mut buffer) (zeroed (array u8 2048)) (mut n) (: 2048 u32) at (cast (ptr u8) (mut buffer))]
+    (when (!= (_NSGetExecutablePath at (mut n)) 0) (panic "the program's path is too long"))
+    (let [(mut end) 0 (mut slashes) 0]
+      (while (!= (load (index at end)) 0) (set! end (+ end 1)))
+      (block :found
+        (while (> end 0)
+          (set! end (- end 1))
+          (when (= (load (index at end)) #\/)
+            (set! slashes (+ slashes 1))
+            (when (= slashes 2) (return-from :found 0))))
+        0)
+      (let [(mut b) (StringBuilder::new (malloc-allocator))]
+        (for [i (range 0 end)] (push! (mut b) (load (index at i))))
+        (finish! (mut b))))))
+
+(defn load! [(b (ptr base/Base))] (-> void)
+  (let [path (format (malloc-allocator) "{}/src/library/base.parts" (home-folder))]
+    (match (base/read-file path)
+      (None [] (panic "the language's library is not at {}" path))
+      (Some [s]
+        (match (base/read-parts! b s true)
+          (Ok [_] (do))
+          (Err [f] (panic "the language's library, at byte {}: {}" (.at f) (.says f))))))))

@@ -1,0 +1,4 @@
+build/
+*.o
+/spikes/*/spike
+/spikes/*/loops

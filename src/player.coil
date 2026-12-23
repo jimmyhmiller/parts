@@ -1,0 +1,164 @@
+;;; What plays an exported program: its memory, its window and what the player does. It is linked
+;;; to the program, which says of itself what is in `parts_table` (parts.packed).
+;;;
+;;;   GAME                        in a window
+;;;   GAME frames N               only N frames, and how long they took and what there was then
+;;;   GAME shot FILE.png [N]      a picture after N frames
+(module player)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.args" :as args)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.primitive" :as p)
+(import "coil.string" :as str)
+(import "coil.time" :as time)
+(import "coil.var" :use [var-static])
+(import "vl.platform.app" :as app :use [App Event Frame])
+(import "vl.platform.display" :as d :use [Scene])
+(import "parts.inputs" :as inputs :use [Input Cells])
+(import "parts.packed" :as packed :use [Stored Reader])
+(import "parts.times" :as times)
+(import "parts.world" :as world :use [Home])
+(import "ui.box" :as box :use [Texts])
+(import "ui.picture" :as picture)
+
+; it is data; only its address is taken
+(extern parts_table :cc (cc/NativeCc::C) [] (-> void))
+(defn table [] (-> (ptr i64)) (p/cast (ptr i64) (fnptr-of parts_table)))
+
+(defstruct Begin [(does i64) (begun (ptr u8))])
+(defstruct Stop [(why i64) (part i64) (node i64) (at i64) (size i64)])
+(defstruct Game
+  [(play i64) (frame i64)
+   (begins (ArrayList Begin))
+   (words (ptr u8)) (stops (ArrayList Stop))
+   (all (ArrayList Stored))
+   (cells Cells) (drawing (ptr Home))
+   (t (ptr Texts)) (ready bool)
+   (held i64) (pressed i64) (x f32) (y f32)
+   (size f32) (left f32) (top f32)      ; how the picture lies in the window
+   (then f64)])
+
+(def the-game (var-static i64 0))
+
+(defn call! [(does i64)] (-> void) (let [f (cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) does))] (f)))
+
+(defn stored [(all (ptr (ArrayList Stored))) (id u64)] (-> (ptr Home))
+  (block :found
+    (for [s all] (when (= (.part s) id) (return-from :found (.home s))))
+    (panic "the program has no part {:x}, which every program has" id)))
+
+;;; Has the program's memory be there, and in it its texts and what everything begins with.
+(defn open! [] (-> (ptr Game))
+  (let [(mut r) (Reader :at (table)) heap (malloc-allocator) (mut begins) (ArrayList::new [Begin] heap) (mut stops) (ArrayList::new [Stop] heap) (mut all) (ArrayList::new [Stored] heap)]
+    (when (!= (cast u64 (packed/take! (mut r))) packed/MAGIC) (panic "this program and its player are not of one version"))
+    (let [memory (world/map! false true) texts (packed/take! (mut r)) size (packed/take! (mut r)) words (packed/take! (mut r)) play (packed/take! (mut r)) frame (packed/take! (mut r))]
+      (libc/memcpy (cast (ptr i8) (+ memory world/TEXTS)) (cast (ptr i8) texts) size)
+      (for [_ (range 0 (packed/take! (mut r)))]
+        (let [does (packed/take! (mut r)) begun (packed/take! (mut r))] (push! (mut begins) (Begin :does does :begun (cast (ptr u8) begun)))))
+      (for [_ (range 0 (packed/take! (mut r)))]
+        (let [why (packed/take! (mut r)) part (packed/take! (mut r)) node (packed/take! (mut r)) at (packed/take! (mut r)) n (packed/take! (mut r))]
+          (push! (mut stops) (Stop :why why :part part :node node :at at :size n))))
+      (for [_ (range 0 (packed/take! (mut r)))]
+        (let [h (alloc/box! heap Home (zeroed Home)) part (packed/take-home! (mut r) h)] (push! (mut all) (Stored :part part :home h))))
+      (let [cells (Cells :now (stored (mut all) inputs/NOW) :passed (stored (mut all) inputs/PASSED) :held (stored (mut all) inputs/HELD)
+                         :pressed (stored (mut all) inputs/PRESSED) :pointer (stored (mut all) inputs/POINTER))
+            g (alloc/box! heap Game (Game :play play :frame frame :begins begins :words (cast (ptr u8) words) :stops stops :all all :cells cells :drawing (stored (mut all) inputs/DRAWING)
+                :t (cast (ptr Texts) 0) :ready false :held 0 :pressed 0 :x (: 0.0 f32) :y (: 0.0 f32) :size (: 1.0 f32) :left (: 0.0 f32) :top (: 0.0 f32) :then 0.0))]
+        (set the-game (cast i64 g))
+        ; one can have another's first value made
+        (for [b (.begins g)] (when (= (load (.begun b)) (: 0 u8)) (call! (.does b))))
+        g))))
+
+;;; ---- what compiled code calls ----------------------------------------------------------
+
+(defn stopped :cc (cc/NativeCc::C) [(why i64) (part i64) (node i64)] (-> void)
+  (let [g (cast (ptr Game) (get the-game))]
+    (when (!= (cast i64 g) 0)
+      (for [s (.stops g)]
+        (when (and (= (.why s) why) (and (= (.part s) part) (= (.node s) node)))
+          (println "stopped: {}" (cast String (slice::new (index (.words g) (.at s)) (.size s))))
+          (libc/_exit 3))))
+    (println "stopped: {}" (world/stop-text why))
+    (libc/_exit 3)))
+(defn emptied :cc (cc/NativeCc::C) [(header (ptr i64)) (generations (ptr u32))] (-> void) (world/empty! header generations))
+(export-c [stopped :as "parts_stopped"] [emptied :as "parts_emptied"])
+
+;;; ---- playing ---------------------------------------------------------------------------
+
+(defn frame! [(g (ptr Game)) (passed f64)] (-> void)
+  (let [now (+ (inputs/now (.cells g)) passed)]
+    (call! (.frame g))
+    (inputs/give! (.cells g) (Input :held (.held g) :pressed (.pressed g) :x (.x g) :y (.y g) :passed passed :now now))
+    (set! (.pressed g) 0)
+    (call! (.play g))))
+
+;;; The picture as large as the window lets it be, in its middle.
+(defn fit! [(g (ptr Game)) (f Frame)] (-> void)
+  (let [a (/ (.width f) picture/WIDE) b (/ (.height f) picture/HIGH) size (if (< a b) a b)]
+    (set! (.size g) size)
+    (set! (.left g) (/ (- (.width f) (* size picture/WIDE)) 2.0))
+    (set! (.top g) (/ (- (.height f) (* size picture/HIGH)) 2.0))))
+
+(defn press! [(g (ptr Game)) (bits i64)] (-> void)
+  (set! (.pressed g) (| (.pressed g) (& bits (^ (.held g) 63))))
+  (set! (.held g) (| (.held g) bits)))
+
+(defn point! [(g (ptr Game)) (x f32) (y f32)] (-> void)
+  (set! (.x g) (/ (- x (.left g)) (.size g)))
+  (set! (.y g) (/ (- y (.top g)) (.size g))))
+
+(impl App Game
+  (on-event! [(self (mut Game)) (event Event) (frame Frame)] (-> bool)
+    (let [g (cast (ptr Game) (mut self))]
+      (fit! g frame)
+      (match event
+        (KeyDown [code char typed mods] (press! g (| (inputs/key-bit code) (if (.shift mods) inputs/SHIFT 0))))
+        (KeyUp [code] (set! (.held g) (& (.held g) (^ (inputs/key-bit code) 63))))
+        (PointerDown [x y button clicks mods] (do (point! g x y) (press! g 16)))
+        (PointerUp [x y button mods] (do (point! g x y) (set! (.held g) (& (.held g) 47))))
+        (PointerMove [x y dragging mods] (point! g x y))
+        (_ (do)))
+      true))
+  (draw! [(self (mut Game)) (scene (mut Scene)) (frame Frame)] (-> bool)
+    (let [g (cast (ptr Game) (mut self)) s (cast (ptr Scene) (mut scene)) passed (if (= (.then g) 0.0) 0.0166666667 (- (.time frame) (.then g)))]
+      (unless (.ready g) (set! (.t g) (box/texts (.device frame) (.scale frame))) (set! (.ready g) true))
+      (set! (.then g) (.time frame))
+      (fit! g frame)
+      (frame! g (if (> passed 0.05) 0.05 passed))
+      (set! (.sharp (.t g)) (.size g))
+      (box/line! s 0.0 0.0 (.width frame) (.height frame) (box/color picture/GROUND))
+      (let [before (d/scene-push-transform! (mut s) (d/affine-multiply (d/affine-translate (.left g) (.top g)) (d/affine-scale (.size g) (.size g))))]
+        (picture/paint! (.t g) s (.drawing g) 0.0 0.0)
+        (d/scene-pop-transform! (mut s) before))
+      true)))
+
+(defn number-of [(i i64) (otherwise i64)] (-> i64) (if (< i (args/count)) (match (parse-int (args/nth i)) (Some [n] n) (None [] otherwise)) otherwise))
+
+(defn frames! [(g (ptr Game)) (n i64)] (-> i64)
+  (let [(mut took) (ArrayList::new [f64] (malloc-allocator))]
+    (for [_ (range 0 n)]
+      (let [t (time/Instant::now)]
+        (frame! g 0.016666667)
+        (push! (mut took) (/ (cast f64 (time/Duration::as-nanos (time/Instant::elapsed t))) 1000.0))))
+    (times/say! (mut took))
+    (println "state {:016x}" (packed/digest (field g all)))
+    0))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [g (open!) (mut game) (load g) what (if (> (args/count) 1) (args/nth 1) "")]
+    (cond
+      (= what "frames") (frames! g (number-of 2 60))
+      (= what "shot")
+        (let [(mut l) (ArrayList::new [Event] (malloc-allocator)) file (str/to-cstr (malloc-allocator) (if (> (args/count) 2) (args/nth 2) "shot.png"))]
+          (for [_ (range 0 (number-of 3 60))] (push! (mut l) (KeyUp :code -1)))
+          (if (app/snapshot! (mut game) (slice l) (* 1.5 picture/WIDE) (* 1.5 picture/HIGH) file) 0 (do (println "the picture could not be written") 1)))
+      :else (app/run (mut game) (str/to-cstr (malloc-allocator) (title)) (* 1.5 picture/WIDE) (* 1.5 picture/HIGH)))))
+
+;;; What the file is called.
+(defn title [] (-> String)
+  (let [s (args/nth 0) (mut from) 0]
+    (for [i (range 0 (len s))] (when (= (get s i) #\/) (set! from (+ i 1))))
+    (sub s from (len s))))

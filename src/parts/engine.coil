@@ -1,0 +1,671 @@
+;;; Keeps everything that is made from the codebase as if it had just been made from all of
+;;; it, doing only what an edit asks for.
+;;;
+;;; Whatever is made (the check of a part, the code of a function) notes what it read: which
+;;; side of which part, and what that said. A side is a number (`say`). When a part is
+;;; edited, its sides are asked again, and only what read one that now says something else
+;;; is made again; if that changes what its own part says, so it goes on.
+;;;
+;;; A test's outcome is good for as long as the functions it entered are the same.
+(module parts.engine)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [format])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-rounds" :as cir-rounds)
+(import "native-backend.jit.code" :as code)
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree)
+(import "parts.means" :as means)
+(import "parts.base" :as base :use [Base Part])
+(import "parts.types" :as ty)
+(import "parts.check" :as check :use [Check])
+(import "parts.world" :as world)
+(import "parts.emit" :as emit)
+(import "parts.run" :as run)
+(import "parts.state" :as state)
+
+(const SIDES 8)
+
+;;; One compiled function.
+(defstruct Unit
+  [(slot i64) (how i64)
+   (hasty bool)                  ; it is to be made better when there is time
+   (lent bool)                   ; its slot has the plain code of the same function; it has none itself
+   (good bool)                   ; made from what everything says now
+   (reads (ArrayList ty/Read))
+   (called (ArrayList i64))      ; the slots it calls through
+   (key u64)                     ; what it was made from, apart from where things are in memory
+   (piece world/Piece)
+   (watch i64)])                 ; where what it sees goes; 0 if it is not watched
+
+;;; What became of a test.
+(defstruct Outcome
+  [(known bool)                  ; there is one
+   (why i64) (part u64) (node i64)
+   (signal i64)                  ; what crashed it; -1 if it took too long
+   (leaves (ArrayList i64))      ; of an expectation that did not hold: what there was, and what should be
+   (entered (ArrayList i64))     ; the slots of the functions it entered
+   (keys (ArrayList u64))        ; and what those were made from
+   (runs i64)])
+
+(defstruct Side [(part u64) (side i64)])
+(derive Eq Hash Side)
+
+;;; Room for what each node of a part came to when it last ran.
+(defstruct Room [(at i64) (nodes i64)])
+
+;;; Something that was in one place in memory and is now laid out anew.
+(defstruct Moved [(part u64) (old (ptr world/Home))])
+
+(defstruct Engine
+  [(b (ptr Base))
+   (w (ptr world/World))
+   (q (ptr run/Processes))
+   (maker (ptr code/Maker))
+   (sides (HashMap Side u64))
+   (users (HashMap u64 (ptr (ArrayList i64))))  ; who read a part: a part's place * 2, a unit's * 2 + 1
+   (units (ArrayList (ptr Unit)))               ; by slot * 2 + how
+   (names (HashMap u64 i64))                    ; how many parts have a name, by its digest
+   (todo (ArrayList i64))                       ; parts to be looked at again, by their place
+   (unchecked (ArrayList i64))
+   (spoilt (ArrayList i64))                     ; units to be made again
+   (old-checks (ArrayList (ptr Check))) ; replaced since `settle!` began
+   (moved (ArrayList Moved))
+   (outcomes (HashMap u64 (ptr Outcome)))
+   (rooms (HashMap u64 Room))                  ; of each part that is watched, where what it sees goes
+   (emitting i64) (coding i64) (values i64)    ; nanoseconds of this thread, in all, and values of CIR
+   (checked i64) (compiled i64) (ran i64)])     ; how much has been done, for who wants to know
+
+(extern clock_gettime_nsec_np :cc (cc/NativeCc::C) [i32] (-> u64))
+;;; Nanoseconds this thread has worked, which other programs do not add to.
+(defn worked [] (-> i64) (cast i64 (clock_gettime_nsec_np 16)))
+(defn engine-of [(b (ptr Base))] (-> (ptr Engine)) (cast (ptr Engine) (.engine b)))
+
+;;; An engine for a codebase. The nursery is forked here: to be done while the process is small.
+(defn engine [(b (ptr Base))] (-> (ptr Engine))
+  (let [w (world/new-world) q (run/processes w)
+        e (alloc/box! (malloc-allocator) Engine
+            (Engine :b b :w w :q q :maker (code/maker) :sides (HashMap::new [Side u64] (malloc-allocator))
+                    :users (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :units (ArrayList::new [(ptr Unit)] (malloc-allocator))
+                    :names (HashMap::new [u64 i64] (malloc-allocator)) :todo (ArrayList::new [i64] (malloc-allocator))
+                    :unchecked (ArrayList::new [i64] (malloc-allocator)) :spoilt (ArrayList::new [i64] (malloc-allocator))
+                    :old-checks (ArrayList::new [(ptr Check)] (malloc-allocator)) :moved (ArrayList::new [Moved] (malloc-allocator)) :outcomes (HashMap::new [u64 (ptr Outcome)] (malloc-allocator))
+                    :rooms (HashMap::new [u64 Room] (malloc-allocator)) :emitting 0 :coding 0 :values 0 :checked 0 :compiled 0 :ran 0))]
+    (set! (.engine b) (cast (ptr i8) e))
+    e))
+
+;;; ---- what a side of a part says ------------------------------------------------------------
+
+(defn say :cc (cc/NativeCc::C) [(b (ptr Base)) (part u64) (side i64)] (-> u64)
+  (let [e (engine-of b) key (Side :part part :side side)]
+    (match (get (.sides e) key)
+      (Some [x] x)
+      (None []
+        (let [(mut settled) true x (saying e part side (mut settled))]
+          (when settled (set! (field e sides) key x))
+          x)))))
+
+(defn saying [(e (ptr Engine)) (part u64) (side i64) (settled (ptr bool))] (-> u64)
+  (if (= side ty/NAME) (match (get (.names e) part) (Some [n] (cast u64 n)) (None [] 0))
+    (let [p (base/find-id (.b e) part)]
+      (if (or (not (base/there? p)) (.gone p)) 0
+        (let [t (.tree p) root (base/root p) kind (base/root-kind p) h (tree/mix 11 (cast u64 kind))]
+          (case side
+            ty/FORM
+              (cond (or (= kind k/CELL) (= kind k/COLLECTION))
+                      (tree/mix (tree/mix h (tree/digest t (tree/kid t root 0))) (tree/mix (tree/digest t (tree/kid t root 1)) (if (= kind k/CELL) 0 (tree/digest t (tree/kid t root 2)))))
+                    (= kind k/REGION) (tree/digest t root)
+                    (= kind k/FUNCTION) h
+                    :else (with-check (tree/mix h (tree/digest t root)) (check! e p settled)))
+            ty/SIGN
+              (let [c (check! e p settled)]
+                (cond (.busy c) (sign-busy p)
+                      (= kind k/FUNCTION)
+                        (let [params (tree/kid t root 0) (mut x) (tree/mix (tree/digest t params) (tree/digest t (tree/kid t root 1)))]
+                          (for [i (range 0 check/MOST-CHANGED)] (set! x (tree/mix x (get (.changes c) i))))
+                          (tree/mix x (if (= (emit/unsaid p) tree/NONE) 0 1)))
+                      :else h))
+            ty/BODY (with-check (tree/mix h (tree/digest t root)) (check! e p settled))
+            ty/ADDRESS (address! e p)
+            ty/MEMBERS (members e part)
+            (panic "a part has no side {}" side)))))))
+
+;;; What a signature says to those that call it, by way of others, from within itself: what it
+;;; takes and gives, and that it may change all that it can. Whoever was told this can go on
+;;; with it, whatever else is found out later, since it holds in any case.
+(defn sign-busy [(p (ptr Part))] (-> u64)
+  (let [t (.tree p) root (base/root p)]
+    (if (< (tree/kid-count t root) 2) (cast u64 (base/root-kind p))
+        (tree/mix (tree/mix 77 (tree/digest t (tree/kid t root 0))) (tree/digest t (tree/kid t root 1))))))
+;;; Whether what was read is still so.
+(defn holds? [(e (ptr Engine)) (r ty/Read)] (-> bool)
+  (or (= (.says r) (say (.b e) (.part r) (.side r)))
+      (and (= (.side r) ty/SIGN) (let [p (base/find-id (.b e) (.part r))] (and (base/there? p) (and (not (.gone p)) (= (.says r) (sign-busy p))))))))
+
+;;; What a tree says, with what its check found out about others.
+(defn with-check [(h0 u64) (c (ptr Check))] (-> u64)
+  (let [(mut h) h0] (for [r (.all (.reads c))] (set! h (tree/mix h (tree/mix (.part r) (tree/mix (cast u64 (.side r)) (.says r)))))) h))
+
+(defn check-of [(p (ptr Part))] (-> (ptr Check)) (cast (ptr Check) (.check p)))
+(defn no-check [] (-> (ptr Check)) (cast (ptr Check) 0))
+
+;;; The check of a part, made if there is none that is good.
+(defn check! [(e (ptr Engine)) (p (ptr Part)) (settled (ptr bool))] (-> (ptr Check))
+  (let [old (check-of p)]
+    (if (and (!= old (no-check)) (= (.version old) (.version p)) (not (.stale old)))
+        (do (when (.busy old) (store! settled false)) old)
+        (let [c (check/new-check p (.b e) (fnptr-of say))]
+          (set! (.check p) (cast (ptr i8) c))
+          (check/check-part! (.b e) p c)
+          ; somebody may still be going through what it read
+          (when (!= old (no-check)) (push! (field e old-checks) old))
+          (set! (.checked e) (+ (.checked e) 1))
+          (use! e (mut (.all (.reads c))) (* 2 (place-of e (.id p))))
+          c))))
+
+(defn place-of [(e (ptr Engine)) (id u64)] (-> i64)
+  (match (get (.by-id (.b e)) id) (Some [i] i) (None [] (panic "a part is not in the codebase"))))
+
+;;; Notes that `who` depends on what it read.
+(defn use! [(e (ptr Engine)) (reads (ptr (ArrayList ty/Read))) (who i64)] (-> void)
+  (for [r reads]
+    (let [list (match (get (.users e) (.part r)) (Some [l] l)
+                 (None [] (let [l (alloc/box! (malloc-allocator) (ArrayList i64) (ArrayList::new [i64] (malloc-allocator)))] (set! (field e users) (.part r) l) l)))]
+      (block :once
+        (for [x list] (when (= x who) (return-from :once 0)))
+        (push! list who)
+        0)))
+  (do))
+
+;;; Where a cell or a collection is, laying it out if it has no place or another form.
+(defn address! [(e (ptr Engine)) (p (ptr Part))] (-> u64)
+  (let [(mut l) (ArrayList::new [i64] (malloc-allocator)) (mut r) (ty/reads (.b e) (fnptr-of say))
+        form (state/schema (mut r) (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 0) (mut r)))
+        shape (tree/mix (world/shape-of (mut r) p (mut l)) (state/schema-digest form)) old (world/home-of p)]
+    (if (and (!= old (world/no-home)) (= (.shape old) shape)) (state/free-schema! form)
+        (let [h (world/lay-out! (.w e) p shape (mut l))]
+          (when (!= old (world/no-home)) (push! (field e moved) (Moved :part (.id p) :old old)))
+          (set! (.schema h) (cast (ptr i8) form))
+          (set! (.home p) (cast (ptr i8) h))))
+    (free! (mut l)) (free! (mut (.all r)))
+    (tree/mix (cast u64 (.begun (world/home-of p))) shape)))
+
+(defn members [(e (ptr Engine)) (region u64)] (-> u64)
+  (let [(mut h) (: 5 u64) (mut r) (ty/reads (.b e) (fnptr-of say))]
+    (for [p (.parts (.b e))] (when (emit/in-region? (mut r) p region) (set! h (tree/mix h (.id p)))))
+    (free! (mut (.all r)))
+    h))
+
+;;; ---- edits ---------------------------------------------------------------------------------
+
+(defn count-name! [(e (ptr Engine)) (name String) (by i64)] (-> void)
+  (let [h (tree/mix-text 1 name) n (match (get (.names e) h) (Some [n] n) (None [] 0))]
+    (set! (field e names) h (+ n by))
+    (forget-side! e h ty/NAME)))
+
+;;; Has everything that read this side look again whether it still says what it said.
+(defn forget-side! [(e (ptr Engine)) (part u64) (side i64)] (-> void)
+  (remove! (field e sides) (Side :part part :side side))
+  (match (get (.users e) part)
+    (None [] (do))
+    (Some [l] (visit! e l part side))))
+
+;;; Goes through who read a part. Whoever read something it does not say any more is made
+;;; again; whoever has no use for it any more is let go of.
+(defn visit! [(e (ptr Engine)) (l (ptr (ArrayList i64))) (part u64) (side i64)] (-> void)
+  (let [(mut i) 0]
+    (while (< i (len l))
+      (let [who (get l i) (mut reads-it) false (mut wrong) false
+            unit (if (= (& who 1) 1) (get (.units e) (/ who 2)) (no-unit))
+            c (if (= (& who 1) 0) (check-of (get (.parts (.b e)) (/ who 2))) (no-check))
+            reads (if (= (& who 1) 1) (if (= unit (no-unit)) (cast (ptr (ArrayList ty/Read)) 0) (field unit reads))
+                      (if (= c (no-check)) (cast (ptr (ArrayList ty/Read)) 0) (field (field c reads) all)))]
+        (when (!= reads (cast (ptr (ArrayList ty/Read)) 0))
+          (block :looked
+            (for [n (range 0 (len reads))]
+              (let [r (get reads n)]
+                (when (= (.part r) part)
+                  (set! reads-it true)
+                  (when (and (= (.side r) side) (not (holds? e r))) (set! wrong true) (return-from :looked 0)))))
+            0))
+        (when wrong
+          (if (= (& who 1) 1)
+              (when (.good unit) (set! (.good unit) false) (push! (field e spoilt) (/ who 2)))
+              (when (and (= c (check-of (get (.parts (.b e)) (/ who 2)))) (and (not (.stale c)) (not (.busy c))))
+                (set! (.stale c) true)
+                (when (= side ty/NAME) (base/link! (.b e) (get (.parts (.b e)) (/ who 2))))
+                (push! (field e todo) (/ who 2)))))
+        (if reads-it (set! i (+ i 1))
+            (do (store! (elem l i) (get l (- (len l) 1))) (pop! l) (do))))))
+  (do))
+(defn no-unit [] (-> (ptr Unit)) (cast (ptr Unit) 0))
+
+;;; A part says something new: it was edited, or what it is checked against was.
+(defn again! [(e (ptr Engine)) (p (ptr Part))] (-> void)
+  (for [side (range 0 SIDES)] (when (!= side ty/NAME) (remove! (field e sides) (Side :part (.id p) :side side)) 0))
+  (push! (field e unchecked) (place-of e (.id p)))
+  (match (get (.users e) (.id p))
+    (None [] (do))
+    (Some [l] (for [side (range 0 SIDES)] (when (and (!= side ty/NAME) (!= side ty/MEMBERS)) (visit! e l (.id p) side))))))
+
+(defn held? [(p (ptr Part))] (-> bool)
+  (let [kind (base/root-kind p)] (or (= kind k/CELL) (or (= kind k/COLLECTION) (= kind k/REGION)))))
+
+;;; Works out all that follows from the edits so far: what is to be checked is checked, and
+;;; what is to be compiled again is known.
+(defn settle! [(e (ptr Engine))] (-> void)
+  (let [(mut rounds) 0 (mut regions) false]
+    ; names first: whoever is checked reads what others are made of, and they may still be to come
+    (for [i (.todo e)] (base/link! (.b e) (get (.parts (.b e)) i)))
+    ; what a part means can itself be of a kind
+    (let [(mut j) 0] (while (< j (len (.todo e))) (mean! e (get (.parts (.b e)) (get (.todo e) j))) (set! j (+ j 1))))
+    (while (> (len (.todo e)) 0)
+      (let [i (get (.todo e) (- (len (.todo e)) 1)) q (get (.parts (.b e)) i)]
+        (pop! (field e todo))
+        (set! rounds (+ rounds 1))
+        (when (> rounds (+ 10000 (* 200 (len (.parts (.b e)))))) (panic "the consequences of an edit do not come to an end (at {})" (.name q)))
+        (when (held? q) (set! regions true))
+        (again! e q)
+        (when (and regions (= (len (.todo e)) 0))
+          (set! regions false)
+          (for [r (.parts (.b e))] (when (= (base/root-kind r) k/REGION) (forget-side! e (.id r) ty/MEMBERS))))))
+    (while (> (len (.unchecked e)) 0)
+      (let [q (get (.parts (.b e)) (get (.unchecked e) (- (len (.unchecked e)) 1))) (mut settled) true]
+        (pop! (field e unchecked))
+        (unless (.gone q) (check! e q (mut settled)) 0)))
+    (for [c (.old-checks e)] (check/free-check! c))
+    (clear! (field e old-checks))))
+
+;;; Has what a part means be there as it is now, if it is of a kind that somebody defined; and
+;;; if it is such a kind, what all parts of that kind mean.
+(defn mean! [(e (ptr Engine)) (p (ptr Part))] (-> void)
+  (let [kind (base/root-kind p) owner (k/owner-of kind)]
+    (cond
+      (= kind k/KIND)
+        (do
+          (unless (.gone p) (base/define-forms! (.b e) (.id p) (.tree p) (field p faults)) (fit! e) 0)
+          (for [i (range 0 (len (.parts (.b e))))]
+            (let [q (get (.parts (.b e)) i)] (when (= (k/owner-of (base/root-kind q)) (.id p)) (base/link! (.b e) q) (mean-of! e p q)))))
+      (!= owner 0) (let [d (base/find-id (.b e) owner)] (base/link! (.b e) d) (mean-of! e d p))
+      :else (do))))
+
+;;; Has every part be in the forms that there are now.
+(defn fit! [(e (ptr Engine))] (-> void)
+  (for [i (range 0 (len (.parts (.b e))))]
+    (let [q (get (.parts (.b e)) i)]
+      (when (and (not (.gone q)) (tree/outdated? (.tree q)))
+        (match (tree/fitted (.tree q))
+          (Some [t] (replace! e q t))
+          (None [] (panic "{} is not in the forms there are, though that was looked at" (.name q))))))))
+
+(defn mean-of! [(e (ptr Engine)) (kind (ptr Part)) (p (ptr Part))] (-> void)
+  (let [(mut l) (ArrayList::new [means/Meant] (malloc-allocator)) b (.b e)]
+    (base/resolve-forms! (.tree p))
+    (clear! (field p faults))
+    (unless (or (.gone p) (.gone kind))
+      (if (> (deep b p) 8) (do (base/fault! (field p faults) (.uid (tree/node (.tree p) (base/root p))) "what it means is of a kind, and so on without end" false) (do))
+          (let [(mut bad) (ArrayList::new [means/Said] (malloc-allocator))]
+            (means/meaning! kind p (mut l) (mut bad))
+            (for [x bad]
+              (base/fault! (field p faults) (.uid (tree/node (.tree p) (base/root p)))
+                           (format (malloc-allocator) "what `{}` means cannot be made of this: {}" (.name kind) (.says x)) (.gap x)))
+            (free! (mut bad)))))
+    ; as long as something cannot be made, what was made last stays
+    (when (or (.gone p) (or (.gone kind) (= (len (.faults p)) 0)))
+    (for [m l]
+      (let [old (base/find-id b (base/made-id (.id p) (.role m)))]
+        (cond (not (base/there? old)) (touch! e (base/add-made! b p (.role m) (.tree m)))
+              (and (not (.gone old)) (means/same? (.tree old) (.tree m))) (tree/free-tree! (.tree m))
+              :else (do (set! (.gone old) false) (replace! e old (.tree m))))))
+    ; what it does not mean any more
+    (for [i (range 0 (len (.parts b)))]
+      (let [q (get (.parts b) i)]
+        (when (and (= (.made-by q) (.id p)) (and (not (.gone q)) (block :no (for [m l] (when (= (.role m) (.role q)) (return-from :no false))) true)))
+          (set-gone! e q true)))))
+    (free! (mut l))))
+;;; How many kinds have made what a part is.
+(defn deep [(b (ptr Base)) (p (ptr Part))] (-> i64) (let [(mut n) 0 (mut q) p] (while (!= (.made-by q) 0) (set! q (base/find-id b (.made-by q))) (set! n (+ n 1))) n))
+
+(defn touch! [(e (ptr Engine)) (p (ptr Part))] (-> void) (push! (field e todo) (place-of e (.id p))))
+
+;;; ---- what can be done to a codebase ---------------------------------------------------------
+
+;;; Tells the engine of parts that are new in the codebase from place `from` on.
+(defn arrived! [(e (ptr Engine)) (from i64)] (-> void)
+  (for [i (range from (len (.parts (.b e))))]
+    (let [p (get (.parts (.b e)) i)] (count-name! e (.name p) 1) (touch! e p))))
+
+(defn add-part! [(e (ptr Engine)) (name String) (t (ptr tree/Tree))] (-> (ptr Part))
+  (let [from (len (.parts (.b e))) p (base/add-part! (.b e) (base/new-id) name t false)]
+    (arrived! e from)
+    p))
+
+;;; Gives a part another tree. The old one is the caller's.
+(defn replace! [(e (ptr Engine)) (p (ptr Part)) (t (ptr tree/Tree))] (-> void)
+  (set! (.tree p) t)
+  (clear! (field p uses))      ; they were of the names in the tree that goes
+  (set! (.version p) (+ (.version p) 1))
+  (set! (.worked-on p) true)
+  (touch! e p))
+
+;;; Compiles again what calls functions that are not being edited any more, so that they can
+;;; be put in place of calls. For when there is nothing else to do.
+(defn rest! [(e (ptr Engine))] (-> void) (while (not (rest-some! e 1000000000)) 0))
+
+;;; What gives a cell or a collection its first value stays plain: such code sees to it that what
+;;; it reads has a value already.
+(defn first-value? [(e (ptr Engine)) (u (ptr Unit))] (-> bool)
+  (let [named (get (.named (.w e)) (.slot u))] (and (= (.which named) world/BEGIN) (!= (base/root-kind (base/find-id (.b e) (.part named))) k/REGION))))
+
+;;; The same for about so many nanoseconds; whether nothing is left to do.
+(defn rest-some! [(e (ptr Engine)) (most i64)] (-> bool)
+  (refresh! e)
+  (for [p (.parts (.b e))]
+    (when (.worked-on p)
+      (set! (.worked-on p) false)
+      (match (get (.users e) (.id p))
+        (None [] 0)
+        (Some [l] (do (for [who l]
+          (when (= (& who 1) 1)
+            (let [u (get (.units e) (/ who 2))]
+              (when (and (= (.how u) world/FAST) (block :calls (for [r (.reads u)] (when (and (= (.part r) (.id p)) (= (.side r) ty/SIGN)) (return-from :calls true))) false))
+                (set! (.hasty u) true))))) 0)))))
+  (let [start (worked) (mut i) 0]
+    (block :time
+      (while (< i (len (.units e)))
+        (let [u (get (.units e) i)]
+          (when (and (!= u (no-unit)) (and (.hasty u) (.good u)))
+            (set! (.hasty u) false)
+            (when (and (wanted? e u) (not (first-value? e u)))
+              (when (> (- (worked) start) most) (set! (.hasty u) true) (return-from :time false))
+              (let [made (compile! e (.slot u) world/FAST)]
+                (for [n (range 0 (len (.called made)))]
+                  (let [slot (get (.called made) n)]
+                    (ready! e slot world/FAST)
+                    ; one before this that is new, or was lent just now
+                    (when (and (< (* 2 slot) i) (.hasty (unit-at e slot world/FAST))) (set! i (- (* 2 slot) 1)))))))))
+        (set! i (+ i 1)))
+      true)))
+
+(defn rename! [(e (ptr Engine)) (p (ptr Part)) (name String)] (-> void)
+  (count-name! e (.name p) -1)
+  (base/name-it! (.b e) (place-of e (.id p)) name)
+  (set! (.named p) (+ (.named p) 1))
+  (count-name! e name 1))
+
+(defn set-gone! [(e (ptr Engine)) (p (ptr Part)) (gone bool)] (-> void)
+  (when (!= (.gone p) gone)
+    (set! (.gone p) gone)
+    (count-name! e (.name p) (if gone -1 1))
+    (when gone
+      (match (get (.slots (.w e)) (world/Slot :part (.id p) :which world/BEGIN)) (Some [_] (drop-home! e p)) (None [] (do))))
+    (touch! e p)))
+(defn drop-home! [(e (ptr Engine)) (p (ptr Part))] (-> void)
+  (when (!= (world/home-of p) (world/no-home)) (push! (field e moved) (Moved :part (.id p) :old (world/home-of p))) (set! (.home p) (cast (ptr i8) 0))))
+
+;;; ---- compiling --------------------------------------------------------------------------------
+
+(defn unit-at [(e (ptr Engine)) (slot i64) (how i64)] (-> (ptr Unit))
+  (let [i (+ (* 2 slot) how)] (if (< i (len (.units e))) (get (.units e) i) (no-unit))))
+
+(defn unit-for! [(e (ptr Engine)) (slot i64) (how i64)] (-> (ptr Unit))
+  (let [i (+ (* 2 slot) how)]
+    (while (<= (len (.units e)) i) (push! (field e units) (no-unit)))
+    (when (= (get (.units e) i) (no-unit))
+      (set! (field e units) i
+        (alloc/box! (malloc-allocator) Unit
+          (Unit :slot slot :how how :hasty false :lent false :good false :reads (ArrayList::new [ty/Read] (malloc-allocator)) :called (ArrayList::new [i64] (malloc-allocator))
+                :key 0 :piece (world/Piece :at 0 :size 0) :watch 0))))
+    (get (.units e) i)))
+
+(defn compile! [(e (ptr Engine)) (slot i64) (how i64)] (-> (ptr Unit))
+  (let [i (+ (* 2 slot) how)]
+    (let [u (unit-for! e slot how) named (get (.named (.w e)) slot) part (base/find-id (.b e) (.part named))
+          (mut f) (cir/Func::new) fp (p/cast (ptr cir/Func) (mut f)) (mut settled) true (mut r) (ty/reads (.b e) (fnptr-of say))
+          level (if (= how world/PLAIN) 0 2)]     ; what is only tested or watched is not worth optimizing
+      (check! e part (mut settled))
+      (set! (.watch u) (if (= how world/PLAIN) (room-for! e part) 0))
+      (ty/note! (mut r) (.id part) ty/BODY)
+      (when (and (= (.which named) world/BEGIN) (!= (base/root-kind part) k/REGION)) (ty/note! (mut r) (.id part) ty/ADDRESS))
+      (let [(mut m) (emitter e fp (cast (ptr ty/Reads) (mut r)) how (.watch u) (cast (ptr emit/Whole) 0))]
+        (when (= level 2) (set! (.rounds m) (code/tests! (.maker e) fp)))
+        (let [t0 (worked) _ (emit-it! (mut m) part (.which named)) _ (rounds! (mut m)) t1 (worked) _ (do (code/mapping! (.maker e) fp level) 0) made (code/compile! (.maker e) fp level)]
+          (set! (.emitting e) (+ (.emitting e) (- t1 t0)))
+          (set! (.coding e) (+ (.coding e) (- (worked) t1)))
+          (set! (.values e) (+ (.values e) (cast i64 (cir/value-count fp))))
+          (when (> (len (.reloc-at made)) 0) (panic "the code of {} asks for something it was not given" (.name part)))
+          (let [piece (world/put-code! (.w e) (slice (.code made)))]
+            (world/set-slot! (.w e) slot how (world/code-at (.w e) piece))
+            (world/drop-code! (.w e) (.piece u))
+            (set! (.piece u) piece)))
+        (cir/func-free! fp)
+        (free! (mut (.places m))) (free! (mut (.within m)))
+        (free! (field u reads)) (free! (field u called))
+        (set! (.reads u) (.all r))
+        (set! (.called u) (.called m)))
+      (set! (.good u) true)
+      (set! (.hasty u) false)
+      (set! (.lent u) false)
+      (when (= how world/PLAIN)
+        (let [f (unit-at e slot world/FAST)] (when (and (!= f (no-unit)) (.lent f)) (world/set-slot! (.w e) slot world/FAST (world/code-at (.w e) (.piece u))))))
+      (set! (.compiled e) (+ (.compiled e) 1))
+      (let [(mut key) (: 3 u64)]
+        (for [x (.reads u)] (when (!= (.side x) ty/ADDRESS) (set! key (tree/mix key (tree/mix (.part x) (tree/mix (cast u64 (.side x)) (.says x)))))))
+        (set! (.key u) key))
+      (use! e (field u reads) (+ 1 (* 2 i)))
+      u)))
+
+;;; Where what a part sees goes; 0 if it is not watched. A part that has grown gets more room.
+(defn room-for! [(e (ptr Engine)) (p (ptr Part))] (-> i64)
+  (match (get (.rooms e) (.id p))
+    (None [] 0)
+    (Some [r]
+      (if (and (!= (.at r) 0) (<= (tree/size (.tree p)) (.nodes r))) (.at r)
+          (let [n (* 2 (+ 16 (tree/size (.tree p)))) at (world/watch-room! (.w e) n)]
+            (set! (field e rooms) (.id p) (Room :at at :nodes n))
+            ; what was compiled for the room it had goes on in the new one
+            (for [u (.units e)] (when (and (!= u (no-unit)) (and (= (.how u) world/PLAIN) (= (.part (get (.named (.w e)) (.slot u))) (.id p)))) (when (!= (.watch u) at) (set! (.good u) false))))
+            at)))))
+
+;;; Has a part be watched from now on, or no more.
+(defn watch! [(e (ptr Engine)) (p (ptr Part)) (on bool)] (-> void)
+  (when (!= (watched? e p) on)
+    (if on (do (set! (field e rooms) (.id p) (Room :at 0 :nodes 0)) (do)) (do (remove! (field e rooms) (.id p)) (do)))
+    (for [i (range 0 (len (.units e)))]
+      (let [u (get (.units e) i)]
+        (when (and (!= u (no-unit)) (= (.how u) world/PLAIN))
+          (when (and (= (.part (get (.named (.w e)) (.slot u))) (.id p)) (and (.good u) (not (.gone p))))
+            (set! (.good u) false)
+            (compile! e (.slot u) world/PLAIN)))))
+    (do))
+  (do))
+(defn watched? [(e (ptr Engine)) (p (ptr Part))] (-> bool) (match (get (.rooms e) (.id p)) (Some [_] true) (None [] false)))
+
+;;; What makes a function's CIR.
+(defn emitter [(e (ptr Engine)) (f (ptr cir/Func)) (reads (ptr ty/Reads)) (how i64) (watch i64) (whole (ptr emit/Whole))] (-> emit/E)
+  (emit/E :f f :b (.b e) :w (.w e) :reads reads :how how :dead false :places (ArrayList::new [emit/Place] (malloc-allocator))
+          :within (ArrayList::new [u64] (malloc-allocator)) :spent 0 :watch watch
+          :stop (cast i64 (p/cast (ptr i8) (fnptr-of run/stopped))) :empty (cast i64 (p/cast (ptr i8) (fnptr-of run/emptied)))
+          :rounds (cast (ptr cir-rounds/Rounds) 0) :looping 0 :whole whole :called (ArrayList::new [i64] (malloc-allocator))))
+
+;;; Has what the loops of a finished function only read be read before them.
+(defn rounds! [(m (ptr emit/E))] (-> i64)
+  (when (!= (cast i64 (.rounds m)) 0) (cir-rounds/lower! (.rounds m)))
+  0)
+
+(defn emit-it! [(m (ptr emit/E)) (part (ptr Part)) (which i64)] (-> i64) (emit/emit! m part which) 0)
+
+;;; Has a function ready to run, with all it can call. To optimize one takes long, for others are
+;;; put in it; and whatever it was put in is wrong once it is edited. Plain code has only itself
+;;; in it. So what is to be fast is first lent the plain code, and `rest!` does better.
+(defn ready! [(e (ptr Engine)) (slot i64) (how i64)] (-> void)
+  (let [u (unit-at e slot how)]
+    (if (= how world/FAST)
+        (when (or (= u (no-unit)) (not (.good u)) (and (.lent u) (not (.good (unit-at e slot world/PLAIN))))) (lend! e slot))
+        (when (or (= u (no-unit)) (not (.good u)))
+          (let [made (compile! e slot how)] (for [n (range 0 (len (.called made)))] (ready! e (get (.called made) n) how)))))
+    (do)))
+
+(defn lend! [(e (ptr Engine)) (slot i64)] (-> void)
+  (ready! e slot world/PLAIN)
+  (let [i (+ (* 2 slot) world/FAST) u (unit-for! e slot world/FAST)]
+    (world/drop-code! (.w e) (.piece u))
+    (set! (.piece u) (world/Piece :at 0 :size 0))
+    (clear! (field u reads))                   ; what the plain code reads decides
+    (clear! (field u called))
+    (set! (.lent u) true)
+    (set! (.hasty u) true)
+    (set! (.good u) true)
+    (world/set-slot! (.w e) slot world/FAST (world/code-at (.w e) (.piece (unit-at e slot world/PLAIN))))
+    i)
+  (do))
+
+;;; Has whatever was compiled be what it should be now.
+(defn refresh! [(e (ptr Engine))] (-> void)
+  (settle! e)
+  (let [(mut todo) (ArrayList::new [i64] (malloc-allocator))]
+    (for [i (.spoilt e)] (push! (mut todo) i))
+    (clear! (field e spoilt))
+    (for [i todo]
+      (let [u (get (.units e) i)] (unless (or (.good u) (not (wanted? e u))) (ready! e (.slot u) (.how u)))))
+    (free! (mut todo))))
+(defn wanted? [(e (ptr Engine)) (u (ptr Unit))] (-> bool)
+  (let [named (get (.named (.w e)) (.slot u)) p (base/find-id (.b e) (.part named))] (and (not (.gone p)) (still? p (.which named)))))
+
+(defn still? [(p (ptr Part)) (which i64)] (-> bool)
+  (let [kind (base/root-kind p)]
+    (cond (= which world/MAIN) (or (= kind k/FUNCTION) (= kind k/TEST))
+          (= which world/BEGIN) (or (= kind k/CELL) (= kind k/COLLECTION) (= kind k/REGION))
+          (= which world/FRESH) (or (= kind k/CELL) (= kind k/COLLECTION))
+          :else (panic "a part has no function {}" which))))
+
+;;; ---- tests --------------------------------------------------------------------------------------
+
+(defn outcome-of [(e (ptr Engine)) (id u64)] (-> (ptr Outcome))
+  (match (get (.outcomes e) id) (Some [o] o)
+    (None [] (let [o (alloc/box! (malloc-allocator) Outcome (Outcome :known false :why 0 :part 0 :node 0 :signal 0 :leaves (ArrayList::new [i64] (malloc-allocator))
+                       :entered (ArrayList::new [i64] (malloc-allocator)) :keys (ArrayList::new [u64] (malloc-allocator)) :runs 0))]
+               (set! (field e outcomes) id o)
+               o))))
+
+(defn passed? [(o (ptr Outcome))] (-> bool) (and (.known o) (= (.why o) world/FINE) (= (.signal o) 0)))
+
+;;; Whether a test's outcome is what running it now would give.
+(defn good? [(e (ptr Engine)) (o (ptr Outcome))] (-> bool)
+  (and (.known o) (= (.signal o) 0) (> (len (.entered o)) 0)
+       (block :same
+         (for [i (range 0 (len (.entered o)))]
+           (let [u (unit-at e (get (.entered o) i) world/PLAIN)]
+             (when (or (= u (no-unit)) (not (.good u)) (!= (.key u) (get (.keys o) i))) (return-from :same false))))
+         true)))
+
+(const TEST-TIME 2000)      ; milliseconds a test may take
+(const TESTERS 8)
+
+;;; Runs the tests that have to be: of all of them, or of all whatever is known if `every`.
+;;; Gives how many ran.
+(defn run-tests! [(e (ptr Engine)) (every bool)] (-> i64)
+  (refresh! e)
+  (tests-as! e every world/PLAIN))
+
+;;; The same with every test, compiled to be fast, as a program is. Such code does not say
+;;; what it entered, so nothing is known from it for later: this is to check the compiler.
+(defn run-fast! [(e (ptr Engine))] (-> i64)
+  (refresh! e)
+  (tests-as! e true world/FAST))
+
+;;; The slots that give every cell and collection its first value.
+(defn begins! [(e (ptr Engine)) (out (ptr (ArrayList i64)))] (-> void)
+  (for [p (.parts (.b e))]
+    (when (and (not (.gone p)) (still? p world/FRESH))
+      (let [slot (world/slot! (.w e) (.id p) world/BEGIN)] (ready! e slot world/PLAIN) (push! out slot)))))
+
+(defn tests-as! [(e (ptr Engine)) (every bool) (how i64)] (-> i64)
+  (let [(mut due) (ArrayList::new [i64] (malloc-allocator))]
+    (for [p (.parts (.b e))]
+      (when (and (= (base/root-kind p) k/TEST) (not (.gone p)))
+        (let [slot (world/slot! (.w e) (.id p) world/MAIN)]
+          (ready! e slot how)
+          (when (or every (not (good? e (outcome-of e (.id p))))) (push! (mut due) slot)))))
+    (when (= how world/FAST) (rest! e))
+    (let [n (len due)]
+      (run-these! e (mut due) how)
+      (free! (mut due))
+      (set! (.ran e) (+ (.ran e) n))
+      n)))
+
+;;; Shares the tests out among a few processes and gathers what became of them.
+(defn run-these! [(e (ptr Engine)) (due (ptr (ArrayList i64))) (how i64)] (-> void)
+  (let [(mut begins) (ArrayList::new [i64] (malloc-allocator)) n (len due) each (if (< n 256) (if (< n 1) 1 n) (+ 1 (/ n TESTERS))) (mut boxes) 0]
+    (when (= how world/FAST) (begins! e (mut begins)))
+    (while (< (* boxes each) n)
+      (let [box (+ boxes 1) from (* boxes each) count (if (< (- n from) each) (- n from) each) r (run/results-of (.w e) box)]
+        (for [i (range 0 count)] (store! (index r (+ run/TEST-LIST i)) (get due (+ from i))))
+        (for [i (range 0 (len begins))] (store! (index r (+ run/BEGIN-LIST i)) (get begins i)))
+        (store! (run/box-word* (.w e) box run/BEGINS) (len begins))
+        (store! (run/box-word* (.w e) box run/TESTED) how)
+        (give! e box 0 count run/RECORDS)
+        (set! boxes (+ boxes 1))))
+    (for [i (range 0 boxes)] (gather! e (+ i 1) due (* i each)))
+    (free! (mut begins))))
+
+(defn give! [(e (ptr Engine)) (box i64) (from i64) (count i64) (records i64)] (-> void)
+  (store! (run/box-word* (.w e) box run/FROM) from)
+  (store! (run/box-word* (.w e) box run/COUNT) count)
+  (store! (run/box-word* (.w e) box run/HOW) records)
+  (store! (run/box-word* (.w e) box run/SLOT) (len (.named (.w e))))
+  (run/tell! (.q e) box run/TESTS))
+
+(defn gather! [(e (ptr Engine)) (box i64) (due (ptr (ArrayList i64))) (first i64)] (-> void)
+  (let [count (load (run/box-word* (.w e) box run/COUNT)) (mut done) 0]
+    (while (< done count)
+      (let [how (patient! e box)
+            reached (load (run/box-word* (.w e) box run/FROM))]
+        (take-records! e box due first done reached)
+        (set! done reached)
+        ; whoever died, but not of a stop, or took too long has one that is at fault
+        (when (and (< done count) (or (= how run/LATE) (and (= how run/DIED) (!= (run/ended-by (.q e) box) 0))))
+          (let [o (outcome-of e (.part (get (.named (.w e)) (get due (+ first done)))))]
+            (set! (.known o) true) (set! (.why o) world/FINE) (set! (.part o) (: 0 u64)) (set! (.node o) 0) (set! (.runs o) (+ (.runs o) 1))
+            (set! (.signal o) (if (= how run/LATE) -1 (run/ended-by (.q e) box)))
+            (clear! (field o entered)) (clear! (field o keys)) (clear! (field o leaves)))
+          (set! done (+ done 1)))
+        (when (< done count) (give! e box done count run/RECORDS))))))
+
+;;; Waits for a process that runs tests for as long as it gets on with them.
+(defn patient! [(e (ptr Engine)) (box i64)] (-> i64)
+  (block :over
+    (loop
+      (let [before (load (run/box-word* (.w e) box run/FROM)) r (run/wait! (.q e) box TEST-TIME)]
+        (when (!= r run/LATE) (return-from :over r))
+        (when (= before (run/load-again (run/box-word* (.w e) box run/FROM)))
+          (run/end! (.q e) box)
+          (return-from :over run/LATE))))))
+
+(defn take-records! [(e (ptr Engine)) (box i64) (due (ptr (ArrayList i64))) (first i64) (from i64) (to i64)] (-> void)
+  (let [r (run/results-of (.w e) box) (mut at) run/RECORDS]
+    (for [t (range from to)]
+      (let [o (outcome-of e (.part (get (.named (.w e)) (get due (+ first t))))) leaves (load (index r (+ at 3)))]
+        (set! (.known o) true) (set! (.signal o) 0) (set! (.runs o) (+ (.runs o) 1))
+        (set! (.why o) (load (index r at))) (set! (.part o) (cast u64 (load (index r (+ at 1))))) (set! (.node o) (load (index r (+ at 2))))
+        (clear! (field o leaves)) (clear! (field o entered)) (clear! (field o keys))
+        (set! at (+ at 4))
+        (for [_ (range 0 leaves)] (push! (field o leaves) (load (index r at))) (set! at (+ at 1)))
+        (let [n (load (index r at))]
+          (set! at (+ at 1))
+          (for [_ (range 0 n)]
+            (let [slot (load (index r at))]
+              (push! (field o entered) slot)
+              (let [u (unit-at e slot world/PLAIN)] (push! (field o keys) (if (= u (no-unit)) (: 0 u64) (.key u))))
+              (set! at (+ at 1)))))))))
+
+;;; Lets go of the processes and the memory of an engine. What it made of the parts goes with it.
+(defn close! [(e (ptr Engine))] (-> void)
+  (for [i (range 0 run/MAILBOXES)] (run/end! (.q e) i))
+  (run/close! (.q e))
+  (run/munmap (cast (ptr i8) (.at (.w e))) (cast u64 world/SIZE))
+  (code/free-maker! (.maker e)))

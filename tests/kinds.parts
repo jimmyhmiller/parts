@@ -1,0 +1,29 @@
+; A kind that is defined here, parts of that kind, and what uses them.
+
+; a number that depends on another, by points with straight lines between them
+(part Curve (kind
+  (holds
+    (form curve :slots "k:point-of*" :looks "0*" :new "(curve)" :is "part" :says "a number that depends on another, by points")
+    (form point-of :slots "e e" :looks "at 0 : 1" :new "(point-of ? ?)" :typed "at" :place "l" :says "a point of a curve"))
+  (means
+    (gives call
+      (function (params (param x number)) number
+        (do
+          (var before 0.0) (var was 0.0) (var gives 0.0) (var some no) (var done no)
+          (for-each point-of 0
+            (if (and (not done) (<= x (the 0)))
+              (do (set gives (if some (mix was (the 1) (/ (- x before) (- (the 0) before))) (the 1))) (set done yes)))
+            (set before (the 0)) (set was (the 1)) (set some yes))
+          (if done gives was)))))))
+
+(part hearing (curve (point-of 0.0 1.0) (point-of 10.0 0.8) (point-of 20.0 0.0)))
+(part flat (curve (point-of 5.0 3.0)))
+
+(part twice-heard (function (params (param x number)) number (* 2.0 (hearing x))))
+
+(part before-the-first (test (expect (hearing -4.0) 1.0)))
+(part on-a-point (test (expect (hearing 10.0) 0.8)))
+(part between-points (test (expect (hearing 5.0) 0.9)))
+(part after-the-last (test (expect (hearing 99.0) 0.0)))
+(part one-point (test (expect (flat -1.0) (flat 7.0))))
+(part by-way-of-a-function (test (expect (twice-heard 15.0) 0.8)))

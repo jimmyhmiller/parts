@@ -1,0 +1,625 @@
+;;; The codebase: every part there is, by identity.
+;;;
+;;; A part keeps its identity for good. Its name and its tree can be replaced; a tree that was
+;;; replaced is kept, which is what undo goes back to. On disk a codebase is a folder with a
+;;; file for each part:
+;;;
+;;;   (part can-see 8f3a21bc04d1e6f7
+;;;     (function …)
+;;;     (uses (Guard 1f…) (at 1f… 1)))
+;;;
+;;; `uses` says which part, and which member of it, each name in the tree is. Someone writing
+;;; a part by hand leaves it out, and the names are looked up.
+(module parts.base)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "coil.fs" :as fs)
+(import "coil.libc" :as libc)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree)
+(import "parts.text" :as text)
+(import "parts.looks" :as looks)
+(import "parts.ops" :as ops)
+
+(extern arc4random_buf :cc (cc/NativeCc::C) [(ptr i8) u64] (-> void))
+
+(defstruct Part
+  [(id u64)
+   (name String)
+   (tree (ptr tree/Tree))
+   (library bool)          ; comes with the language, and is not saved with the codebase
+   (saved String)          ; the file it was last written to
+   (gone bool)             ; taken out; kept for undo and for what still refers to it
+   (version i64)           ; goes up each time the tree is replaced
+   (named i64)             ; and each time the name is
+   (worked-on bool)        ; it is being edited, so nobody should have a copy of what is in it
+   (uses (ArrayList Use))  ; what was in the file, until the names are looked up
+   (check (ptr i8))        ; what the checker made of it (parts.check)
+   (made-by u64)           ; the part that this is some of the meaning of; 0 if somebody wrote it
+   (role String)           ; and what it is there
+   (faults (ArrayList Fault)) ; what is wrong with a kind, or with what one of a kind means
+   (home (ptr i8))])       ; where in memory it is, of a cell or a collection (parts.world)
+
+;;; What a name in a part's file is.
+(defstruct Use [(name String) (part u64) (member i64)])
+
+(defstruct Fault [(uid i64) (says String) (gap bool)])
+
+(defstruct Base
+  [(parts (ArrayList (ptr Part)))
+   (by-id (HashMap u64 i64))
+   (by-name (HashMap u64 (ptr (ArrayList i64))))   ; by a name's digest, those that have or had it
+   (under (ptr i8))       ; the codebase that what is read here will be put in, if there is one
+   (engine (ptr i8))      ; whose it is (parts.engine)
+   (folder String)])      ; "" for one that is only in memory
+
+(defn new-base [(folder String)] (-> (ptr Base))
+  (alloc/box! (malloc-allocator) Base
+    (Base :parts (ArrayList::new [(ptr Part)] (malloc-allocator)) :by-id (HashMap::new [u64 i64] (malloc-allocator)) :by-name (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :under (cast (ptr i8) 0) :engine (cast (ptr i8) 0) :folder folder)))
+
+(defn no-part [] (-> (ptr Part)) (cast (ptr Part) 0))
+(defn there? [(p (ptr Part))] (-> bool) (!= p (no-part)))
+
+(defn find-id [(b (ptr Base)) (id u64)] (-> (ptr Part))
+  (match (get (.by-id b) id) (Some [i] (get (.parts b) i)) (None [] (no-part))))
+
+;;; The part of this name; none if there is none, or several (one's own goes before the library's).
+(defn find-name [(b (ptr Base)) (name String)] (-> (ptr Part))
+  (let [(mut found) (no-part)]
+    (match (get (.by-name b) (tree/mix-text 1 name))
+      (None [] 0)
+      (Some [l] (do (for [i l]
+        (let [p (get (.parts b) i)]
+          (when (and (not (.gone p)) (= (.name p) name) (or (not (there? found)) (.library found))) (set! found p)))) 0)))
+    found))
+
+;;; Notes that the part at place `i` has this name from now on.
+(defn name-it! [(b (ptr Base)) (i i64) (name String)] (-> void)
+  (let [h (tree/mix-text 1 name) p (get (.parts b) i)
+        l (match (get (.by-name b) h) (Some [l] l)
+            (None [] (let [l (alloc/box! (malloc-allocator) (ArrayList i64) (ArrayList::new [i64] (malloc-allocator)))] (set! (field b by-name) h l) l)))]
+    (set! (.name p) (text/copy name))
+    (block :once (for [x l] (when (= x i) (return-from :once 0))) (push! l i) 0))
+  (do))
+
+;;; ---- what parts of a kind that somebody defined turn into ---------------------------------
+
+;;; The identity of what plays a role in the meaning of a part: always the same one.
+(defn made-id [(of u64) (role String)] (-> u64) (| (tree/mix-text (tree/mix 0x6d616465 of) role) (<< (: 1 u64) 63)))
+(defn made [(b (ptr Base)) (of u64) (role String)] (-> (ptr Part))
+  (let [p (find-id b (made-id of role))] (if (and (there? p) (.gone p)) (no-part) p)))
+;;; Part `p`, or what plays the role if it is one that has a meaning.
+(defn as [(b (ptr Base)) (p (ptr Part)) (role String)] (-> (ptr Part))
+  (if (or (not (there? p)) (k/built-in? (root-kind p))) p (made b (.id p) role)))
+
+;;; The choice that a part is, or that its kind has it be as a type; none if it is not one of
+;;; several things.
+(defn choice-of [(b (ptr Base)) (p (ptr Part))] (-> (ptr Part))
+  (let [q (as b p "type")] (if (and (there? q) (= (root-kind q) k/CHOICE)) q (no-part))))
+;;; The function that calling a part calls: itself, or what its kind has it mean; none if there is none.
+(defn called [(b (ptr Base)) (p (ptr Part))] (-> (ptr Part))
+  (let [q (as b p "call")] (if (and (there? q) (= (root-kind q) k/FUNCTION)) q (no-part))))
+;;; Whether a part can be used as a type.
+(defn type? [(b (ptr Base)) (p (ptr Part))] (-> bool)
+  (let [q (as b p "type")] (and (there? q) (or (= (root-kind q) k/SHAPE) (= (root-kind q) k/CHOICE)))))
+
+;;; Adds a part that is some of the meaning of another. It has no name that others could use.
+(defn add-made! [(b (ptr Base)) (of (ptr Part)) (role String) (t (ptr tree/Tree))] (-> (ptr Part))
+  (let [id (made-id (.id of) role)
+        p (alloc/box! (malloc-allocator) Part
+            (Part :id id :name (made-name of role) :tree t :library true :saved "" :gone false :version 1 :named 1 :worked-on false
+                  :uses (ArrayList::new [Use] (malloc-allocator)) :check (cast (ptr i8) 0) :made-by (.id of) :role (text/copy role) :faults (ArrayList::new [Fault] (malloc-allocator)) :home (cast (ptr i8) 0)))]
+    (set! (field b by-id) id (len (.parts b)))
+    (push! (field b parts) p)
+    p))
+(defn made-name [(of (ptr Part)) (role String)] (-> String)
+  (if (or (= role "type") (= role "call")) (text/copy (.name of)) (format (malloc-allocator) "{}: {}" (.name of) role)))
+
+(defn root-kind [(p (ptr Part))] (-> i64) (tree/kind-of (.tree p) (.root (.tree p))))
+(defn root [(p (ptr Part))] (-> i64) (.root (.tree p)))
+
+(defn new-id [] (-> u64)
+  (let [(mut id) (: 0 u64)]
+    (while (< id 4096) (arc4random_buf (cast (ptr i8) (mut id)) 8))
+    id))
+
+(defn add-part! [(b (ptr Base)) (id u64) (name String) (t (ptr tree/Tree)) (library bool)] (-> (ptr Part))
+  (let [p (alloc/box! (malloc-allocator) Part
+            (Part :id id :name (text/copy name) :tree t :library library :saved "" :gone false :version 1 :named 1 :worked-on false
+                  :uses (ArrayList::new [Use] (malloc-allocator)) :check (cast (ptr i8) 0) :made-by 0 :role "" :faults (ArrayList::new [Fault] (malloc-allocator)) :home (cast (ptr i8) 0)))]
+    (set! (field b by-id) id (len (.parts b)))
+    (push! (field b parts) p)
+    (name-it! b (- (len (.parts b)) 1) name)
+    p))
+
+;;; ---- the types the language has of its own ------------------------------------------------
+
+(const NUMBER (: 1 u64)) (const PRECISE (: 2 u64)) (const WHOLE (: 3 u64))
+(const YES-NO (: 4 u64)) (const WORDS (: 5 u64)) (const NOTHING (: 6 u64))
+
+(def BUILT-IN ["" "number" "precise" "whole" "yes-no" "text" "nothing"])
+(defn built-in [(name String)] (-> u64)
+  (block :found
+    (for [i (range 1 (len BUILT-IN))] (when (= (get BUILT-IN i) name) (return-from :found (cast u64 i))))
+    0))
+(defn name-of [(b (ptr Base)) (id u64)] (-> String)
+  (if (< id (cast u64 (len BUILT-IN))) (get BUILT-IN (cast i64 id))
+      (let [p (find-id b id)] (if (there? p) (.name p) "?"))))
+
+;;; ---- names --------------------------------------------------------------------------------
+
+;;; The name of member `m` of a part: a field, a variant, a state, an event.
+(defn member-name [(p (ptr Part)) (m i64)] (-> String)
+  (let [i (tree/find-uid (.tree p) m)] (if (= i tree/NONE) "?" (.name (tree/node (.tree p) i)))))
+
+;;; What the file says the name at a node is; part 0 if it says nothing, or several things: a
+;;; field can be called as a function is, and fields of two shapes the same. Of which shape it
+;;; then is follows from the types, and `member-meant` says which member that is.
+(defn meant [(uses (ptr (ArrayList Use))) (n (ptr tree/Node))] (-> Use)
+  (let [part (or (= (.kind n) k/REF) (= (.kind n) k/CALL) (= (.kind n) k/MAKE) (= (.kind n) k/ITS))
+        (mut found) (Use :name "" :part 0 :member -1) (mut many) 0]
+    (for [u uses]
+      (when (and (= (.name u) (.name n)) (if part (or (< (.member u) 0) (= (.kind n) k/MAKE)) (>= (.member u) 0)))
+        (set! found u) (set! many (+ many 1))))
+    (if (> many 1) (Use :name "" :part 0 :member -1) found)))
+(defn member-meant [(uses (ptr (ArrayList Use))) (name String) (owner u64)] (-> i64)
+  (block :found (for [u uses] (when (and (= (.part u) owner) (and (>= (.member u) 0) (= (.name u) name))) (return-from :found (.member u)))) -1))
+
+;;; Has every name in the part's tree that is another part's find it: by the file's `uses`
+;;; first, then by name. Names of members are found when the part is checked, by type.
+(defn link! [(b (ptr Base)) (p (ptr Part))] (-> void) (link-tree! b (.tree p) (field p uses)))
+(defn link-tree! [(b (ptr Base)) (t (ptr tree/Tree)) (uses (ptr (ArrayList Use)))] (-> void)
+  (do
+    (for [i (range 0 (tree/size t))]
+      (let [n (tree/live t i)]
+        (when (and (= (.atom (k/kind (.kind n))) #\r) (= (.part n) 0) (< (.member n) 0))
+          (block :done
+            (let [u (meant uses n)] (when (!= (.part u) 0) (set! (.part n) (.part u)) (set! (.member n) (.member u)) (return-from :done 0)))
+            (when (or (= (.kind n) k/REF) (= (.kind n) k/CALL) (= (.kind n) k/MAKE) (= (.kind n) k/ITS))
+              (let [type (built-in (.name n)) other (find-name b (.name n))]
+                (cond (> type 0) (set! (.part n) type)
+                      (there? other) (set! (.part n) (.id other)))
+                ; `(point)` is a new point, all of it as the shape says
+                (when (and (= (.kind n) k/CALL) (there? other) (= (root-kind other) k/SHAPE) (or (= (.kids n) 0))) (set! (.kind n) k/MAKE))))
+            0)))))
+  (do))
+
+;;; Has every name in a part that its form says is of something else in the part find that.
+(defn resolve-forms! [(t (ptr tree/Tree))] (-> void)
+  (for [i (range 0 (tree/size t))]
+    (let [n (tree/live t i) to (k/refers (.kind n))]
+      (when (and (> (len to) 0) (= (.part n) 0) (or (< (.member n) 0) (= (tree/find-uid t (.member n)) tree/NONE)))
+        (block :found
+          (for [j (range 0 (tree/size t))]
+            (let [x (tree/node t j)] (when (and (= (.name x) (.name n)) (k/stands-for? (.kind x) to)) (set! (.member n) (.uid x)) (return-from :found 0))))
+          0))))
+  (do))
+
+;;; Writes into the tree what each thing it refers to is called now.
+(defn refresh-names! [(b (ptr Base)) (p (ptr Part))] (-> void)
+  (let [t (.tree p)]
+    (for [i (range 0 (tree/size t))]
+      (let [n (tree/live t i)]
+        (when (= (.atom (k/kind (.kind n))) #\r)
+          (cond
+            (and (= (.part n) 0) (>= (.member n) 0))
+              (let [d (tree/find-uid t (.member n))] (when (!= d tree/NONE) (set! (.name n) (.name (tree/node t d)))))
+            (and (> (.part n) 0) (< (.member n) 0)) (set! (.name n) (name-of b (.part n)))
+            (> (.part n) 0)
+              (let [o (find-id b (.part n))]
+                (when (there? o)
+                  (set! (.name n) (if (and (= (.kind n) k/MAKE) (!= (.member n) -1))
+                                      (format (malloc-allocator) "{}.{}" (.name o) (member-name o (.member n)))
+                                      (member-name o (.member n)))))))))))
+  (do))
+
+;;; ---- files --------------------------------------------------------------------------------
+
+(defn hex-digit [(c u8)] (-> i64)
+  (cond (and (>= c #\0) (<= c #\9)) (- (cast i64 c) 48) (and (>= c #\a) (<= c #\f)) (- (cast i64 c) 87) :else -1))
+(defn from-hex [(s String)] (-> u64)
+  (let [(mut x) (: 0 u64)]
+    (for [c (bytes s)] (let [d (hex-digit c)] (when (< d 0) (panic "a part's file has an identity that is no hexadecimal number: {}" s)) (set! x (| (<< x 4) (cast u64 d)))))
+    x))
+
+;;; A part's text, as it is in its file.
+(defn part-text [(b (ptr Base)) (p (ptr Part))] (-> String)
+  (refresh-names! b p)
+  (let [(mut out) (StringBuilder::new (malloc-allocator))
+        (mut said) (ArrayList::new [Use] (malloc-allocator))
+        t (.tree p)]
+    (format! (mut out) "(part {} {:016x}\n  " (.name p) (.id p))
+    (text/write! (mut out) t (.root t) 2)
+    (for [i (range 0 (tree/size t))]
+      (let [n (tree/node t i)]
+        (when (and (= (.atom (k/kind (.kind n))) #\r) (>= (.part n) (cast u64 (len BUILT-IN))))
+          (block :once
+            (for [u said] (when (and (= (.name u) (.name n)) (and (= (.part u) (.part n)) (= (.member u) (.member n)))) (return-from :once 0)))
+            (push! (mut said) (Use :name (.name n) :part (.part n) :member (.member n)))
+            0))))
+    (when (= (root-kind p) k/KIND) (write-standing! b p (mut out)))
+    (when (> (len said) 0)
+      (push-str! (mut out) "\n  (uses")
+      (for [u said]
+        (format! (mut out) "\n    ({} {:016x}" (.name u) (.part u))
+        (when (>= (.member u) 0) (format! (mut out) " {}" (.member u)))
+        (push-str! (mut out) ")"))
+      (push-str! (mut out) ")"))
+    (push-str! (mut out) ")\n")
+    (free! (mut said))
+    (finish! (mut out))))
+
+;;; Reads every `(part …)` in a text into the codebase. A part whose identity it has already
+;;; is replaced.
+(defn read-parts! [(b (ptr Base)) (s String) (library bool)] (-> (Result i64 text/Fault))
+  (let [(mut r) (text/Reader :text s :at 0 :t (cast (ptr tree/Tree) 0) :fault (None) :template false)
+        rp (cast (ptr text/Reader) (mut r))
+        (mut count) 0]
+    (while (and (not (text/failed? rp)) (!= (text/peek! rp) (: 0 u8)))
+      (if (!= (text/head rp) "part")
+          (do (text/fail! rp "a file holds parts, `(part name …)`") (do))
+          (do
+            (set! (.at r) (+ (.at r) 1))
+            (text/word! rp)
+            (set! (.t r) (tree/new-tree))
+            (let [name (text/word! rp)
+                  id (if (= (text/peek! rp) #\() (new-id) (from-hex (text/word! rp)))
+                  top (text/read! rp "s")]
+              (unless (text/failed? rp)
+                (set! (.root (.t r)) top)
+                (tree/number-members! (.t r))
+                (tree/resolve-here! (.t r))
+                (unless (k/part-kind? (tree/kind-of (.t r) top)) (text/fail! rp "this is no kind of part") 0)
+                (let [old (find-id b id)
+                      p (if (there? old) (do (set! (.tree old) (.t r)) (set! (.version old) (+ (.version old) 1)) old)
+                            (add-part! b id name (.t r) library))]
+                  ; what is read after it can be written in its forms
+                  (when (= (root-kind p) k/KIND)
+                    ; those that are not yet what the kind says are said after it
+                    (let [known (len (k/forms)) under (if (= (.under b) (cast (ptr i8) 0)) b (cast (ptr Base) (.under b))) mine (home-of-kind under p)]
+                      (when (and (= (text/peek! rp) #\() (= (text/head rp) "stands")) (read-standing! rp under mine))
+                      (if (!= under b) (do (define-forms! under mine (.tree p) (field p faults)) (do))
+                          (forms-first! mine (.tree p) known))))
+                  (when (and (not (text/failed? rp)) (= (text/peek! rp) #\()) (read-uses! rp p))
+                  (unless (text/failed? rp) (text/close! rp))
+                  (set! count (+ count 1))))))))
+    (match (.fault r) (Some [f] (Err f)) (None [] (Ok count)))))
+
+;;; Whose forms those of a kind are that is read: the kind's it takes the place of.
+(defn home-of-kind [(b (ptr Base)) (p (ptr Part))] (-> u64)
+  (let [by-id (find-id b (.id p)) old (if (there? by-id) by-id (find-name b (.name p)))] (if (and (there? old) (not (.library old))) (.id old) (.id p))))
+
+;;; ---- the forms that a kind holds ------------------------------------------------------------
+;;;
+;;; A form is what its row in the kind says, once that makes sense and everything that is
+;;; written in it still has a place. Until then it stays what it was, and what is in the way is
+;;; said of the row. Forms are told apart by their names; a row whose name is new and that was
+;;; there before gives its form another.
+
+;;; What a row says, and the form it is of; -1 if none yet.
+(defstruct Row [(at i64) (uid i64) (name String) (form i64) (good bool)])
+
+(defn fault! [(out (ptr (ArrayList Fault))) (uid i64) (says String) (gap bool)] (-> void) (push! out (Fault :uid uid :says says :gap gap)))
+
+;;; The row's words for a form, as one.
+(defn kind-said [(t (ptr tree/Tree)) (f i64) (name String)] (-> k/Kind)
+  (let [atom (said t f "atom")] (k/Kind :name name :atom (if (= (len atom) 0) #\- (get atom 0)) :slots (said t f "slots") :says (said t f "says"))))
+(defn say-form! [(owner u64) (t (ptr tree/Tree)) (r Row)] (-> i64)
+  (let [f (.at r) n (k/define! (.form r) owner (.uid r) (kind-said t f (text/copy (.name r))) (said t f "is") (said t f "shows")) place (said t f "place")]
+    (k/refers! n (said t f "refers"))
+    (looks/define! (looks/Look :kind n :typed (said t f "typed") :where (if (= (len place) 0) #\- (get place 0)) :fresh (said t f "new") :look (said t f "looks")))
+    n))
+
+(defn rows-of [(t (ptr tree/Tree)) (owner u64)] (-> (ArrayList Row))
+  (let [(mut l) (ArrayList::new [Row] (malloc-allocator)) holds (tree/kid t (.root t) 0)]
+    (for [i (range 0 (tree/kid-count t holds))]
+      (let [f (tree/kid t holds i) n (tree/node t f)]
+        (when (= (.kind n) k/FORM)
+          (let [old (k/kind-named (.name n))] (push! (mut l) (Row :at f :uid (.uid n) :name (.name n) :good true :form (if (and (>= old 0) (= (k/owner-of old) owner)) old -1)))))))
+    ; one that is called something else now
+    (for [i (range 0 (len l))]
+      (when (< (.form (get l i)) 0)
+        (for [f (range (len k/KINDS) (k/kind-count))]
+          (let [o (k/form-at f)]
+            (when (and (= (.owner o) owner) (and (= (.row o) (.uid (get l i))) (block :free (for [r l] (when (= (.form r) f) (return-from :free false))) true)))
+              (set! (.form (elem (mut l) i)) f))))))
+    l))
+
+;;; Has the forms of a kind that is read be known, where nothing is written in them yet; but for
+;;; those there are already.
+(defn forms-first! [(owner u64) (t (ptr tree/Tree)) (known i64)] (-> void)
+  (let [(mut rows) (rows-of t owner) (mut none) (ArrayList::new [Fault] (malloc-allocator))]
+    (for [i (range 0 (len rows))]
+      (let [r (get rows i)] (when (and (< (.form r) known) (sound? t r (slice rows) owner (mut none))) (say-form! owner t r) 0)))
+    (free! (mut none)) (free! (mut rows))))
+
+;;; Has the forms of a kind be what its rows say, as far as they can. `b` is the codebase with
+;;; what is written in them. Whether any is another than it was.
+(defn define-forms! [(b (ptr Base)) (owner u64) (t (ptr tree/Tree)) (faults (ptr (ArrayList Fault)))] (-> bool)
+  (let [(mut rows) (rows-of t owner) before (k/changes) (mut renamed) false (mut parts) 0 (mut later) (ArrayList::new [Fault] (malloc-allocator))]
+    (clear! faults)
+    ; first the names, so that everything that says one can say the new one
+    (for [i (range 0 (len rows))]
+      (let [r (get rows i)]
+        (when (and (>= (.form r) 0) (and (!= (k/kind-name (.form r)) (.name r)) (name-free? t r (slice rows) owner (mut later))))
+          (when (> (len (k/kind-name (.form r))) 0) (say-again! t (k/kind-name (.form r)) (.name r)))
+          (k/rename! (.form r) (text/copy (.name r)))
+          (set! renamed true))))
+    (for [i (range 0 (len rows))]
+      (let [r (get rows i)]
+        (when (one-of? (said t (.at r) "is") "part") (set! parts (+ parts 1)))
+        (when (sound? t r (slice rows) owner faults)
+          (if (or (< (.form r) 0) (fits-all? b t r faults)) (set! (.form (elem (mut rows) i)) (say-form! owner t r)) (do))
+          0)))
+    ; what a new one is must be one, once all of them are there
+    (for [r rows]
+      (when (>= (.form r) 0)
+        (let [l (looks/look-of (.form r))]
+          (when (> (len (.fresh l)) 0)
+            (match (text/tree-from (.fresh l))
+              (Ok [x] (do (when (!= (tree/kind-of x (.root x)) (.form r)) (fault! faults (.uid r) (format (malloc-allocator) "what is `new` is a `{}`, and not a `{}`" (k/kind-name (tree/kind-of x (.root x))) (.name r)) false) (looks/no-fresh! (.form r)))
+                          (tree/free-tree! x)))
+              (Err [w] (do (fault! faults (.uid r) (format (malloc-allocator) "what is `new` cannot be read: {}" (.says w)) (contains? (.fresh l) "?")) (looks/no-fresh! (.form r)))))))))
+    ; those that no row is of any more
+    (for [f (range (len k/KINDS) (k/kind-count))]
+      (when (and (= (k/owner-of f) owner) (and (> (len (k/kind-name f)) 0) (block :none (for [r rows] (when (= (.form r) f) (return-from :none false))) true)))
+        (let [user (one-with b f)]
+          (if (there? user) (fault! faults (.uid (tree/node t (.root t))) (format (malloc-allocator) "nothing says what `{}` is any more, and there is one in {}" (k/kind-name f) (.name user)) false)
+              (k/call! f "")))))
+    (when (= parts 0) (fault! faults (.uid (tree/node t (.root t))) "none of its forms is a part" true))
+    (free! (mut rows))
+    (or renamed (!= before (k/changes)))))
+
+;;; A part in which something is of a form; none if there is none.
+(defn one-with [(b (ptr Base)) (f i64)] (-> (ptr Part))
+  (block :found
+    (for [p (.parts b)] (unless (.gone p) (for [n (.nodes (.tree p))] (when (= (.kind n) f) (return-from :found p)))))
+    (no-part)))
+
+;;; A part that is of a kind, or something in it; none if the kind is not used, or is none.
+(defn user-of-kind [(b (ptr Base)) (p (ptr Part))] (-> (ptr Part))
+  (block :found
+    (when (= (root-kind p) k/KIND)
+      (for [f (range (len k/KINDS) (k/kind-count))]
+        (when (= (k/owner-of f) (.id p)) (let [q (one-with b f)] (when (there? q) (return-from :found q))))))
+    (no-part)))
+
+;;; Whether all that is written in a row's form has a place in what the row says now. The form is
+;;; what it was afterwards.
+(defn fits-all? [(b (ptr Base)) (t (ptr tree/Tree)) (r Row) (faults (ptr (ArrayList Fault)))] (-> bool)
+  (let [was (k/form-at (.form r)) now (kind-said t (.at r) (.name r))]
+    (or (and (= (.atom (.kind was)) (.atom now)) (and (= (.slots (.kind was)) (.slots now)) (= (.is was) (said t (.at r) "is"))))
+        (do
+          (k/try! (.form r) now (said t (.at r) "is"))
+          (let [bad (block :found
+                      (for [p (.parts b)]
+                        (unless (.gone p)
+                          (if (tree/outdated? (.tree p))
+                              (match (tree/fitted (.tree p))
+                                (Some [x] (let [good (tree/in-place? x)] (tree/free-tree! x) (unless good (return-from :found p))))
+                                (None [] (return-from :found p)))
+                              (unless (tree/in-place? (.tree p)) (return-from :found p)))))
+                      (no-part))]
+            (k/untry! (.form r) was)
+            (when (there? bad) (fault! faults (.uid r) (format (malloc-allocator) "`{}` is still what it was: something in {} has no place in what it says now" (.name r) (.name bad)) false))
+            (not (there? bad)))))))
+
+;;; Every place in a kind that says one of its forms by name says the new one.
+(defn say-again! [(t (ptr tree/Tree)) (old String) (new String)] (-> void)
+  (for [i (range 0 (tree/size t))]
+    (let [n (tree/live t i)]
+      (cond
+        (and (or (= (.kind n) k/FOR-EACH) (= (.kind n) k/ONLY)) (= (.name n) old)) (set! (.name n) (text/copy new))
+        (= (.kind n) k/GIVE)
+          (let [x (tree/live t (tree/kid t i 0)) key (.name n)]
+            (when (= (.kind x) k/TEXT)
+              (cond (= key "slots") (set! (.name x) (k/words-changed (.name x) #\: old new))
+                    (= key "new") (set! (.name x) (k/words-changed (.name x) #\( old new))
+                    (and (= key "refers") (= (.name x) old)) (set! (.name x) (text/copy new))
+                    :else (do))))
+        :else (do)))))
+(defn one-of? [(words String) (w String)] (-> bool) (k/one-of? words w))
+
+;;; Whether a row can be called what it is; if not, why is said.
+(defn name-free? [(t (ptr tree/Tree)) (r Row) (rows (slice Row)) (owner u64) (faults (ptr (ArrayList Fault)))] (-> bool)
+  (let [other (k/kind-named (.name r)) a (malloc-allocator)]
+    (cond
+      (= (.name r) "?") false       ; which is said with all that is not said yet
+      (or (>= (ops/op-named (.name r)) 0) (or (= (.name r) ".") (= (.name r) "all"))) (do (fault! faults (.uid r) (format a "`{}` means something already" (.name r)) false) false)
+      (and (>= other 0) (k/built-in? other)) (do (fault! faults (.uid r) (format a "`{}` is a form the language has already" (.name r)) false) false)
+      (and (>= other 0) (!= (k/owner-of other) owner)) (do (fault! faults (.uid r) (format a "`{}` is a form of another kind already" (.name r)) false) false)
+      (block :twice (for [q rows] (when (and (= (.name q) (.name r)) (< (.at q) (.at r))) (return-from :twice true))) false) (do (fault! faults (.uid r) (format a "there is a form `{}` already" (.name r)) false) false)
+      :else true)))
+
+;;; What can be said of a form.
+(def SAID ["atom" "slots" "is" "shows" "refers" "looks" "new" "typed" "place" "says"])
+
+;;; Whether what a row says makes sense; if not, why is said.
+(defn sound? [(t (ptr tree/Tree)) (r Row) (rows (slice Row)) (owner u64) (faults (ptr (ArrayList Fault)))] (-> bool)
+  (let [a (malloc-allocator) from (len faults) f (.at r) uid (.uid r) atom (said t f "atom") place (said t f "place") look (said t f "looks") (mut slots) (k/slots-of (said t f "slots"))]
+    (and (name-free? t r rows owner faults) (do
+      (for [i (range 0 (tree/kid-count t f))]
+        (let [g (tree/node t (tree/kid t f i))]
+          (when (= (.kind g) k/GIVE)
+            (cond
+              (block :known (for [w SAID] (when (= (.name g) w) (return-from :known true))) (= (.name g) "?")) (do)
+              :else (fault! faults (.uid g) (format a "nothing is known of a form as `{}`" (.name g)) false))
+            (let [x (tree/node t (tree/kid t (tree/kid t f i) 0))]
+              (when (and (!= (.kind x) k/TEXT) (!= (.kind x) k/HOLE)) (fault! faults (.uid x) (format a "`{}` is said as a text" (.name g)) false))))))
+      (when (or (> (len atom) 1) (and (= (len atom) 1) (not (contains? "bqrtwn-" atom)))) (fault! faults uid (format a "`atom` is one of b, r, q, t, w and n, and not `{}`" atom) false))
+      (unless (or (= place "") (or (= place "l") (= place "e"))) (fault! faults uid (format a "`place` is l, in the lists that have it, or e, wherever a value is; not `{}`" place) false))
+      (for [i (range 0 (len slots))]
+        (let [s (get slots i) form (if (starts-with? (.what s) "k:") (sub (.what s) 2 (len (.what s))) "")]
+          (when (and (or (.many s) (.maybe s)) (< i (- (len slots) 1))) (fault! faults uid (format a "only the last slot can be left out or be many, and `{}` is not" (.what s)) false))
+          (cond (or (= (.what s) "e") (= (.what s) "s")) (do)
+                (= (len form) 0) (fault! faults uid (format a "`{}` is no slot: `e` is a value, `s` a step, `k:NAME` a form" (.what s)) false)
+                (not (form-or-family? t rows form)) (fault! faults uid (format a "there is no form `{}`" form) false)
+                :else (do))))
+      (when (and (= (len faults) from) (endless? t rows (.name r) 0)) (fault! faults uid (format a "a `{}` must have another in it, and so on without end" (.name r)) false))
+      (let [refers (said t f "refers")] (when (and (> (len refers) 0) (not (form-or-family? t rows refers))) (fault! faults uid (format a "there is no form `{}` to refer to" refers) false)))
+      (for [w (split (said t f "shows") " ")] (when (and (> (len w) 0) (not (k/rule? w))) (fault! faults uid (format a "`{}` does not say in which child what can be used" w) false)))
+      (let [(mut open) 0]
+        (for [w (split look " ")]
+          (when (> (len w) 0)
+            (cond (= w "[") (do (set! open (+ open 1)) (when (> open 1) (fault! faults uid "in `looks`, a `[` is within another" false)))
+                  (= w "]") (do (set! open (- open 1)) (when (< open 0) (fault! faults uid "in `looks`, a `]` ends nothing" false)))
+                  (= w "@") (when (or (= atom "") (= atom "-")) (fault! faults uid "`looks` has an `@`, and it has no atom" false))
+                  (and (>= (get w 0) #\0) (<= (get w 0) #\9))
+                    (when (or (> (len w) 2) (or (>= (cast i64 (- (get w 0) #\0)) (len slots)) (and (= (len w) 2) (and (!= (get w 1) #\*) (!= (get w 1) #\,)))))
+                      (fault! faults uid (format a "in `looks`, `{}` is none of its slots" w) false))
+                  :else (do))))
+        (when (> open 0) (fault! faults uid "in `looks`, a `[` does not end" false)))
+      (= (len faults) from)))))
+
+;;; Whether forms are called this, of the language or of the kind, or are said to be one.
+(defn form-or-family? [(t (ptr tree/Tree)) (rows (slice Row)) (name String)] (-> bool)
+  (block :found
+    (for [r rows] (when (or (= (.name r) name) (one-of? (said t (.at r) "is") name)) (return-from :found true)))
+    (let [f (k/kind-named name)] (and (>= f 0) (k/built-in? f)))))
+
+;;; Whether a new one of a form would have to have one of itself in it.
+(defn endless? [(t (ptr tree/Tree)) (rows (slice Row)) (name String) (deep i64)] (-> bool)
+  (or (> deep (len rows))
+      (block :found
+        (for [r rows]
+          (when (= (.name r) name)
+            (let [(mut slots) (k/slots-of (said t (.at r) "slots")) (mut bad) false]
+              (for [s slots]
+                (when (and (starts-with? (.what s) "k:") (and (not (.many s)) (not (.maybe s)))) (when (endless? t rows (sub (.what s) 2 (len (.what s))) (+ deep 1)) (set! bad true))))
+              (free! (mut slots))
+              (return-from :found bad))))
+        false)))
+
+;;; Forms that are not what their rows say, or have none, as they are now: `(stands (form …) …)`.
+(defn write-standing! [(b (ptr Base)) (p (ptr Part)) (out (ptr StringBuilder))] (-> void)
+  (let [(mut rows) (rows-of (.tree p) (.id p)) (mut any) false (mut used) false]
+    (for [f (range (len k/KINDS) (k/kind-count))] (when (and (= (k/owner-of f) (.id p)) (there? (one-with b f))) (set! used true)))
+    (when used
+      (for [f (range (len k/KINDS) (k/kind-count))]
+        (let [o (k/form-at f) l (looks/look-of f)]
+          (when (and (= (.owner o) (.id p)) (and (> (len (.name (.kind o))) 0) (not (as-said? (.tree p) (slice rows) f))))
+            (unless any (push-str! out "\n  (stands") (set! any true))
+            (format! out "\n    (form {}" (.name (.kind o)))
+            (let [atom (if (= (.atom (.kind o)) #\-) "" (letter-text (.atom (.kind o))))
+                  place (if (= (.where l) #\-) "" (letter-text (.where l)))]
+              (for [s [(Pair :a "atom" :b atom) (Pair :a "slots" :b (.slots (.kind o))) (Pair :a "is" :b (.is o)) (Pair :a "shows" :b (.shows o)) (Pair :a "refers" :b (.refers o))
+                       (Pair :a "looks" :b (.look l)) (Pair :a "new" :b (.fresh l)) (Pair :a "typed" :b (.typed l)) (Pair :a "place" :b place) (Pair :a "says" :b (.says (.kind o)))]]
+                (when (> (len (.b s)) 0) (format! out " :{} " (.a s)) (text/write-text! out (.b s)))))
+            (push-str! out ")")))))
+    (when any (push-str! out ")"))
+    (free! (mut rows))))
+(defn letter-text [(c u8)] (-> String) (let [(mut b) (StringBuilder::new (malloc-allocator))] (push! (mut b) c) (finish! (mut b))))
+(defstruct Pair [(a String) (b String)])
+(defn as-said? [(t (ptr tree/Tree)) (rows (slice Row)) (f i64)] (-> bool)
+  (block :found
+    (for [r rows]
+      (when (= (.form r) f)
+        (let [o (k/form-at f) now (kind-said t (.at r) (.name r))]
+          (return-from :found (and (= (.name now) (.name (.kind o))) (= (.atom now) (.atom (.kind o))) (= (.slots now) (.slots (.kind o))) (= (said t (.at r) "is") (.is o)))))))
+    false))
+(defn read-standing! [(r (ptr text/Reader)) (b (ptr Base)) (owner u64)] (-> void)
+  (set! (.at r) (+ (.at r) 1))
+  (text/word! r)
+  (let [mine (.t r) t (tree/new-tree) (mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (set! (.t r) t)
+    (while (and (not (text/failed? r)) (= (text/peek! r) #\()) (push! (mut l) (text/read! r "k:form")))
+    (set! (.t r) mine)
+    (unless (text/failed? r)
+      (text/close! r)
+      (let [holds (tree/add! t (tree/blank k/HOLDS) (slice l))]
+        (set! (.root t) (tree/add! t (tree/blank k/KIND) [holds]))
+        ; where there are such forms already they are what is written in now
+        (let [(mut rows) (rows-of t owner)]
+          (for [w rows] (when (and (= (.kind (tree/node t (.at w))) k/FORM) (< (k/kind-named (.name w)) 0)) (say-form! owner t (Row :at (.at w) :uid -1 :name (.name w) :form -1 :good true)) 0))
+          (free! (mut rows)))))
+    (free! (mut l))
+    (tree/free-tree! t)))
+
+;;; What a form says of itself under this name; "" if nothing.
+(defn said [(t (ptr tree/Tree)) (f i64) (name String)] (-> String)
+  (block :found
+    (for [i (range 0 (tree/kid-count t f))]
+      (let [g (tree/kid t f i)]
+        (when (and (= (.name (tree/node t g)) name) (= (tree/kind-of t (tree/kid t g 0)) k/TEXT)) (return-from :found (text/copy (.name (tree/node t (tree/kid t g 0))))))))
+    ""))
+
+(defn read-uses! [(r (ptr text/Reader)) (p (ptr Part))] (-> void)
+  (if (!= (text/head r) "uses")
+      (do (text/fail! r "only `(uses …)` can follow what is in a part") (do))
+      (do
+        (set! (.at r) (+ (.at r) 1))
+        (text/word! r)
+        (while (= (text/peek! r) #\()
+          (set! (.at r) (+ (.at r) 1))
+          (let [name (text/copy (text/word! r)) id (from-hex (text/word! r))
+                member (if (= (text/peek! r) #\)) -1 (match (parse-int (text/word! r)) (Some [n] n) (None [] -1)))]
+            (push! (field p uses) (Use :name name :part id :member member))
+            (text/close! r)))
+        (text/close! r))))
+
+(defn read-file [(path String)] (-> (Option String))
+  (match (fs/read-text (malloc-allocator) path) (Ok [s] (Some s)) (Err [_] (None))))
+
+;;; ---- a codebase in a folder -----------------------------------------------------------------
+
+(defn file-of [(b (ptr Base)) (p (ptr Part))] (-> String)
+  (format (malloc-allocator) "{}/{}~{:04x}.part" (.folder b) (.name p) (& (.id p) 0xffff)))
+
+;;; Writes a part's file; takes it away if the part is gone.
+(defn save-part! [(b (ptr Base)) (p (ptr Part))] (-> void)
+  (unless (or (.library p) (= (len (.folder b)) 0))
+    (let [path (file-of b p)]
+      (when (and (> (len (.saved p)) 0) (or (.gone p) (!= (.saved p) path)))
+        (libc/unlink (str/to-cstr (malloc-allocator) (.saved p))))
+      (if (.gone p) (set! (.saved p) "")
+          (let [text (part-text b p) other (format (malloc-allocator) "{}.new" path)]
+            (match (fs/write-file (malloc-allocator) other text) (Ok [_] 0) (Err [_] (panic "{} cannot be written" other)))
+            (match (fs/rename (malloc-allocator) other path) (Ok [_] 0) (Err [_] (panic "{} cannot be written" path)))
+            (set! (.saved p) path)))))
+  (do))
+
+;;; Whether the part in a file's text is a kind: `(part NAME ID (kind …`.
+(defn holds-kind? [(s String)] (-> bool)
+  (let [(mut r) (text/Reader :text s :at 0 :t (cast (ptr tree/Tree) 0) :fault (None) :template false)]
+    (block :no
+      (when (or (!= (text/peek! (mut r)) #\() (!= (text/head (mut r)) "part")) (return-from :no false))
+      (set! (.at r) (+ (.at r) 1))
+      (text/word! (mut r)) (text/word! (mut r))
+      (when (!= (text/peek! (mut r)) #\() (text/word! (mut r)))
+      (and (= (text/peek! (mut r)) #\() (= (text/head (mut r)) "kind")))))
+
+;;; Reads every part of a folder; false if there is no such folder. A file that cannot be
+;;; read as a part is said to `wrong`.
+(defn load-folder! [(b (ptr Base)) (wrong (ptr (ArrayList String)))] (-> bool)
+  (let [a (malloc-allocator)]
+    (match (fs/Directory::open a (.folder b))
+      (Err [_] false)
+      (Ok [dir]
+        (let [(mut d) dir (mut names) (ArrayList::new [String] a)]
+          (block :all (loop
+            (match (fs/Directory::next! (mut d))
+              (Ok [x] (match x
+                (Some [one] (when (ends-with? (.name one) ".part") (push! (mut names) (text/copy (.name one)))))
+                (None [] (return-from :all 0))))
+              (Err [_] (panic "the folder {} cannot be read to its end" (.folder b))))))
+          (fs/Directory::close! (mut d))
+          ; kinds first, since other parts are written in the forms they hold
+          (let [(mut texts) (ArrayList::new [String] a)]
+            (for [n names]
+              (match (read-file (format a "{}/{}" (.folder b) n))
+                (Some [s] (push! (mut texts) s))
+                (None [] (do (push! wrong (format a "{}/{} cannot be read" (.folder b) n)) (push! (mut texts) "")))))
+            (for [kinds (: [true false] (array bool 2))]
+              (for [i (range 0 (len names))]
+                (when (= (holds-kind? (get texts i)) kinds)
+                  (let [path (format a "{}/{}" (.folder b) (get names i)) from (len (.parts b))]
+                    (match (read-parts! b (get texts i) false)
+                      (Ok [_] (for [j (range from (len (.parts b)))] (set! (.saved (get (.parts b) j)) path)))
+                      (Err [f] (push! wrong (format a "{}, at byte {}: {}" path (.at f) (.says f)))))))))
+            (free! (mut texts)))
+          (free! (mut names))
+          true)))))

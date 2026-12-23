@@ -1,0 +1,6 @@
+[package]
+name = "spike"
+entry = "src/main.coil"
+source-roots = ["src"]
+[dependencies]
+native-backend = { path = "/Users/jimmyhmiller/Documents/Code/projects/coil-stogir-declarative/.worktrees/jit-support" }

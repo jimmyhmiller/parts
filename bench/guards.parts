@@ -1,0 +1,107 @@
+; A hundred thousand guards at once, to see how fast it is. What each does is what they do in
+; Nightwatch; nothing is drawn. bench/guards.c is the same program in C, to compare with.
+(part night (region forever))
+
+; ---- the player
+(part Player (shape (field at#1 point (at 40.0 360.0)) (field sneaking#2 yes-no no) (field coins#3 whole 0)))
+(part player (one Player night (Player)))
+(part walking (one number night 0.0))
+(part speed (function (params (param sneaking yes-no)) number (if sneaking 55.0 120.0)))
+(part one-if (function (params (param b yes-no)) number (if b 1.0 0.0)))
+(part wanted-way (function (params) point
+  (do
+    (let way (at (- (one-if (. held right)) (one-if (. held left))) (- (one-if (. held down)) (one-if (. held up)))))
+    (let long (length way))
+    (if (> long 0.0) (/ way long) way))))
+
+; ---- walls
+(part Wall (shape (field at#1 point) (field size#2 point)))
+(part walls (collection Wall night (stored rows) (rows
+  (Wall :at (at 120.0 60.0) :size (at 16.0 220.0))
+  (Wall :at (at 120.0 60.0) :size (at 150.0 16.0))
+  (Wall :at (at 250.0 170.0) :size (at 16.0 170.0))
+  (Wall :at (at 360.0 40.0) :size (at 16.0 150.0))
+  (Wall :at (at 360.0 260.0) :size (at 170.0 16.0))
+  (Wall :at (at 470.0 100.0) :size (at 16.0 90.0)))))
+(part inside (function (params (param p point) (param w Wall) (param margin number)) yes-no
+  (and (and (> (. p x) (- (. (. w at) x) margin)) (< (. p x) (+ (. (. w at) x) (. (. w size) x) margin)))
+       (and (> (. p y) (- (. (. w at) y) margin)) (< (. p y) (+ (. (. w at) y) (. (. w size) y) margin))))))
+(part free (function (params (param p point) (param margin number)) yes-no
+  (and (and (and (> (. p x) margin) (< (. p x) (- 640.0 margin))) (and (> (. p y) margin) (< (. p y) (- 400.0 margin))))
+       (not (pipe (from w walls) (where (inside p w margin)) (some))))))
+; along a wall one slides
+(part walk (function (params (param from point) (param by point) (param margin number)) point
+  (do
+    (let both (+ from by))
+    (let across (at (. both x) (. from y)))
+    (let along (at (. from x) (. both y)))
+    (if (free both margin) both (if (free across margin) across (if (free along margin) along from))))))
+(part clear-line (function (params (param from point) (param to point)) yes-no
+  (not (pipe (range i 1 12) (let p (+ from (* (- to from) (/ (number-of i) 12.0)))) (from w walls) (where (inside p w 0.0)) (some)))))
+
+; ---- guards
+(part Watch (machine (change g Guard)
+  (events (event saw (params (param at point))) (event heard (params (param at point))))
+  (state Patrolling
+    (during
+      (set (. g facing) (+ (. g facing) (* (turn (. g facing) (angle-of (- (stop (. g beat) (. g next)) (. g at)))) (min 1.0 (* 5.0 passed)))))
+      (set (. g at) (toward (. g at) (stop (. g beat) (. g next)) (* 45.0 passed)))
+      (if (< (distance (. g at) (stop (. g beat) (. g next))) 1.0) (set (. g next) (mod (+ (. g next) 1) 4))))
+    (on saw (names (as place)) (to Chasing :last place))
+    (on heard (names (as place)) (to Suspicious :where place)))
+  (state Suspicious (fields (field where point))
+    (during (set (. g facing) (+ (. g facing) (* (turn (. g facing) (angle-of (- where (. g at)))) (min 1.0 (* 4.0 passed))))))
+    (on saw (names (as place)) (to Chasing :last place))
+    (after 2.0 (to Patrolling))
+    (ignore heard))
+  (state Chasing (fields (field last point))
+    (during
+      (set (. g facing) (+ (. g facing) (* (turn (. g facing) (angle-of (- last (. g at)))) (min 1.0 (* 8.0 passed)))))
+      (set (. g at) (walk (. g at) (* (direction (angle-of (- last (. g at)))) (min (distance last (. g at)) (* 85.0 passed))) 8.0)))
+    (on saw (names (as place)) (to Chasing :last place))
+    (after 1.5 (to Suspicious :where last))
+    (ignore heard))))
+(part Guard (shape
+  (field at#1 point) (field facing#2 number 0.0) (field sight#3 number 110.0)
+  (field beat#4 whole 0) (field next#5 whole 0) (field brain#6 Watch (Watch.Patrolling))))
+(part guards (collection Guard night (stored rows) (rows)))
+; where a guard walks: four places in turn, for each beat
+(part stop (function (params (param beat whole) (param n whole)) point
+  (table (when beat n)
+    (case (cells 0 0) (at 60.0 40.0)) (case (cells 0 1) (at 330.0 30.0)) (case (cells 0 2) (at 310.0 130.0)) (case (cells 0 any) (at 330.0 30.0))
+    (case (cells 1 0) (at 310.0 220.0)) (case (cells 1 1) (at 310.0 370.0)) (case (cells 1 2) (at 200.0 370.0)) (case (cells 1 any) (at 310.0 370.0))
+    (case (cells any 0) (at 560.0 220.0)) (case (cells any 1) (at 420.0 220.0)) (case (cells any 2) (at 420.0 60.0)) (case (cells any any) (at 420.0 220.0)))))
+(part can-see (function (params (param g Guard) (param p Player)) yes-no
+  (do
+    (let away (- (. p at) (. g at)))
+    (let far (length away))
+    ; a column is looked at only when a row needs it: which way is asked only of who is near
+    (table (when (< far (if (. p sneaking) (* (. g sight) 0.7) (. g sight))) (< (abs (turn (. g facing) (angle-of away))) 0.6))
+      (case (cells yes yes) (clear-line (. g at) (. p at)))
+      (case (cells yes no) (< far 14.0))
+      (case (cells no any) no)))))
+
+
+(part fill (function (params) nothing
+  (pipe (range i 0 100000)
+    (each (add guards (Guard :at (stop (mod i 3) (mod i 4)) :facing (* 0.001 (number-of (mod i 6000))) :beat (mod i 3) :next (mod (+ i 1) 4)))))))
+(part frames (one whole night 0))
+(part play (function (params) nothing
+  (do
+    (if (= frames 0) (fill))
+    (set frames (+ frames 1))
+    (set (. player at) (at (+ 320.0 (* 200.0 (cos (number-of now)))) (+ 200.0 (* 150.0 (sin (number-of now))))))
+    (pipe (from g guards) (where (can-see g player)) (each (tell saw g (. player at))))
+    (pipe (from g guards) (each (step g)))
+    (if (= frames 300) (add-up)))))
+; what comes of it all, to see that the program in C does the same
+(part ends (shape (field chasing#1 whole 0) (field suspicious#2 whole 0) (field across#3 precise 0.0) (field along#4 precise 0.0) (field facing#5 precise 0.0)))
+(part end (one ends night (ends)))
+(part add-up (function (params) nothing
+  (do
+    (set (. end chasing) (pipe (from g guards) (where (in Chasing g)) (count)))
+    (set (. end suspicious) (pipe (from g guards) (where (in Suspicious g)) (count)))
+    (set (. end across) (pipe (from g guards) (let x (precise-of (. (. g at) x))) (sum x)))
+    (set (. end along) (pipe (from g guards) (let y (precise-of (. (. g at) y))) (sum y)))
+    (set (. end facing) (pipe (from g guards) (let f (precise-of (. g facing))) (sum f))))))
+(part precise-of (function (params (param x number)) precise (number-of x)))

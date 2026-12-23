@@ -1,0 +1,286 @@
+;;; The memory a program lives in.
+;;;
+;;; One range of addresses, mapped before any process is forked, so that it is at the same
+;;; place in the editor, in the running program and in what runs the tests. Code can name any
+;;; place in it by its address. Addresses are reserved with an open hand, for only what is
+;;; touched takes memory: a column of a collection has room for MOST-ROWS from the beginning,
+;;; and never moves.
+;;;
+;;;   control   what the processes say to each other, and where a program stopped
+;;;   slots     where each compiled function is: calls go through here
+;;;   marks     which functions have been entered
+;;;   texts     the texts that are in programs
+;;;   code      the functions
+;;;   watch     the values of what is being watched
+;;;   saved     a copy of the state, for a process that has its own
+;;;   state     the cells, and the columns of the collections
+(module parts.world)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.primitive" :use [urem])
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree)
+(import "parts.base" :as base)
+(import "parts.types" :as ty)
+
+(extern mmap :as "mmap" :cc (cc/NativeCc::C) [(ptr i8) u64 i32 i32 i32 i64] (-> (ptr i8)))
+(extern mprotect :as "mprotect" :cc (cc/NativeCc::C) [(ptr i8) u64 i32] (-> i32))
+(extern sys_icache_invalidate :cc (cc/NativeCc::C) [(ptr i8) u64] (-> void))
+
+(const MB 1048576)
+(const SLOTS MB)
+(const MOST-SLOTS 131072)
+(const MARKS (* 4 MB))
+(const RESULTS (* 8 MB))
+(const TEXTS (* 128 MB))
+(const CODE (* 256 MB))
+(const CODE-SIZE (* 1024 MB))
+(const WATCH (* 1536 MB))
+(const SAVED (* 2048 MB))    ; what the state was, for those who begin with it
+(const STATE (* 4096 MB))
+(const CELLS-SIZE (* 256 MB))
+(const CHUNKS (+ STATE CELLS-SIZE))
+(const CHUNK (* 32 MB))
+(const SIZE (* 65536 MB))
+(const MOST-ROWS 4194304)
+(const CHUNK-COUNT (/ (- SIZE CHUNKS) CHUNK))
+
+;;; ---- the words of control -------------------------------------------------------------
+
+(const STOP-WHY 0)       ; why the program stopped, below
+(const STOP-PART 1) (const STOP-NODE 2)
+(const STOP-LEAVES 3)    ; how many leaves of values it left, and then they
+(const STOP-VALUES 8)
+(const COMMANDS 128)     ; what processes are told (parts.run)
+
+(const FINE 0)
+(const UNFINISHED 1)     ; it came to a hole, or to something wrong
+(const UNEQUAL 2)        ; an expectation that did not hold: what there was, then what should be
+(const NO-CASE 3)        ; nothing in a table is said for this
+(const BY-ZERO 4)
+(const FULL 5)           ; a collection
+(const FAILED 6)         ; a test that came to no
+(const OWN-START 7)      ; what a cell begins with needs the cell
+(const SAID 8)           ; a `halt`, which has its own words
+
+(defn stop-text [(why i64)] (-> String)
+  (case why
+    UNFINISHED "this is unfinished or wrong" UNEQUAL "these should be the same" NO-CASE "nothing is said for this case"
+    BY-ZERO "division by zero" FULL "the collection is full" FAILED "this does not hold" OWN-START "it needs itself to begin with"
+    "it stopped"))
+
+(defstruct Spot [(base i64) (stride i64) (type i64)])     ; a leaf in memory: at base + row * stride
+
+;;; Where a cell or a collection is. A collection has a header (how many rows have ever been
+;;; used, how many of them are free, the first free one plus 1), and for each row a
+;;; generation, odd while it is in use, with the next free row after it.
+(defstruct Home
+  [(shape u64)              ; what it was laid out for
+   (schema (ptr i8))        ; what its leaves were when it was laid out (parts.state)
+   (begun i64)              ; a byte: 0 until it has its first value, 1 while that is made, 2
+   (header i64)
+   (generations i64)
+   (spots (ArrayList Spot))
+   (chunks i64) (count i64) ; the chunks it has
+   (cell-at i64) (cell-size i64)])
+
+(defstruct Slot [(part u64) (which i64)])
+(derive Eq Hash Slot)
+
+(defstruct World
+  [(at i64)
+   (slots (HashMap Slot i64))
+   (named (ArrayList Slot))
+   (texts (HashMap String i64)) (texts-end i64)
+   (code-end i64) (code-free (ArrayList Piece))
+   (watch-end i64)
+   (cells-end i64) (cells-free (ArrayList Piece))
+   (used (ArrayList bool))])            ; the chunks
+(defstruct Piece [(at i64) (size i64)])
+
+(const PLACE 0x300000000000)
+;;; Maps it: for other processes too, or only for this. Code is compiled for where it is; so what was
+;;; compiled before, for a program that was exported, needs it to be just here (`fixed`), while
+;;; an editor can have a second one elsewhere.
+(defn map! [(shared bool) (fixed bool)] (-> i64)
+  (let [at (cast i64 (mmap (cast (ptr i8) PLACE) (cast u64 SIZE) 3 (if shared (: 0x1001 i32) (: 0x1002 i32)) -1 0))]
+    (when (= at -1) (panic "there are no {} MB of addresses to be had for the program's memory" (/ SIZE MB)))
+    (when (and fixed (!= at PLACE)) (panic "something else is where the program's memory has to be, at {:x}" PLACE))
+    at))
+
+(defn new-world [] (-> (ptr World))
+  (let [heap (malloc-allocator)
+        at (map! true false)
+        w (alloc/box! heap World
+            (World :at at :slots (HashMap::new [Slot i64] heap) :named (ArrayList::new [Slot] heap)
+                   :texts (HashMap::new [String i64] heap) :texts-end 0 :code-end 0 :code-free (ArrayList::new [Piece] heap)
+                   :watch-end 0 :cells-end 0 :cells-free (ArrayList::new [Piece] heap) :used (ArrayList::new [bool] heap)))]
+    (for [_ (range 0 CHUNK-COUNT)] (push! (field w used) false))
+    w))
+
+(defn word [(w (ptr World)) (n i64)] (-> (ptr i64)) (cast (ptr i64) (+ (.at w) (* n 8))))
+
+;;; ---- functions ---------------------------------------------------------------------------
+
+;;; Which of a part's functions: what it does, and how it begins.
+(const MAIN 0) (const BEGIN 1)
+(const FRESH 2)       ; what a new row of a collection, or a new cell, is made of
+
+;;; Two ways every function is compiled: to be fast, and to be tested, where nothing is put in
+;;; place of a call, and each function says that it was entered.
+(const FAST 0) (const PLAIN 1)
+
+(defn slot! [(w (ptr World)) (part u64) (which i64)] (-> i64)
+  (let [key (Slot :part part :which which)]
+    (match (get (.slots w) key)
+      (Some [i] i)
+      (None [] (let [i (len (.named w))]
+                 (when (>= i MOST-SLOTS) (panic "there are more than {} functions" MOST-SLOTS))
+                 (set! (field w slots) key i)
+                 (push! (field w named) key)
+                 i)))))
+(defn slot-address [(w (ptr World)) (slot i64) (how i64)] (-> i64) (+ (.at w) SLOTS (* 8 (+ slot (* how MOST-SLOTS)))))
+(defn mark-address [(w (ptr World)) (slot i64)] (-> i64) (+ (.at w) MARKS slot))
+(defn set-slot! [(w (ptr World)) (slot i64) (how i64) (code i64)] (-> void) (store! (cast (ptr i64) (slot-address w slot how)) code))
+(defn slot-code [(w (ptr World)) (slot i64) (how i64)] (-> i64) (load (cast (ptr i64) (slot-address w slot how))))
+
+;;; Room for `size` bytes, from what was given back if there is some of about that size.
+(defn room! [(free (ptr (ArrayList Piece))) (end (ptr i64)) (size i64) (most i64) (what String)] (-> Piece)
+  (let [want (& (+ size 63) -64)]
+    (block :got
+      (for [i (range 0 (len free))]
+        (let [p (get free i)]
+          (when (and (>= (.size p) want) (<= (.size p) (+ want (/ want 4) 64)))
+            (store! (elem free i) (get free (- (len free) 1)))
+            (pop! free)
+            (return-from :got p))))
+      (let [at (load end)]
+        (when (> (+ at want) most) (panic "there is no room left for {}" what))
+        (store! end (+ at want))
+        (Piece :at at :size want)))))
+
+(defn code-at [(w (ptr World)) (p Piece)] (-> i64) (+ (.at w) CODE (.at p)))
+
+;;; Puts a function where the program can run it.
+(defn put-code! [(w (ptr World)) (bytes (slice u8))] (-> Piece)
+  (let [p (room! (field w code-free) (field w code-end) (len bytes) CODE-SIZE "code") at (cast (ptr i8) (code-at w p))]
+    (for [i (range 0 (len bytes))] (store! (cast (ptr u8) (index at i)) (get bytes i)))
+    (sys_icache_invalidate at (cast u64 (len bytes)))
+    p))
+(defn drop-code! [(w (ptr World)) (p Piece)] (-> void) (when (> (.size p) 0) (push! (field w code-free) p)))
+
+;;; Where a text of the program is.
+(defn text-at! [(w (ptr World)) (s String)] (-> i64)
+  (match (get (.texts w) s)
+    (Some [a] a)
+    (None [] (let [a (+ (.at w) TEXTS (.texts-end w))]
+               (when (> (+ (.texts-end w) (len s)) (- CODE TEXTS)) (panic "there is no room left for text"))
+               (for [i (range 0 (len s))] (store! (cast (ptr u8) (+ a i)) (get s i)))
+               (set! (.texts-end w) (+ (.texts-end w) (len s) 1))
+               (set! (field w texts) (String::copy (malloc-allocator) (cast (slice u8) s)) a)
+               a))))
+
+;;; Room for what is seen at each of `nodes` nodes (WATCHED words each).
+(const WATCHED 8)
+(defn watch-room! [(w (ptr World)) (nodes i64)] (-> i64)
+  (let [at (.watch-end w) size (* nodes (* WATCHED 8))]
+    (if (> (+ at size) (- SAVED WATCH)) (do (set! (.watch-end w) size) (+ (.at w) WATCH))
+        (do (set! (.watch-end w) (+ at size)) (+ (.at w) WATCH at)))))
+
+;;; ---- cells and collections ----------------------------------------------------------------
+
+(defn home-of [(p (ptr base/Part))] (-> (ptr Home)) (cast (ptr Home) (.home p)))
+(defn no-home [] (-> (ptr Home)) (cast (ptr Home) 0))
+
+;;; How the leaves of a value lie one after another: the offset of each, and at the end the
+;;; size of it all.
+(defn offsets! [(leaves (ptr (ArrayList i64))) (out (ptr (ArrayList i64)))] (-> i64)
+  (let [(mut at) 0 (mut most) 1]
+    (for [l leaves]
+      (let [n (ty/leaf-size l)]
+        (set! at (* (/ (+ at (- n 1)) n) n))
+        (push! out at)
+        (set! at (+ at n))
+        (when (> n most) (set! most n))))
+    (* (/ (+ at (- most 1)) most) most)))
+
+(defn columns? [(p (ptr base/Part))] (-> bool) (= (.name (tree/node (.tree p) (tree/kid (.tree p) (base/root p) 2))) "columns"))
+
+;;; What a cell or a collection has to be laid out for: its leaves and its storage.
+(defn shape-of [(r (ptr ty/Reads)) (p (ptr base/Part)) (leaves (ptr (ArrayList i64)))] (-> u64)
+  (let [t (.tree p) cell (= (base/root-kind p) k/CELL)]
+    (ty/flat! r (ty/type-at t (tree/kid t (base/root p) 0) r) leaves)
+    (let [(mut h) (tree/mix 7 (if cell 0 (if (columns? p) 1 2)))]
+      (for [l leaves] (set! h (tree/mix h (cast u64 l))))
+      h)))
+
+;;; A number for the leaf whose first value is at `base`, no other's, that is not 0 and has 32
+;;; bits; 0 if there is none for it. The cells are byte by byte, and what a collection has begins
+;;; within the first bytes of a chunk, for that is where its first row is.
+(defn leaf-number [(w (ptr World)) (base i64)] (-> i64)
+  (let [cell (- base (.at w) STATE) chunk (- base (.at w) CHUNKS)]
+    (cond (< cell 0) 0
+          (< cell CELLS-SIZE) (+ cell 1)
+          (< (urem chunk CHUNK) 65536) (| 0x80000000 (<< (/ chunk CHUNK) 16) (urem chunk CHUNK))
+          :else 0)))
+
+;;; Finds the part a place to be, for leaves like these.
+(defn lay-out! [(w (ptr World)) (p (ptr base/Part)) (shape u64) (leaves (ptr (ArrayList i64)))] (-> (ptr Home))
+  (let [heap (malloc-allocator)
+        cell (= (base/root-kind p) k/CELL)
+        (mut at) (ArrayList::new [i64] heap)
+        size (offsets! leaves (mut at))
+        h (alloc/box! heap Home (Home :shape shape :schema (cast (ptr i8) 0) :begun 0 :header 0 :generations 0 :spots (ArrayList::new [Spot] heap) :chunks 0 :count 0 :cell-at 0 :cell-size 0))
+        piece (room! (field w cells-free) (field w cells-end) (if cell (+ 16 size) 64) CELLS-SIZE "cells")
+        here (+ (.at w) STATE (.at piece))]
+    (set! (.cell-at h) (.at piece)) (set! (.cell-size h) (.size piece))
+    (set! (.begun h) here)
+    (if cell
+        (for [i (range 0 (len leaves))] (push! (field h spots) (Spot :base (+ here 16 (get at i)) :stride 0 :type (get leaves i))))
+        (let [apart (columns? p)
+              each (if apart (len leaves) (/ (+ size 7) 8))
+              first (chunks! w (+ 1 each))
+              begin (+ (.at w) CHUNKS (* first CHUNK))]
+          (set! (.header h) (+ here 8))
+          (set! (.chunks h) first) (set! (.count h) (+ 1 each))
+          (set! (.generations h) begin)
+          (for [i (range 0 (len leaves))]
+            (push! (field h spots)
+              (if apart (Spot :base (+ begin (* (+ i 1) CHUNK)) :stride (ty/leaf-size (get leaves i)) :type (get leaves i))
+                        (Spot :base (+ begin CHUNK (get at i)) :stride size :type (get leaves i)))))))
+    (free! (mut at))
+    h))
+
+(defn chunks! [(w (ptr World)) (n i64)] (-> i64)
+  (block :found
+    (let [(mut run) 0]
+      (for [i (range 0 (len (.used w)))]
+        (set! run (if (get (.used w) i) 0 (+ run 1)))
+        (when (= run n)
+          (for [j (range (- i (- n 1)) (+ i 1))] (set! (field w used) j true))
+          (return-from :found (- i (- n 1)))))
+      (panic "there are no addresses left for another collection"))))
+
+;;; Empties a collection. Its rows are gone for who still refers to them.
+(defn empty! [(header (ptr i64)) (generations (ptr u32))] (-> void)
+  (for [i (range 0 (load header))]
+    (let [g (index generations (* i 2)) x (load g)] (store! g (+ x (& x (: 1 u32))))))
+  (store! header 0)
+  (store! (index header 1) 0)
+  (store! (index header 2) 0))
+
+;;; Gives back where a part was, emptied. What it was like stays known, for states that were
+;;; saved then.
+(defn leave! [(w (ptr World)) (h (ptr Home))] (-> void)
+  (when (> (.count h) 0)
+    (let [high (load (cast (ptr i64) (.header h)))]
+      (clear-bytes! (.generations h) (* 8 high))
+      (for [s (.spots h)] (clear-bytes! (.base s) (* high (.stride s))))
+      (for [i (range 0 (.count h))] (set! (field w used) (+ (.chunks h) i) false))))
+  (clear-bytes! (+ (.at w) STATE (.cell-at h)) (.cell-size h))
+  (push! (field w cells-free) (Piece :at (.cell-at h) :size (.cell-size h)))
+  (do))
+(defn clear-bytes! [(at i64) (n i64)] (-> void) (libc/memset (cast (ptr i8) at) (: 0 i32) n) (do))

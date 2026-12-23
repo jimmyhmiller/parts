@@ -1,0 +1,46 @@
+;;; What a player does in a frame, and how it gets into the library's cells: the same in the
+;;; editor and in a program that was exported.
+(module parts.inputs)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "parts.state" :as state)
+(import "parts.types" :as ty)
+(import "parts.world" :as world :use [Home])
+
+; cells of the library that the player and the clock are in, and what is seen
+(const FRAME (: 0x1002 u64)) (const NOW (: 0x1010 u64)) (const PASSED (: 0x1011 u64)) (const DRAWING (: 0x1042 u64))
+(const HELD (: 0x1051 u64)) (const PRESSED (: 0x1052 u64)) (const POINTER (: 0x1053 u64))
+
+;;; A bit for each key, as the fields of `keys` go.
+(defstruct Input [(held i64) (pressed i64) (x f32) (y f32) (passed f64)
+   (now f64)])          ; the time it is in the frame; whoever makes one leaves it 0
+
+(def KEY-CODES [123 0 124 2 126 13 125 1 49 36 7])
+(def KEY-BITS [1 1 2 2 4 4 8 8 16 16 32])
+;;; The key with this number on the keyboard: arrows or WASD, space or return, and X; 0 for others.
+(defn key-bit [(code i64)] (-> i64) (block :found (for [i (range 0 (len KEY-CODES))] (when (= (get KEY-CODES i) code) (return-from :found (get KEY-BITS i)))) 0))
+(const SHIFT 32)
+
+;;; The cells themselves.
+(defstruct Cells [(now (ptr Home)) (passed (ptr Home)) (held (ptr Home)) (pressed (ptr Home)) (pointer (ptr Home))])
+
+;;; What an input writes: leaves, where they are and what goes there.
+(defstruct Write [(type i64) (at i64) (v u64)])
+(defn writes [(c Cells) (input Input)] (-> (ArrayList Write))
+  (let [(mut l) (ArrayList::new [Write] (malloc-allocator))]
+    (put-number! (mut l) (.passed c) 0 (.passed input))
+    (put-number! (mut l) (.now c) 0 (.now input))
+    (put-keys! (mut l) (.held c) (.held input))
+    (put-keys! (mut l) (.pressed c) (.pressed input))
+    (put-number! (mut l) (.pointer c) 0 (cast f64 (.x input)))
+    (put-number! (mut l) (.pointer c) 1 (cast f64 (.y input)))
+    l))
+(defn put-number! [(l (ptr (ArrayList Write))) (h (ptr Home)) (leaf i64) (x f64)] (-> void)
+  (let [s (get (.spots h) leaf)] (push! l (Write :type (.type s) :at (.base s) :v (state/from-number (ty/of-leaf (.type s)) x)))))
+(defn put-keys! [(l (ptr (ArrayList Write))) (h (ptr Home)) (bits i64)] (-> void)
+  (for [i (range 0 (len (.spots h)))]
+    (let [s (get (.spots h) i)] (push! l (Write :type (.type s) :at (.base s) :v (cast u64 (& (>> bits i) 1)))))))
+
+(defn give! [(c Cells) (input Input)] (-> void)
+  (let [(mut l) (writes c input)] (for [x l] (state/write-leaf! (.type x) (.at x) (.v x))) (free! (mut l))))
+(defn now [(c Cells)] (-> f64) (load (cast (ptr f64) (.base (get (.spots (.now c)) 0)))))

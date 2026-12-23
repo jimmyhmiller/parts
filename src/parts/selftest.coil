@@ -1,0 +1,507 @@
+;;; Whether what the engine keeps up to date is what it would be if it were all made anew.
+;;;
+;;; A codebase of random parts is edited at random: functions get other bodies and other
+;;; signatures, shapes gain and lose fields, cells begin otherwise, collections are stored
+;;; otherwise, parts are renamed, taken out and brought back. Every so often all of it is
+;;; read into a new engine from its text, which checks, compiles and runs everything, and
+;;; each problem and each test's outcome must be the same.
+(module parts.selftest)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format format!])
+(import "coil.time" :as time)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [sort])
+(import "coil.primitive" :as p)
+(import "parts.kinds" :as k)
+(import "parts.times" :as times)
+(import "parts.tree" :as tree)
+(import "parts.text" :as text)
+(import "parts.base" :as base :use [Base Part])
+(import "parts.check" :as check)
+(import "parts.types" :as ty)
+(import "parts.world" :as world)
+(import "parts.engine" :as engine :use [Engine])
+(import "parts.library" :as library)
+(import "parts.program" :as program)
+(import "parts.inputs" :as inputs)
+(import "parts.state" :as state)
+(import "parts.edit" :as edit)
+(import "parts.typist" :as typist)
+
+(defstruct Dice [(x u64)])
+(defn roll! [(d (ptr Dice)) (n i64)] (-> i64)
+  (let [(mut x) (.x d)]
+    (set! x (^ x (<< x 13))) (set! x (^ x (>> x 7))) (set! x (^ x (<< x 17)))
+    (set! (.x d) x)
+    (cast i64 (% (>> x 11) (cast u64 n)))))
+
+;;; What a random function takes and gives: letters, n w b for number, whole and yes-no, s for
+;;; the shape Thing, S for one it changes; the first is what it gives.
+(defstruct Gen [(d Dice) (sigs (ArrayList String)) (functions i64) (extra i64)])
+
+(defn pick-letter! [(g (ptr Gen))] (-> u8) (get "nwb" (roll! (field g d) 3)))
+
+(defn signature! [(g (ptr Gen))] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator))]
+    (push! (mut b) (pick-letter! g))
+    (for [_ (range 0 (roll! (field g d) 4))]
+      (push! (mut b) (let [r (roll! (field g d) 6)] (if (= r 0) #\s (if (= r 1) #\S (pick-letter! g))))))
+    (finish! (mut b))))
+
+;;; A random expression that gives `what`, in function `self` with signature `sig`; it calls
+;;; only functions before `self`, so that everything ends.
+(defn expr! [(g (ptr Gen)) (b (ptr StringBuilder)) (what u8) (self i64) (sig String) (deep i64)] (-> void)
+  (let [d (field g d) r (if (<= deep 0) (roll! d 3) (roll! d 12))]
+    (cond
+      (= what #\s) (block :some
+                     (for [i (range 1 (len sig))] (when (and (or (= (get sig i) #\s) (= (get sig i) #\S)) (= (roll! d 2) 0)) (format! b "p{}" i) (return-from :some 0)))
+                     (push-str! b "(Thing :a ") (expr! g b #\n self sig (- deep 1)) (push-str! b ")") 0)
+      (= r 0) (do (literal! g b what) 0)
+      (= r 1) (block :found
+                (for [i (range 1 (len sig))] (when (and (= (get sig i) what) (= (roll! d 2) 0)) (format! b "p{}" i) (return-from :found 0)))
+                (literal! g b what) 0)
+      (= r 2) (do (case what
+                    #\n (push-str! b "(. cell-t a)") #\w (push-str! b (if (= (roll! d 2) 0) "cell-w" "(pipe (from t things) (count))"))
+                    (push-str! b "(> cell-w 3)")) 0)
+      (< r 6) (do (call! g b what self sig deep) 0)
+      (= r 6) (do (push-str! b "(if ") (expr! g b #\b self sig (- deep 1)) (push! b #\space) (expr! g b what self sig (- deep 1)) (push! b #\space) (expr! g b what self sig (- deep 1)) (push! b #\)) 0)
+      (= r 7) (do (push-str! b "(table (when ") (expr! g b #\b self sig (- deep 1)) (push-str! b " choice-c) (case (cells yes any) ") (expr! g b what self sig (- deep 1))
+                  (push-str! b ") (case (cells any (is Red)) ") (expr! g b what self sig (- deep 1))
+                  (if (= (roll! d 6) 0) (push-str! b "))") (do (push-str! b ") (case (cells no any) ") (expr! g b what self sig (- deep 1)) (push-str! b "))"))) 0)
+      (= r 8) (do (push-str! b "(do (let v ") (expr! g b what self sig (- deep 1)) (push-str! b ") v)") 0)
+      (= r 9) (do (case what
+                    #\n (do (push-str! b "(pipe (from t things) (where ") (expr! g b #\b self sig 0) (push-str! b ") (sum (. t a)))"))
+                    #\w (do (push-str! b "(pipe (range i 0 4) (sum (* i ") (expr! g b #\w self sig 0) (push-str! b ")))"))
+                    (do (push-str! b "(pipe (from t things) (where (> (. t a) ") (expr! g b #\n self sig 0) (push-str! b ")) (some))"))) 0)
+      :else (do (case what
+                  #\n (two! g b (get ["+" "-" "*" "min" "max"] (roll! d 5)) #\n self sig deep)
+                  #\w (two! g b (get ["+" "-" "*" "min" "/"] (roll! d 5)) #\w self sig deep)
+                  (if (= (roll! d 2) 0) (two! g b (get ["and" "or" "="] (roll! d 3)) #\b self sig deep) (two! g b (get ["<" ">" "="] (roll! d 3)) #\w self sig deep))) 0)))
+  (do))
+(defn two! [(g (ptr Gen)) (b (ptr StringBuilder)) (op String) (of u8) (self i64) (sig String) (deep i64)] (-> void)
+  (format! b "({} " op) (expr! g b of self sig (- deep 1)) (push! b #\space) (expr! g b of self sig (- deep 1)) (push! b #\)))
+(defn literal! [(g (ptr Gen)) (b (ptr StringBuilder)) (what u8)] (-> void)
+  (let [r (roll! (field g d) 40)]
+    (cond (= r 39) (push-str! b "?")
+          (= what #\n) (format! b "{}.5" (% r 9))
+          (= what #\w) (format! b "{}" (% r 9))
+          :else (push-str! b (if (= (& r 1) 0) "yes" "no")))
+    (do)))
+
+(defn call! [(g (ptr Gen)) (b (ptr StringBuilder)) (what u8) (self i64) (sig String) (deep i64)] (-> void)
+  (block :done
+    (for [_ (range 0 8)]
+      (when (> self 0)
+        (let [f (roll! (field g d) self) s (get (.sigs g) f)]
+          (when (and (= (get s 0) what) (block :no (for [c (bytes s)] (when (= c #\S) (return-from :no false))) true))
+            (format! b "(f{}" f)
+            (for [i (range 1 (len s))] (push! b #\space) (expr! g b (get s i) self sig (- deep 1)))
+            (push! b #\))
+            (return-from :done 0)))))
+    (literal! g b what)
+    0)
+  (do))
+
+(defn type-text [(c u8)] (-> String) (case c #\n "number" #\w "whole" #\b "yes-no" "Thing"))
+
+(defn function! [(g (ptr Gen)) (self i64)] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) sig (get (.sigs g) self)]
+    (push-str! (mut b) "(function (params")
+    (for [i (range 1 (len sig))] (format! (mut b) " ({} p{} {})" (if (= (get sig i) #\S) "change" "param") i (type-text (get sig i))))
+    (format! (mut b) ") {} (do" (type-text (get sig 0)))
+    (for [i (range 1 (len sig))]
+      (when (= (get sig i) #\S)
+        (format! (mut b) " (set (. p{} {}) " i (if (= (roll! (field g d) 2) 0) "a" "b"))
+        (expr! g (mut b) #\n self sig 1)
+        (push-str! (mut b) ")")))
+    (when (= (roll! (field g d) 5) 0)
+      (push-str! (mut b) (get [" (set cell-w (+ cell-w 1))" " (add things (Thing :a 2.5))" " (clear near)" " (pipe (from t things) (where (> (. t a) 3.0)) (each (remove t)))"] (roll! (field g d) 4))))
+    ; a function before this one that changes a Thing
+    (when (and (> self 0) (= (roll! (field g d) 3) 0))
+      (let [f (roll! (field g d) self) s (get (.sigs g) f)]
+        (push-str! (mut b) " (var z (Thing)) ")
+        (format! (mut b) "(f{}" f)
+        (for [i (range 1 (len s))] (push! (mut b) #\space) (if (= (get s i) #\S) (push-str! (mut b) "z") (expr! g (mut b) (get s i) self sig 1)))
+        (push-str! (mut b) ") (set (. cell-t a) (. z a))")))
+    (push! (mut b) #\space)
+    (expr! g (mut b) (get sig 0) self sig 4)
+    (push-str! (mut b) "))")
+    (finish! (mut b))))
+
+(defn test! [(g (ptr Gen))] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) f (roll! (field g d) (.functions g)) s (get (.sigs g) f)]
+    (push-str! (mut b) "(test (do (var z (Thing)) (expect ")
+    (format! (mut b) "(f{}" f)
+    (for [i (range 1 (len s))] (push! (mut b) #\space) (if (= (get s i) #\S) (push-str! (mut b) "z") (expr! g (mut b) (get s i) 0 "n" 0)))
+    (push-str! (mut b) ") ")
+    (literal! g (mut b) (get s 0))
+    (push-str! (mut b) ")))")
+    (finish! (mut b))))
+
+(defn thing! [(g (ptr Gen))] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) r (roll! (field g d) 8)]
+    (push-str! (mut b) "(shape (field a#1 number 1.0)")
+    (when (!= r 0) (push-str! (mut b) " (field b#2 number 2.0)"))
+    (for [i (range 0 (roll! (field g d) 4))] (format! (mut b) " (field x{}#{} {} {})" i (+ i 10) (if (= r 1) "whole" "number") (if (= r 1) "3" "0.5")))
+    (push-str! (mut b) ")")
+    (finish! (mut b))))
+(defn things! [(g (ptr Gen))] (-> String)
+  (let [r (roll! (field g d) 6)]
+    (format (malloc-allocator) "(collection Thing {} (stored {}){})" (if (= (& r 1) 0) "near" "far") (if (< r 3) "rows" "columns")
+      (get [" (rows (Thing :a 1.5))" "" " (rows (Thing :a 1.5) (Thing :a 4.5) (Thing))"] (roll! (field g d) 3)))))
+(defn cell! [(g (ptr Gen)) (which i64)] (-> String)
+  (if (= which 0) (format (malloc-allocator) "(one whole {} {})" (if (= (roll! (field g d) 2) 0) "near" "far") (roll! (field g d) 9))
+      (format (malloc-allocator) "(one Thing near (Thing :a {}.5))" (roll! (field g d) 9))))
+
+(defn tree-of! [(s String)] (-> (ptr tree/Tree))
+  (match (text/tree-from s)
+    (Ok [t] (do (tree/number-members! t) (tree/resolve-here! t) t))
+    (Err [f] (panic "a random part cannot be read, at {} of {}: {}" (.at f) s (.says f)))))
+(defn put! [(e (ptr Engine)) (name String) (s String)] (-> void)
+  (let [p (base/find-name (.b e) name) t (tree-of! s)]
+    (if (base/there? p) (engine/replace! e p t) (do (engine/add-part! e (text/copy name) t) (do)))))
+(defn name-of [(what String) (i i64)] (-> String) (format (malloc-allocator) "{}{}" what i))
+
+(defn build! [(g (ptr Gen)) (e (ptr Engine)) (functions i64) (tests i64)] (-> void)
+  (library/load! (.b e))
+  (engine/arrived! e 0)
+  (put! e "far" "(region forever)")
+  (put! e "near" "(region far)")
+  (put! e "Thing" (thing! g))
+  (put! e "things" (things! g))
+  (put! e "cell-w" (cell! g 0))
+  (put! e "cell-t" (cell! g 1))
+  (put! e "Choice" "(choice (variant Red) (variant Green (field n whole)) (variant Blue (field p number) (field q number)))")
+  (put! e "choice-c" "(one Choice far (Choice.Green :n 3))")
+  (for [i (range 0 functions)] (push! (field g sigs) (signature! g)) (put! e (name-of "f" i) (function! g i)))
+  (set! (.functions g) functions)
+  (for [i (range 0 tests)] (put! e (name-of "t" i) (test! g))))
+
+;;; One random edit; says what it was.
+(defn edit! [(g (ptr Gen)) (e (ptr Engine)) (tests i64)] (-> String)
+  (let [d (field g d) r (roll! d 20) f (roll! d (.functions g)) a (malloc-allocator)]
+    (cond
+      (< r 9) (do (put! e (name-of "f" f) (function! g f)) (format a "another body for f{}" f))
+      (< r 11) (do (set! (field g sigs) f (signature! g)) (put! e (name-of "f" f) (function! g f)) (format a "another signature for f{}" f))
+      (= r 11) (do (put! e "Thing" (thing! g)) "another Thing")
+      (= r 12) (do (put! e "things" (things! g)) "things stored otherwise")
+      (= r 13) (do (put! e "cell-w" (cell! g 0)) "cell-w begins otherwise")
+      (= r 14) (do (put! e "cell-t" (cell! g 1)) "cell-t begins otherwise")
+      (= r 15) (do (put! e (name-of "t" (roll! d tests)) (test! g)) "another test")
+      (< r 18)
+        (let [p (base/find-name (.b e) (name-of "f" f))]
+          (if (base/there? p) (do (engine/set-gone! e p true) (format a "f{} taken out" f)) "nothing"))
+      (= r 18)
+        ; bring back everything that is out
+        (do (for [p (.parts (.b e))] (when (and (.gone p) (not (base/there? (base/find-name (.b e) (.name p))))) (engine/set-gone! e p false))) "all brought back")
+      :else (let [p (base/find-name (.b e) (name-of "f" f)) q (base/find-name (.b e) (name-of "g" f))]
+              (cond (base/there? p) (engine/rename! e p (name-of "g" f))
+                    (base/there? q) (engine/rename! e q (name-of "f" f))
+                    :else (do))
+              (format a "f{} renamed" f)))))
+
+(defn all-text [(b (ptr Base))] (-> String)
+  (let [(mut s) (StringBuilder::new (malloc-allocator))]
+    (for [p (.parts b)] (unless (or (.library p) (.gone p)) (push-str! (mut s) (base/part-text b p))))
+    (finish! (mut s))))
+
+;;; Compares with an engine that begins from the text of it all; gives how many differences
+;;; there are, and says them.
+(defn differences [(e (ptr Engine))] (-> i64)
+  (let [b (base/new-base "") n (engine/engine b) (mut wrong) 0 s (all-text (.b e))]
+    (library/load! b)
+    (match (base/read-parts! b s false) (Ok [_] 0) (Err [f] (panic "a codebase cannot be read again, at {}: {}" (.at f) (.says f))))
+    (engine/arrived! n 0)
+    (engine/run-tests! n true)
+    (for [q (.parts b)]
+      (let [p0 (base/find-id (.b e) (.id q)) c0 (engine/check-of p0) c1 (engine/check-of q)]
+        (when (!= (len (.problems c0)) (len (.problems c1)))
+          (set! wrong (+ wrong 1))
+          (println "    {} has {} problems, and made anew {}" (.name q) (len (.problems c0)) (len (.problems c1)))
+          (for [x (.problems c0)] (println "      has {}" (.says x)))
+          (for [x (.problems c1)] (println "      anew {}" (.says x)))
+          (println "{}" (base/part-text (.b e) p0)))))
+    (set! wrong (+ wrong (other-outcomes e n "made anew")))
+    (engine/run-fast! n)
+    (set! wrong (+ wrong (other-outcomes e n "fast")))
+    (engine/close! n)
+    wrong))
+;;; Says which tests came out otherwise in `n`.
+(defn other-outcomes [(e (ptr Engine)) (n (ptr Engine)) (how String)] (-> i64)
+  (let [(mut wrong) 0]
+    (for [q (.parts (.b n))]
+      (when (= (base/root-kind q) k/TEST)
+        (let [o0 (engine/outcome-of e (.id q)) o1 (engine/outcome-of n (.id q)) place0 (where-stopped e o0) place1 (where-stopped n o1)]
+          (when (or (!= (.why o0) (.why o1)) (!= (.signal o0) (.signal o1)) (and (!= (.why o0) world/FINE) (or (!= (.part o0) (.part o1)) (!= place0 place1))) (not (same-list? (field o0 leaves) (field o1 leaves))))
+            (set! wrong (+ wrong 1))
+            (println "    {}: {} at {} of {}, and {}: {} at {} of {}" (.name q) (world/stop-text (.why o0)) place0 (base/name-of (.b e) (.part o0)) how
+               (world/stop-text (.why o1)) place1 (base/name-of (.b n) (.part o1)))
+            (for [x (.leaves o0)] (print " {:x}" x)) (print " |") (for [x (.leaves o1)] (print " {:x}" x)) (println "")
+            0))))
+    wrong))
+(defn where-stopped [(e (ptr Engine)) (o (ptr engine/Outcome))] (-> u64)
+  (let [p (base/find-id (.b e) (.part o))]
+    (if (or (not (base/there? p)) (= (.why o) world/FINE) (>= (.node o) (tree/size (.tree p)))) 0 (tree/mix-text 1 (text/to-text (.tree p) (.node o))))))
+(defn same-list? [(a (ptr (ArrayList i64))) (b (ptr (ArrayList i64)))] (-> bool)
+  (and (= (len a) (len b)) (block :same (for [i (range 0 (len a))] (when (!= (get a i) (get b i)) (return-from :same false))) true)))
+
+;;; `rounds` of `edits` edits, tests run after each, compared after each round.
+;;; Writes every part as its file would be, reads them into another codebase in any order, and
+;;; counts those of which something else is said there.
+(defn reread! [(g (ptr Gen)) (e (ptr Engine))] (-> i64)
+  (let [(mut texts) (ArrayList::new [String] (malloc-allocator)) b (base/new-base "") f (engine/engine b) (mut n) 0]
+    (library/load! b)
+    (for [p (.parts (.b e))] (unless (or (.library p) (.gone p)) (push! (mut texts) (base/part-text (.b e) p))))
+    (for [i (range 1 (len texts))] (let [j (roll! (field g d) (+ i 1)) x (get texts i)] (set! (mut texts) i (get texts j)) (set! (mut texts) j x)))
+    (for [x texts] (match (base/read-parts! b x false) (Ok [_] (do)) (Err [w] (do (println "  {}, at {}: {}" (.says w) (.at w) x) (set! n (+ n 1))))))
+    (engine/arrived! f 0)
+    (engine/run-tests! f true)
+    (engine/settle! e)
+    (for [p (.parts (.b e))]
+      (unless (or (.library p) (.gone p))
+        (let [q (base/find-id b (.id p))]
+          (if (not (base/there? q)) (set! n (+ n 1))
+              (when (or (!= (len (.problems (engine/check-of p))) (len (.problems (engine/check-of q))))
+                        (and (= (base/root-kind p) k/TEST) (!= (.why (engine/outcome-of e (.id p))) (.why (engine/outcome-of f (.id p))))))
+                (println "  {} says {} things, and {} when read again" (.name p) (len (.problems (engine/check-of p))) (len (.problems (engine/check-of q))))
+                (set! n (+ n 1)))))))
+    (engine/close! f)
+    n))
+
+(defn random! [(seed i64) (functions i64) (tests i64) (rounds i64) (edits i64)] (-> i64)
+  (let [(mut g) (Gen :d (Dice :x (+ 0x9E3779B97F4A7C15 (cast u64 (* seed 7919)))) :sigs (ArrayList::new [String] (malloc-allocator)) :functions 0 :extra 0)
+        b (base/new-base "") e (engine/engine b) (mut wrong) 0 (mut ran) 0 (mut last) ""]
+    (build! (mut g) e functions tests)
+    (engine/run-tests! e false)
+    (set! wrong (differences e))
+    (for [r (range 0 rounds)]
+      (when (= wrong 0)
+        (for [_ (range 0 edits)]
+          (set! last (edit! (mut g) e tests))
+          (set! ran (+ ran (engine/run-tests! e false))))
+        (set! wrong (differences e))
+        (when (> wrong 0) (println "  seed {}, round {}, the last edit: {}" seed r last))))
+    (let [n (reread! (mut g) e)] (when (> n 0) (set! wrong (+ wrong n)) (println "  seed {}: {} parts are not the same when read again" seed n)))
+    (let [(mut passed) 0]
+      (for [p (.parts b)] (when (and (= (base/root-kind p) k/TEST) (engine/passed? (engine/outcome-of e (.id p)))) (set! passed (+ passed 1))))
+      (println "seed {}: {} edits, {} differences; {} of {} tests ran after each on average; {} pass at the end" seed (* rounds edits) wrong (/ ran (+ 1 (* rounds edits))) tests passed))
+    (engine/close! e)
+    wrong))
+
+;;; ---- how long it takes --------------------------------------------------------------------------
+
+(defn since [(t i64)] (-> f64) (/ (cast f64 (- (engine/worked) t)) 1000.0))
+(defn say-times [(what String) (l (ptr (ArrayList f64)))] (-> void)
+  (sort (slice l) (fnptr-of times/by-size))
+  (println "  {}: median {:.0} us, 9 in 10 below {:.0}, 99 in 100 below {:.0}, most {:.0}" what (get l (/ (len l) 2)) (get l (/ (* 9 (len l)) 10)) (get l (/ (* 99 (len l)) 100)) (get l (- (len l) 1))))
+
+;;; A codebase of random functions, all compiled to be fast as a running program has them, and
+;;; how long it takes from another body for one until everything runs as it says; and with its
+;;; tests, until their outcomes are known. The times are the engine's own work: not what else
+;;; the computer does meanwhile, nor the running of the tests, which is elsewhere.
+(defn times! [(functions i64) (tests i64) (edits i64)] (-> i64)
+  (let [(mut g) (Gen :d (Dice :x 0x1234567) :sigs (ArrayList::new [String] (malloc-allocator)) :functions 0 :extra 0)
+        b (base/new-base "") e (engine/engine b) (mut live) (ArrayList::new [f64] (malloc-allocator)) (mut tested) (ArrayList::new [f64] (malloc-allocator))
+        (mut ran) 0 start (engine/worked)]
+    (build! (mut g) e functions tests)
+    (engine/settle! e)
+    (println "{} functions and {} tests: {:.1} ms to read and check" functions tests (/ (since start) 1000.0))
+    (let [t (engine/worked)]
+      (for [p (.parts b)] (when (= (base/root-kind p) k/FUNCTION) (engine/ready! e (world/slot! (.w e) (.id p) world/MAIN) world/FAST)))
+      (println "  {:.1} ms until all of it can run" (/ (since t) 1000.0))
+      (engine/rest! e)
+      (println "  {:.1} ms to compile all of it to be fast ({} functions): {:.1} making CIR, {:.1} compiling it, {} values" (/ (since t) 1000.0) (.compiled e)
+         (/ (cast f64 (.emitting e)) 1000000.0) (/ (cast f64 (.coding e)) 1000000.0) (.values e)))
+    (let [t (engine/worked) before (.compiled e) n (engine/run-tests! e false)]
+      (println "  {:.1} ms to compile it to be tested ({} functions) and run {} tests" (/ (since t) 1000.0) (- (.compiled e) before) n))
+    (let [t (engine/worked) n (engine/run-tests! e false)] (println "  {:.1} ms to find that {} tests need to run" (/ (since t) 1000.0) n))
+    (let [t (engine/worked) n (engine/run-tests! e true)] (println "  {:.1} ms to run all {} tests, nothing to compile" (/ (since t) 1000.0) n))
+    (let [before (.compiled e)]
+      (for [_ (range 0 edits)]
+        (let [f (roll! (field g d) functions) t (tree-of! (function! (mut g) f)) p (base/find-name b (name-of "f" f)) s0 (engine/worked)]
+          (engine/replace! e p t)
+          (engine/settle! e)
+          (engine/refresh! e)
+          (push! (mut live) (since s0))
+          (set! ran (+ ran (engine/run-tests! e false)))
+          (push! (mut tested) (since s0))))
+      (println "  after {} edits of one function: {:.1} functions compiled and {:.1} tests run each, on average" edits (/ (cast f64 (- (.compiled e) before)) (cast f64 edits)) (/ (cast f64 ran) (cast f64 edits))))
+    (let [t (engine/worked) n (.compiled e)] (engine/rest! e) (println "  {:.1} ms afterwards to put what was edited in place of calls again ({} functions)" (/ (since t) 1000.0) (- (.compiled e) n)))
+    (say-times "edit until the program runs it" (mut live))
+    (say-times "edit until its tests are known" (mut tested))
+    (engine/close! e)
+    0))
+
+;;; ---- a program that is edited while it runs --------------------------------------------------------
+
+(defn must [(what String) (holds bool)] (-> i64)
+  (println "  {} {}" (if holds "ok  " "FAIL") what)
+  (if holds 0 1))
+
+;;; The number a cell holds, or that a leaf of a row does.
+(defn leaf [(e (ptr Engine)) (name String) (row i64) (n i64)] (-> f64)
+  (let [h (world/home-of (base/find-name (.b e) name)) s (get (.spots h) n)]
+    (state/as-number (ty/of-leaf (.type s)) (state/read-leaf (.type s) (+ (.base s) (* row (.stride s)))))))
+(defn frames! [(p (ptr program/Program)) (n i64)] (-> void)
+  (for [_ (range 0 n)] (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.125 :now 0.0)) 0))
+
+(defn live! [] (-> i64)
+  (let [b (base/new-base "") e (engine/engine b) p (program/program e) (mut bad) 0]
+    (library/load! b)
+    (engine/arrived! e 0)
+    (put! e "level" "(region forever)")
+    (put! e "Ball" "(shape (field x#1 number) (field speed#2 number 2.0))")
+    (put! e "balls" "(collection Ball level (stored rows) (rows (Ball :x 1.0) (Ball :x 5.0 :speed 1.0)))")
+    (put! e "count" "(one whole level 0)")
+    (put! e "play" "(function (params) nothing (do (set count (+ count 1)) (pipe (from q balls) (each (set (. q x) (+ (. q x) (. q speed)))))))")
+    (frames! p 3)
+    (set! bad (+ bad (must "three frames ran" (and (= (leaf e "count" 0 0) 3.0) (= (leaf e "balls" 0 0) 7.0) (= (leaf e "balls" 1 0) 8.0)))))
+    (put! e "play" "(function (params) nothing (do (set count (+ count 10)) (pipe (from q balls) (each (set (. q x) (- (. q x) (. q speed)))))))")
+    (frames! p 1)
+    (set! bad (+ bad (must "an edit takes effect in the next frame, and the state stays" (and (= (leaf e "count" 0 0) 13.0) (= (leaf e "balls" 0 0) 5.0)))))
+    (put! e "Ball" "(shape (field size#3 number 4.0) (field speed#2 number 2.0) (field x#1 number))")
+    (frames! p 1)
+    (set! bad (+ bad (must "a shape gains a field and is put in another order while it runs" (and (= (leaf e "balls" 0 0) 4.0) (= (leaf e "balls" 0 2) 3.0) (= (leaf e "balls" 1 1) 1.0)))))
+    (put! e "balls" "(collection Ball level (stored columns) (rows (Ball :x 1.0) (Ball :x 5.0 :speed 1.0)))")
+    (frames! p 1)
+    (set! bad (+ bad (must "it is stored in columns instead" (and (= (leaf e "balls" 0 2) 1.0) (= (leaf e "balls" 1 2) 5.0)))))
+    (put! e "Ball" "(shape (field size#3 whole 4) (field place#4 number 9.0) (field x#1 number))")
+    (frames! p 1)
+    (set! bad (+ bad (must "what uses a field that went away stops the program, and says where" (and (.any (.stop p)) (= (.part (.stop p)) (.id (base/find-name b "play")))))))
+    (put! e "play" "(function (params) nothing (pipe (from q balls) (each (set (. q x) ?))))")
+    (program/again! p)
+    (set! bad (+ bad (must "so does a hole" (and (.any (.stop p)) (= (.why (.stop p)) world/UNFINISHED)))))
+    (put! e "play" "(function (params) nothing (do (set count (+ count 1)) (pipe (from q balls) (each (set (. q x) (+ (. q x) 100.0))))))")
+    (program/again! p)
+    (set! bad (+ bad (must "and once it is filled in the frame is done again" (and (not (.any (.stop p))) (= (leaf e "balls" 0 2) 101.0) (= (leaf e "balls" 0 1) 9.0) (= (leaf e "balls" 0 0) 4.0)))))
+    ; b is made from a, which comes after it; each clearing has to start both, whichever way they are compiled
+    (put! e "round" "(region level)")
+    (put! e "b" "(one whole round (+ a 1))")
+    (put! e "a" "(one whole round 5)")
+    (put! e "seen" "(one whole level 0)")
+    (put! e "look" "(function (params) whole (+ (* 100 a) b))")
+    (put! e "play" "(function (params) nothing (do (set count (+ count 1)) (clear round) (set seen (look)) (set a 9) (set b 9) (pipe (from q balls) (each (set (. q x) (+ (. q x) 0.0))))))")
+    (frames! p 2)
+    (set! bad (+ bad (must "clearing starts what is made from another, in plain code" (= (leaf e "seen" 0 0) 506.0))))
+    (engine/rest! e)
+    (frames! p 2)
+    (set! bad (+ bad (must "and in fast code" (= (leaf e "seen" 0 0) 506.0))))
+    (put! e "look" "(function (params) whole (+ (* 1000 a) b))")
+    (frames! p 1)
+    (set! bad (+ bad (must "and when one of both is of each sort" (= (leaf e "seen" 0 0) 5006.0))))
+    (put! e "play" "(function (params) nothing (do (set count (+ count 1)) (pipe (from q balls) (each (set (. q x) (+ (. q x) 100.0))))))")
+    (let [n (.at p) c (leaf e "count" 0 0)]
+      (program/go-to! p 1 1)
+      (set! bad (+ bad (must "it goes back to its second frame" (= (leaf e "count" 0 0) 2.0))))
+      (program/go-to! p 0 (- n 1))
+      (set! bad (+ bad (must "and does all again as it is now" (and (= (leaf e "count" 0 0) (cast f64 n)) (= (leaf e "balls" 0 2) (+ 1.0 (* 100.0 (cast f64 n))))))))
+      (let [_ c] 0))
+    ; what the player does and how long a frame is
+    (put! e "heard" "(one number forever 0.0)")
+    (put! e "play" "(function (params) nothing (do (set heard (+ heard passed)) (if (. pressed action) (set heard (+ heard (. pointer y))) (set heard heard))))")
+    (program/frame! p (inputs/Input :held 0 :pressed 16 :x (: 3.0 f32) :y (: 40.0 f32) :passed 0.5 :now 0.0))
+    (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 3.0 f32) :y (: 40.0 f32) :passed 0.25 :now 0.0))
+    (set! bad (+ bad (must "a frame is told how long it is, where the pointer is and what was pressed" (= (leaf e "heard" 0 0) 40.75))))
+    ; what each piece of a function came to, in the last frame or in a test
+    (put! e "twice" "(function (params (param n whole)) whole (* n 2))")
+    (put! e "play" "(function (params) nothing (do (set count (twice 21)) (pipe (from q balls) (each (set (. q x) (+ (. q x) 100.0))))))")
+    (put! e "thrice" "(function (params (param n whole)) whole (* n 3))")
+    (put! e "t-thrice" "(test (expect (thrice 5) 15))")
+    (engine/run-tests! e false)
+    (engine/watch! e (base/find-name b "twice") true)
+    (engine/watch! e (base/find-name b "play") true)
+    (engine/watch! e (base/find-name b "thrice") true)
+    (frames! p 1)
+    (let [before (leaf e "balls" 0 2)]
+      (program/watch! p)
+      (let [q (base/find-name b "twice") play (base/find-name b "play") t (base/find-name b "thrice") root (tree/kid (.tree q) (base/root q) 2) in (tree/kid (.tree q) (tree/kid (.tree q) (base/root q) 0) 0)
+            pipe (tree/kid (.tree play) (tree/kid (.tree play) (base/root play) 2) 1)]
+        (set! bad (+ bad (must "a watched function shows its input, its result and how often it ran" (and (= (program/seen e q root 0) 1) (and (= (program/seen e q root 1) 42) (= (program/seen e q in 1) 21))))))
+        (set! bad (+ bad (must "a watched pipeline shows how many rows came to each step" (and (= (program/seen e play (tree/kid (.tree play) pipe 0) 0) 2) (= (program/seen e play (tree/kid (.tree play) pipe 1) 0) 2)))))
+        (set! bad (+ bad (must "what no frame uses is seen in its test" (= (program/seen e t (tree/kid (.tree t) (base/root t) 2) 1) 15))))
+        (set! bad (+ bad (must "watching changes nothing in the program" (= (leaf e "balls" 0 2) before))))))
+    ; going back to where something changed, mending it, and doing the same again
+    (put! e "balls" "(collection Ball level (stored columns) (rows))")
+    (program/restart! p)
+    (put! e "Lamp" "(shape (field id#1 whole) (field mind#2 Mind (Mind.Off)))")
+    (put! e "Mind" "(machine (change q Lamp) (events) (state Off (fields) (after 1.0 (to On))) (state On (fields)))")
+    (put! e "lamps" "(collection Lamp level (stored rows) (rows (Lamp :id 1) (Lamp :id 2)))")
+    (put! e "play" "(function (params) nothing (pipe (from q lamps) (each (step q))))")
+    (frames! p 24)
+    (let [m (.marks p) lamps (.id (base/find-name b "lamps")) n (len m) first (if (> n 0) (.frame (get m 0)) -1)]
+      (set! bad (+ bad (must "it is noted when each row goes to another state" (and (= n 2) (and (= (.part (get m 1)) lamps) (and (= (.row (get m 1)) 1) (= (.to (get m 1)) 1)))))))
+      (program/go-to! p 3 3)
+      (put! e "Mind" "(machine (change q Lamp) (events) (state Off (fields) (after 2.0 (to On))) (state On (fields)))")
+      (while (program/replay! p) 0)
+      (let [m (.marks p)]
+        (set! bad (+ bad (must "and otherwise when the same is done again after an edit" (and (= (.at p) 24) (and (= (len m) 2) (= (.frame (get m 0)) (+ first 8)))))))))
+    (put! e "forever-more" "(function (params) nothing (while yes (set count (+ count 1))))")
+    (put! e "play" "(function (params) nothing (forever-more))")
+    (frames! p 1)
+    (set! bad (+ bad (must "a frame without end is ended" (and (.any (.stop p)) (= (.signal (.stop p)) -1)))))
+    (put! e "play" "(function (params) nothing (set count 77))")
+    (program/again! p)
+    (set! bad (+ bad (must "and goes on after an edit" (= (leaf e "count" 0 0) 77.0))))
+    (engine/close! e)
+    bad))
+
+;;; Presses keys at random in the kinds of a codebase, with all that follows from each; then
+;;; undoes them, after which every part must say what it said.
+(defn kinds! [(e (ptr Engine)) (seed i64) (presses i64)] (-> i64)
+  (let [b (.b e) (mut d) (typist/Dice :x (cast u64 (+ (* seed 7919) 12345))) (mut kinds) (ArrayList::new [(ptr Part)] (malloc-allocator)) (mut all) 0 (mut bad) 0 (mut runs) 0]
+    (for [_ (range 0 200)] (typist/roll! (mut d) 2))
+    (for [p (.parts b)] (when (= (base/root-kind p) k/KIND) (push! (mut kinds) p)))
+    (while (and (< all presses) (= bad 0))
+      (let [p (get kinds (typist/roll! (mut d) (len kinds))) ed (edit/edit b (tree/same-tree (.tree p))) (mut typed) (StringBuilder::new (malloc-allocator))
+            before (all-texts b) (mut spots) (edit/spots ed)]
+        ; from anywhere in it
+        (set! (.at ed) (get spots (typist/roll! (mut d) (len spots))))
+        (free! (mut spots))
+        (block :one
+          (for [_ (range 0 12)]
+            (set! all (+ all 1))
+            (if (= (typist/roll! (mut d) 4) 0)
+                (let [key (get [edit/ENTER edit/TAB edit/BACKSPACE edit/WIDER edit/BACKSPACE edit/EARLIER edit/LATER edit/DELETE] (typist/roll! (mut d) 8))]
+                  (format! (mut typed) "<{}>" key)
+                  (edit/key! ed key)
+                  (follow! e p ed))
+                (let [w (get typist/KIND-WORDS (typist/roll! (mut d) (len typist/KIND-WORDS)))]
+                  (push-str! (mut typed) w)
+                  (for [c (bytes w)] (edit/type! ed c) (follow! e p ed))))
+            (let [w (all-right b)]
+              (when (> (len w) 0)
+                (println "seed {}, {}: {}\n  keys: {}" seed (.name p) w (as-str typed))
+                (set! bad (+ bad 1)) (return-from :one 0))))
+          (when (= (typist/roll! (mut d) 8) 0) (engine/run-tests! e false) (set! runs (+ runs 1)))
+          (edit/key! ed edit/ESCAPE)
+          (while (> (len (.past ed)) 0) (edit/key! ed edit/UNDO) (follow! e p ed))
+          (let [after (all-texts b)]
+            (when (!= after before) (println "seed {}, {}: undoing all of it gives something else\n  keys: {}\n{}" seed (.name p) (as-str typed) (first-difference before after)) (set! bad (+ bad 1))))
+          0)))
+    (println "seed {}: {} keys pressed in kinds, tests run {} times, {} went wrong" seed all runs bad)
+    bad))
+(defn follow! [(e (ptr Engine)) (p (ptr Part)) (ed (ptr edit/Edit))] (-> void)
+  (engine/replace! e p (edit/shown ed))
+  (engine/settle! e)
+  (edit/absorb! ed (.tree p)))
+(defn all-texts [(b (ptr base/Base))] (-> String)
+  (let [(mut s) (StringBuilder::new (malloc-allocator))]
+    (for [p (.parts b)] (when (and (= (.made-by p) 0) (not (.gone p))) (push-str! (mut s) (base/part-text b p))))
+    (finish! (mut s))))
+;;; What is wrong with a codebase whatever its kinds say: something in no form, or that cannot be read.
+(defn all-right [(b (ptr base/Base))] (-> String)
+  (block :bad
+    (for [p (.parts b)]
+      (unless (.gone p)
+        (when (tree/outdated? (.tree p)) (return-from :bad (format (malloc-allocator) "{} is not in the forms there are" (.name p))))
+        (when (= (.made-by p) 0)
+          (let [says (text/to-text (.tree p) (base/root p))]
+            (match (text/tree-from says)
+              (Err [f] (return-from :bad (format (malloc-allocator) "{} cannot be read: {}\n{}" (.name p) (.says f) says)))
+              (Ok [t] (do (when (!= (text/to-text t (.root t)) says) (return-from :bad (format (malloc-allocator) "{} is read as something else\n{}\n{}" (.name p) says (text/to-text t (.root t))))) (tree/free-tree! t))))))))
+    ""))
+(defn first-difference [(a String) (b String)] (-> String)
+  (let [(mut i) 0]
+    (while (and (< i (min (len a) (len b))) (= (get a i) (get b i))) (set! i (+ i 1)))
+    (format (malloc-allocator) "  was:  {}\n  now:  {}" (sub a (max 0 (- i 200)) (min (len a) (+ i 200))) (sub b (max 0 (- i 200)) (min (len b) (+ i 200))))))

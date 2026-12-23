@@ -1,0 +1,52 @@
+; What a choice's variants all have, the field of something that is of a type, and stops.
+(part clock (one precise forever 3.5))
+(part Light (choice
+  (field since precise clock) (field turns whole 7)
+  (variant Off)
+  (variant On (field bright number) (field far precise 2.0))
+  (variant Blinking (field every number 0.5) (field on yes-no yes))))
+(part Lamp (shape (field at number 0.0) (field light Light (Light.Off)) (field price whole 12)))
+(part lamp (one Lamp forever (Lamp)))
+(part lamps (collection Lamp forever (stored columns) (rows (Lamp) (Lamp :light (Light.On :bright 4.0)))))
+(part turn-on (function (params (change l Lamp) (param bright number)) nothing (set (its Light l) (Light.On :bright bright))))
+(part brightness (function (params (param l Light)) number
+  (table (when l) (case (cells (is On (as o))) (* (. o bright) (number-of (. o far)))) (case (cells any) 0.0))))
+
+(part all-have-it (test (do (expect (. (. lamp light) since) 3.5) (expect (. (. lamp light) turns) 7))))
+(part on-making-one (test (do (set clock 9.25) (turn-on lamp 2.0) (expect (. (. lamp light) since) 9.25) (expect (brightness (. lamp light)) 4.0))))
+(part one-is-set (test (do
+  (turn-on lamp 2.0)
+  (set (. (. lamp light) turns) 40)
+  (expect (. (. lamp light) turns) 40)
+  (expect (brightness (. lamp light)) 4.0)
+  (expect (. lamp price) 12))))
+(part held-of-it-is-itself (test (expect (. (its Light (its Light lamp)) turns) 7)))
+(part held-in-a-value (test (expect (. (its Light (Lamp :light (Light.Blinking))) turns) 7)))
+(part in-rows (test (expect (pipe (from l lamps) (sum (brightness (its Light l)))) 8.0)))
+(part not-stopped (test (expect (if (> clock 0.0) 1 (halt "there is no time")) 1)))
+(part stopped (test (expect (if (< clock 0.0) 1 (halt "there is no time")) 1)))
+
+; What a cell names is where it was looked at: for as long as that is the same variant.
+(part brighter (function (params (change l Lamp)) number
+  (table (when (its Light l))
+    (case (cells (is On (as o))) (do (alias how (. o bright)) (set how (+ how 1.0)) (set (. (its Light l) turns) 8) (+ (* how 100.0) (. o bright))))
+    (case (cells any) 0.0))))
+(part set-in-a-table (test (do
+  (turn-on lamp 2.0)
+  (expect (brighter lamp) 303.0)
+  (expect (brighter lamp) 404.0)
+  (expect (brightness (. lamp light)) 8.0)
+  (expect (. (. lamp light) turns) 8)
+  (expect (. lamp price) 12))))
+(part it-is-another-by-then (test (do
+  (turn-on lamp 2.0)
+  (table (when (. lamp light))
+    (case (cells (is On (as o))) (do
+      (set (. lamp light) (Light.Blinking :every 9.0))
+      (set (. o bright) 5.0)
+      (expect (. o bright) 5.0)))
+    (case (cells any) (expect 0 1)))
+  (expect (table (when (. lamp light)) (case (cells (is Blinking (as b))) (. b every)) (case (cells any) 0.0)) 9.0))))
+(part alias-of-a-row (test (do
+  (pipe (from l lamps) (each (alias a (. l at)) (set a (+ a 2.0))))
+  (expect (pipe (from l lamps) (sum (. l at))) 4.0))))

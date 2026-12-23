@@ -1,0 +1,79 @@
+;;; What an exported program says of itself to its player (src/player.coil): one row of words
+;;; in its data, `parts_table`. The exporter writes it and the player reads it, both here.
+;;;
+;;;   MAGIC  texts, how many bytes  words, how many bytes  play  frame
+;;;   title: where in the words, how long
+;;;   how many first values:  the function  the byte that says it was done
+;;;   how many stops:         why  part  node  its sentence: where, how long
+;;;   how many homes:         part  begun  header  generations  how many leaves:  base  stride  type
+(module parts.packed)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder])
+(import "parts.state" :as state)
+(import "parts.tree" :as tree)
+(import "parts.world" :as world :use [Home Spot])
+
+(const MAGIC (: 0x5041525453000001 u64))
+;;; The type of a leaf that says where a text is; how long it is follows. In memory it is a word.
+(const TEXT-AT 100)
+
+(defstruct Stored [(part u64) (home (ptr Home))])
+
+;;; ---- writing ---------------------------------------------------------------------------
+
+(defstruct Pointer [(at i64) (symbol String)])       ; the word at `at` is the address of a symbol
+(defstruct Writer [(row (ArrayList u64)) (pointers (ArrayList Pointer)) (words StringBuilder)])
+(defn writer [] (-> Writer)
+  (let [a (malloc-allocator)] (Writer :row (ArrayList::new [u64] a) :pointers (ArrayList::new [Pointer] a) :words (StringBuilder::new a))))
+(defn put! [(w (ptr Writer)) (x i64)] (-> void) (push! (field w row) (cast u64 x)))
+(defn put-address! [(w (ptr Writer)) (symbol String)] (-> void)
+  (push! (field w pointers) (Pointer :at (len (.row w)) :symbol symbol))
+  (put! w 0))
+(defn put-words! [(w (ptr Writer)) (s String)] (-> void)
+  (put! w (len (as-str (.words w))))
+  (put! w (len s))
+  (push-str! (field w words) s))
+(defn put-home! [(w (ptr Writer)) (x Stored)] (-> void)
+  (let [h (.home x)]
+    (put! w (cast i64 (.part x)))
+    (put! w (.begun h)) (put! w (.header h)) (put! w (.generations h))
+    (put! w (len (.spots h)))
+    (for [s (.spots h)] (put! w (.base s)) (put! w (.stride s)) (put! w (.type s)))))
+
+;;; ---- reading ---------------------------------------------------------------------------
+
+(defstruct Reader [(at (ptr i64))])
+(defn take! [(r (ptr Reader))] (-> i64) (let [x (load (.at r))] (set! (.at r) (index (.at r) 1)) x))
+(defn take-home! [(r (ptr Reader)) (h (ptr Home))] (-> u64)
+  (let [part (take! r)]
+    (store! h (Home :shape 0 :schema (cast (ptr i8) 0) :begun (take! r) :header (take! r) :generations (take! r) :spots (ArrayList::new [Spot] (malloc-allocator))
+                    :chunks 0 :count 0 :cell-at 0 :cell-size 0))
+    (for [_ (range 0 (take! r))]
+      (let [base (take! r) stride (take! r) type (take! r)] (push! (field h spots) (Spot :base base :stride stride :type type))))
+    (cast u64 part)))
+
+;;; ---- what there is ---------------------------------------------------------------------
+
+;;; A number that says what is in these places: the same in the editor and in the exported
+;;; program if they did the same. Texts are gone by what they say, for they lie elsewhere.
+(defn digest [(all (ptr (ArrayList Stored)))] (-> u64)
+  (let [(mut x) (: 17 u64)]
+    (for [s all]
+      (let [h (.home s)]
+        (set! x (tree/mix x (cast u64 (len (.spots h)))))   ; its identity may be new each time a file is read
+        (for [row (range 0 (state/rows-in h))]
+          (when (state/alive? h row)
+            (set! x (tree/mix x (cast u64 row)))
+            (when (!= (.header h) 0) (set! x (tree/mix x (cast u64 (state/generation h row)))))
+            (let [(mut at) 0]
+              (while (< at (len (.spots h)))
+                (let [v (leaf h at row)]
+                  (if (= (.type (get (.spots h) at)) TEXT-AT)
+                      (let [n (cast i64 (leaf h (+ at 1) row))]
+                        (set! x (tree/mix x (cast u64 n)))
+                        (for [i (range 0 n)] (set! x (tree/mix x (cast u64 (load (index (cast (ptr u8) v) i))))))
+                        (set! at (+ at 2)))
+                      (do (set! x (tree/mix x v)) (set! at (+ at 1)))))))))))
+    x))
+(defn leaf [(h (ptr Home)) (i i64) (row i64)] (-> u64) (let [s (get (.spots h) i)] (state/read-leaf (.type s) (+ (.base s) (* row (.stride s))))))

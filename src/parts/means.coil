@@ -1,0 +1,270 @@
+;;; What a part of a kind that somebody defined turns into: ordinary parts, made from the
+;;; template that the kind's `means` is.
+;;;
+;;; A template goes through what is in a part. At any time it is at one node of it, the first
+;;; being the part's root:
+;;;
+;;;   (the 1)                child 1 of that node, as it is
+;;;   (itself)               the node, as it is
+;;;   (within 1 …)           what follows, at child 1
+;;;   (for-each state 2 …)   what follows, at each child from 2 on that is a `state`
+;;;   (for-each all 2 …)     at each child from 2 on
+;;;   (only after …)         what follows, if the node is an `after`
+;;;   (again …)              what follows, at the root; the node it was at is noted
+;;;   (from-root …)          what follows, at the root
+;;;   (noted …)              what follows, if the node refers to the noted one
+;;;   (unless-noted 2 …)     what follows, if no child from 2 on does
+;;;   (unless-used …)        what follows, if nothing in the part refers to the node
+;;;   (matching 0)           what is in child 0 of the noted one where the node is in its parent
+;;;   @                      as a name: that of the node; and what it names is the same thing
+;;;   this                   as the name of a type: the part itself
+;;;
+;;; What is taken over from the part keeps its nodes' identities. So whatever is wrong with it,
+;;; and what value it has, is said of the node that somebody wrote. What the template adds has
+;;; identities that nothing in the part has; and names in it mean what they mean where the kind
+;;; is, not where the part is.
+(module parts.means)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format])
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree :use [Tree])
+(import "parts.text" :as text)
+(import "parts.base" :as base)
+(import "parts.looks" :as looks)
+
+;;; One of the parts that something means.
+(defstruct Meant [(role String) (tree (ptr Tree))])
+
+(defstruct Same [(old i64) (new i64)])
+(defstruct X
+  [(k (ptr Tree))                 ; the kind's
+   (p (ptr Tree))                 ; the part's
+   (t (ptr Tree))                 ; what is being made
+   (id u64)                       ; the part
+   (root i64) (note i64)          ; its root, and the node that was noted
+   (faults (ptr (ArrayList Said))) ; what cannot be done, and at which node of the kind
+   (same (ArrayList Same))])      ; nodes of the template, and what they are in it
+
+;;; Everything that part `p`, of kind `kind`, means.
+;;; What cannot be made of it is said in `faults`, by the nodes of the kind.
+(defn meaning! [(kind (ptr base/Part)) (p (ptr base/Part)) (out (ptr (ArrayList Meant))) (faults (ptr (ArrayList Said)))] (-> void)
+  (let [(mut x) (X :k (.tree kind) :p (.tree p) :t (cast (ptr Tree) 0) :id (.id p) :root (base/root p) :note tree/NONE :faults faults :same (ArrayList::new [Same] (malloc-allocator)))
+        means (tree/kid (.tree kind) (base/root kind) 1)]
+    (for [i (range 0 (tree/kid-count (.tree kind) means))] (given! (mut x) (tree/kid (.tree kind) means i) (base/root p) out))
+    (free! (mut (.same x)))))
+
+(defn given! [(x (ptr X)) (i i64) (at i64) (out (ptr (ArrayList Meant)))] (-> void)
+  (let [n (tree/node (.k x) i)]
+    (case (.kind n)
+      k/GIVES
+        (let [t (tree/new-tree) (mut kids) (ArrayList::new [i64] (malloc-allocator))]
+          (set! (.next-uid t) (.next-uid (.p x)))
+          (set! (.t x) t)
+          (clear! (field x same))
+          (fill! x (tree/kid (.k x) i 0) at (mut kids))
+          (if (or (!= (len kids) 1) (not (k/part-kind? (tree/kind-of t (get kids 0)))))
+              (do (cannot! x i (if (= (len kids) 1) (format (malloc-allocator) "`gives {}` comes to a `{}`, which is no part" (.name n) (k/kind-name (tree/kind-of t (get kids 0))))
+                                   (format (malloc-allocator) "`gives {}` comes to {} things, and a part is one" (.name n) (len kids))))
+                  (tree/free-tree! t))
+              (do (set! (.root t) (get kids 0))
+                  (push! out (Meant :role (if (= (.name n) "@") (role-of (tree/node (.p x) at)) (.name n)) :tree t))))
+          (free! (mut kids)))
+      (if (k/template? (.kind n))
+          (let [(mut to) (ArrayList::new [i64] (malloc-allocator)) was (.note x)]
+            (where! x i at (mut to))
+            (for [c to] (for [q (range (first-kid (.kind n)) (.kids n))] (given! x (tree/kid (.k x) i q) c out)))
+            (set! (.note x) was)
+            (free! (mut to)))
+          (cannot! x i (format (malloc-allocator) "`{}` gives no part" (k/kind-name (.kind n)))))))
+  (do))
+(defn cannot! [(x (ptr X)) (i i64) (says String)] (-> void) (push! (.faults x) (Said :at i :says says :gap false)))
+
+;;; Where template form `i` goes on, when it is come to at node `at`: nowhere, or at some nodes.
+(defn where! [(x (ptr X)) (i i64) (at i64) (to (ptr (ArrayList i64)))] (-> void)
+  (let [n (tree/node (.k x) i) p (.p x)]
+    (case (.kind n)
+      k/WITHIN (let [c (child! x i at (.whole n))] (when (!= c tree/NONE) (push! to c)))
+      k/FOR-EACH
+        (for [j (range (first-of x i) (tree/kid-count p at))]
+          (let [c (tree/kid p at j)] (when (or (= (.name n) "all") (k/stands-for? (tree/kind-of p c) (.name n))) (push! to c))))
+      k/ONLY (when (k/stands-for? (tree/kind-of p at) (.name n)) (push! to at))
+      k/AGAIN (do (set! (.note x) at) (push! to (.root x)))
+      k/FROM-ROOT (push! to (.root x))
+      k/NOTED (when (of-noted? x i at) (push! to at))
+      k/UNLESS-NOTED
+        (when (block :none (for [j (range (max (.whole n) 0) (tree/kid-count p at))] (when (of-noted? x i (tree/kid p at j)) (return-from :none false))) true)
+          (push! to at))
+      k/UNLESS-USED
+        (when (block :none
+                (for [j (range 0 (tree/size p))] (let [q (tree/node p j)] (when (and (= (.atom (k/kind (.kind q))) #\r) (= (.part q) 0) (= (.member q) (.uid (tree/node p at)))) (return-from :none false))))
+                true)
+          (push! to at))
+      (cannot! x i (format (malloc-allocator) "`{}` goes nowhere" (k/kind-name (.kind n))))))
+  (do))
+(defn first-kid [(kind i64)] (-> i64) (if (= kind k/FOR-EACH) 1 0))
+(defn of-noted? [(x (ptr X)) (i i64) (at i64)] (-> bool)
+  (let [n (tree/node (.p x) at)] (and (noted! x i) (= (.atom (k/kind (.kind n))) #\r) (= (.part n) 0) (= (.member n) (.uid (tree/node (.p x) (.note x)))))))
+
+;;; Whether something was noted by the time it is asked for.
+(defn noted! [(x (ptr X)) (i i64)] (-> bool)
+  (when (= (.note x) tree/NONE) (cannot! x i "this asks for what was noted, and nothing is: that is what `again` around it does"))
+  (!= (.note x) tree/NONE))
+
+;;; Something that a kind has to say of a part of it, at node `at`.
+(defstruct Said [(at i64) (says String) (gap bool)])
+
+;;; All that is wrong with part `p`, of kind `kind`, by what the kind's `checks` say; and first,
+;;; names in it that nothing has.
+(defn faults! [(kind (ptr base/Part)) (p (ptr base/Part)) (out (ptr (ArrayList Said))) (faults (ptr (ArrayList Said)))] (-> void)
+  (let [t (.tree p)]
+    (base/resolve-forms! t)
+    (for [i (range 0 (tree/size t))]
+      (let [n (tree/node t i) to (k/refers (.kind n))]
+        (when (and (> (len to) 0) (< (.member n) 0))
+          (push! out (if (= (.name n) "?") (Said :at i :says (format (malloc-allocator) "which {} is still to be said" to) :gap true)
+                         (Said :at i :says (format (malloc-allocator) "there is no {} `{}` here" to (.name n)) :gap false))))))
+    (let [(mut x) (X :k (.tree kind) :p t :t (cast (ptr Tree) 0) :id (.id p) :root (base/root p) :note tree/NONE :faults faults :same (ArrayList::new [Same] (malloc-allocator)))
+          checks (tree/kid (.tree kind) (base/root kind) 4)]
+      (for [i (range 0 (tree/kid-count (.tree kind) checks))] (fault! (mut x) (tree/kid (.tree kind) checks i) (base/root p) out))
+      (free! (mut (.same x))))))
+
+(defn fault! [(x (ptr X)) (i i64) (at i64) (out (ptr (ArrayList Said)))] (-> void)
+  (let [n (tree/node (.k x) i)]
+    (cond
+      (or (= (.kind n) k/CHECK) (= (.kind n) k/GAP)) (push! out (Said :at at :says (worded x i (.name n) at) :gap (= (.kind n) k/GAP)))
+      (k/template? (.kind n))
+        (let [(mut to) (ArrayList::new [i64] (malloc-allocator)) was (.note x)]
+          (where! x i at (mut to))
+          (for [c to] (for [q (range (first-kid (.kind n)) (.kids n))] (fault! x (tree/kid (.k x) i q) c out)))
+          (set! (.note x) was)
+          (free! (mut to)))
+      :else (cannot! x i (format (malloc-allocator) "`{}` says nothing that is wrong" (k/kind-name (.kind n))))))
+  (do))
+
+;;; The words of a check: `@` in them is the name of the node it is at, `&` that of the noted one.
+(defn worded [(x (ptr X)) (i i64) (says String) (at i64)] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator))]
+    (for [c (bytes says)]
+      (case c
+        #\@ (push-str! (mut b) (.name (tree/node (.p x) at)))
+        #\& (when (noted! x i) (push-str! (mut b) (.name (tree/node (.p x) (.note x)))))
+        (push! (mut b) c)))
+    (finish! (mut b))))
+
+;;; What can be told to be missing or wrong in what a kind says of its parts, without any part.
+(defn unfinished! [(p (ptr base/Part)) (out (ptr (ArrayList Said)))] (-> void)
+  (let [t (.tree p) root (base/root p) a (malloc-allocator)]
+    (for [i (range 0 (tree/size t))]
+      (let [n (tree/node t i) up (.parent n) above (if (= up tree/NONE) -1 (tree/kind-of t up))]
+        (cond
+          (= (.kind n) k/HOLE) (push! out (Said :at i :says (if (or (= above k/FOR-EACH) (= above k/GIVES)) "something is still to be said here" "nothing is here yet") :gap true))
+          (tree/unsaid? n) (push! out (Said :at i :says (format a "a `{}` is not all said yet" (k/kind-name (.kind n))) :gap true))
+          (or (= (.kind n) k/FOR-EACH) (= (.kind n) k/ONLY))
+            (do (when (and (!= (.name n) "all") (< (k/first-for (.name n)) 0)) (push! out (Said :at i :says (format a "there is no form `{}`" (.name n)) :gap false)))
+                (when (and (= (.kind n) k/FOR-EACH) (and (!= (tree/kind-of t (tree/kid t i 0)) k/INT) (!= (tree/kind-of t (tree/kid t i 0)) k/HOLE)))
+                  (push! out (Said :at (tree/kid t i 0) :says "from which child on is said by its number" :gap false))))
+          :else (do))))
+    (when (= (tree/kid-count t (tree/kid t root 1)) 0) (push! out (Said :at root :says "what it means is still to be said" :gap true)))
+    ; a kind can say how it is drawn and what can be done to it only by its forms so far
+    (for [c [2 3]]
+      (when (> (tree/kid-count t (tree/kid t root c)) 0)
+        (push! out (Said :at (tree/kid t root c) :says (format a "`{}` with steps of its own cannot be used yet: say it by the forms" (k/kind-name (tree/kind-of t (tree/kid t root c)))) :gap false)))))
+  (do))
+
+;;; What something in a part is called among what the part means: not by its name, which can change.
+(defn role-of [(n tree/Node)] (-> String) (format (malloc-allocator) "{}" (.uid n)))
+
+(defn child! [(x (ptr X)) (i i64) (at i64) (n i64)] (-> i64)
+  (if (and (>= n 0) (< n (tree/kid-count (.p x) at))) (tree/kid (.p x) at n)
+      (do (when (>= n 0) (cannot! x i (format (malloc-allocator) "this asks for child {} of a `{}`, which has {}" n (k/kind-name (tree/kind-of (.p x) at)) (tree/kid-count (.p x) at))))
+          tree/NONE)))
+(defn first-of [(x (ptr X)) (i i64)] (-> i64)
+  (let [n (tree/node (.k x) (tree/kid (.k x) i 0))] (if (= (.kind n) k/INT) (max (.whole n) 0) (tree/kid-count (.p x) 0))))
+
+;;; Makes what node `i` of the template says, at node `at` of the part. That can be several
+;;; things, or none.
+(defn fill! [(x (ptr X)) (i i64) (at i64) (out (ptr (ArrayList i64)))] (-> void)
+  (let [n (tree/node (.k x) i)]
+    (case (.kind n)
+      k/THE (let [c (child! x i at (.whole n))] (when (!= c tree/NONE) (push! out (taken! x c))))
+      k/ITSELF (push! out (taken! x at))
+      k/MATCHING
+        (let [among (if (noted! x i) (child! x i (.note x) (.whole n)) tree/NONE)] (when (and (!= among tree/NONE) (or (!= at (.root x)) (do (cannot! x i "this asks for what is in the same place as the whole part, which is in none") false))) (let [j (tree/place-in-parent (.p x) at)
+              (mut m) (tree/blank (if (< j (tree/kid-count (.p x) among)) k/REF k/WRONG))]
+          (if (= (.kind m) k/WRONG) (set! (.name m) (.name (tree/node (.p x) at)))
+              (let [o (tree/node (.p x) (tree/kid (.p x) among j))] (set! (.name m) (.name o)) (set! (.member m) (.uid o))))
+          (set! (.from m) (.uid (tree/node (.p x) at)))
+          (push! out (tree/add! (.t x) m [])))))
+      (if (k/template? (.kind n))
+        (let [(mut to) (ArrayList::new [i64] (malloc-allocator)) was (.note x)]
+          (where! x i at (mut to))
+          (for [c to] (for [q (range (first-kid (.kind n)) (.kids n))] (fill! x (tree/kid (.k x) i q) c out)))
+          (set! (.note x) was)
+          (free! (mut to)))
+      (let [(mut m) n (mut kids) (ArrayList::new [i64] (malloc-allocator)) here (tree/node (.p x) at) named (= (.name n) "@")]
+        (when named (set! (.name m) (.name here)))
+        (set! (.from m) (.uid here))
+        (cond
+          (and named (= (.atom (k/kind (.kind n))) #\r))
+            ; what the node names; or, if it is itself a name of something, that
+            (let [mine (or (k/binder? (.kind here)) (= (.part here) 0))]
+              (set! (.member m) (if (k/binder? (.kind here)) (.uid here) (.member here)))
+              ; a field or a variant of it is one of the type that it means
+              (set! (.part m) (cond (not mine) (.part here) (= (.kind n) k/REF) 0 :else (base/made-id (.id x) "type"))))
+          (and named (= (tree/find-uid (.t x) (.uid here)) tree/NONE)) (set! (.uid m) (.uid here))
+          ; members that the template has for itself are numbered down from the last there can
+          ; be, those of the part up from the first: so they are always the same ones
+          (and (k/member? (.kind n)) (< (.uid n) tree/MEMBERS) (= (tree/find-uid (.t x) (- tree/MEMBERS (.uid n))) tree/NONE))
+            (do (set! (.uid m) (- tree/MEMBERS (.uid n))) (push! (field x same) (Same :old (.uid n) :new (.uid m))))
+          :else (do (set! (.uid m) (tree/fresh-uid! (.t x))) (push! (field x same) (Same :old (.uid n) :new (.uid m)))))
+        (when (and (= (.name n) "this") (= (.atom (k/kind (.kind n))) #\r)) (set! (.part m) (.id x)) (set! (.member m) -1))
+        (when (and named (= (.atom (k/kind (.kind n))) #\r)) (set! (.uid m) (tree/fresh-uid! (.t x))))
+        (for [q (range 0 (.kids n))] (fill! x (tree/kid (.k x) i q) at (mut kids)))
+        ; what refers to something in the template means the last one made of it
+        (when (and (not named) (!= (.name n) "this") (= (.atom (k/kind (.kind n))) #\r) (= (.part n) 0) (>= (.member n) 0))
+          (for [s (.same x)] (when (= (.old s) (.member n)) (set! (.member m) (.new s)))))
+        (if (all-there? x i (.kind n) (slice kids)) (push! out (tree/add! (.t x) m (slice kids))) (do))
+        (free! (mut kids))))))
+  (do))
+
+;;; Whether what was made for the slots of a form is what they are for. If not, it is said.
+(defn all-there? [(x (ptr X)) (i i64) (kind i64) (kids (slice i64))] (-> bool)
+  (let [(mut slots) (k/slots-of (.slots (k/kind kind))) count (len slots) a (malloc-allocator)
+        good (block :good
+               (when (= kind k/OP)
+                 (when (!= (len kids) (len (.takes (ops/op (.whole (tree/node (.k x) i)))))) (short! x i kind (len kids)) (return-from :good false))
+                 (return-from :good true))
+               (let [last (if (= count 0) (k/Slot :what "" :many false :maybe false) (get slots (- count 1)))
+                     least (if (or (.many last) (.maybe last)) (- count 1) count)]
+                 (when (or (< (len kids) least) (and (not (.many last)) (> (len kids) count))) (short! x i kind (len kids)) (return-from :good false))
+                 (for [j (range 0 (len kids))]
+                   (let [slot (.what (get slots (min j (- count 1)))) c (tree/kind-of (.t x) (get kids j))]
+                     (when (and (= c k/HOLE) (starts-with? slot "k:"))
+                       (cannot! x i (format a "something is still to be said in this `{}`" (k/kind-name kind)))
+                       (return-from :good false))
+                     (unless (looks/fits? slot c kind false)
+                       (cannot! x i (format a "a `{}` cannot be in this `{}`" (k/kind-name c) (k/kind-name kind)))
+                       (return-from :good false))))
+                 true))]
+    (free! (mut slots))
+    good))
+(defn short! [(x (ptr X)) (i i64) (kind i64) (count i64)] (-> void)
+  (cannot! x i (format (malloc-allocator) "{} things were made for what is in this `{}`, which is not what it takes" count (k/kind-name kind))))
+
+;;; Something of the part's own. A second time it is a copy, for no two nodes are the same one.
+(defn taken! [(x (ptr X)) (i i64)] (-> i64)
+  (tree/copy! (.t x) (.p x) i (= (tree/find-uid (.t x) (.uid (tree/node (.p x) i))) tree/NONE)))
+
+;;; Whether two trees are the same to the last node.
+(defn same? [(a (ptr Tree)) (b (ptr Tree))] (-> bool)
+  (and (= (.root a) (.root b)) (= (tree/size a) (tree/size b)) (= (len (.kids a)) (len (.kids b)))
+       (block :all
+         (for [i (range 0 (len (.kids a)))] (when (!= (get (.kids a) i) (get (.kids b) i)) (return-from :all false)))
+         (for [i (range 0 (tree/size a))]
+           (let [p (tree/node a i) q (tree/node b i)]
+             (unless (and (= (.kind p) (.kind q)) (= (.uid p) (.uid q)) (= (.name p) (.name q)) (= (.part p) (.part q)) (= (.member p) (.member q)) (= (.from p) (.from q))
+                          (= (tree/bits-of (.num p)) (tree/bits-of (.num q))) (= (.whole p) (.whole q)) (= (.kids p) (.kids q)) (= (.kids-at p) (.kids-at q)))
+               (return-from :all false))))
+         true)))

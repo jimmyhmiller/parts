@@ -1,0 +1,268 @@
+;;; The processes that run programs.
+;;;
+;;; Compiled code never runs in the process that compiles it: it may crash, or never end. A
+;;; nursery is forked before anything else happens, while there is one thread and little to
+;;; copy, and forks whoever is asked for later: the program, and those who run tests or watched
+;;; code, who get a state of their own. Each has a mailbox (words of the world's control), a
+;;; pipe that wakes it and a pipe on which it says it is done, or its keeper that it died.
+(module parts.run)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.atomic" :as atomic)
+(import "coil.var" :use [var-static])
+(import "parts.world" :as world :use [World])
+
+(extern fork :cc (cc/NativeCc::C) [] (-> i32))
+(extern pipe :cc (cc/NativeCc::C) [(ptr i32)] (-> i32))
+(extern waitpid :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern kill :cc (cc/NativeCc::C) [i32 i32] (-> i32))
+(extern signal :cc (cc/NativeCc::C) [i32 i64] (-> i64))
+(extern _exit :cc (cc/NativeCc::C) [i32] (-> never))
+(extern read :cc (cc/NativeCc::C) [i32 (ptr i8) i64] (-> i64))
+(extern write :cc (cc/NativeCc::C) [i32 (ptr i8) i64] (-> i64))
+(extern close :cc (cc/NativeCc::C) [i32] (-> i32))
+(extern munmap :cc (cc/NativeCc::C) [(ptr i8) u64] (-> i32))
+(defstruct PollFd [(fd i32) (events i16) (revents i16)])
+(extern poll :cc (cc/NativeCc::C) [(ptr PollFd) u32 i32] (-> i32))
+
+(const PROGRAM 0)        ; the mailbox of the running program; the others have their own state
+(const MAILBOXES 9)
+
+;;; The words of a mailbox.
+(const BOX-WORDS 16)
+(const PID 0) (const TODO 1) (const SLOT 2) (const HOW 3) (const FROM 4) (const COUNT 5) (const ENDED 6) (const NAMED 7) (const OWN 8)
+(const STARTED 12)       ; set once the nursery was asked for it
+(const GONE 11)          ; set when the process has ended: its number may be another's then
+(const TESTED 9) (const BEGINS 10)   ; which way tests are compiled; how many cells to begin first
+; what there is to do
+(const RUN 1)            ; call the function in a slot
+(const TESTS 2)          ; run the tests whose slots are listed in its results
+(const TAKE-UP 3)        ; have the state that is saved for its own, then as RUN
+(const TAKE-UP-FRAME 4)  ; the same, but run the function in FROM first and then take up what is saved after the state
+
+(const RESULTS-EACH (* 12 world/MB))
+
+(defstruct Box [(wake-in i32) (wake-out i32) (done-in i32) (done-out i32)])
+(defstruct Processes [(w (ptr World)) (boxes (ArrayList Box)) (ask-out i32) (alive (ArrayList bool))])
+
+(defn box-word [(w (ptr World)) (box i64) (n i64)] (-> (ptr i64)) (world/word w (+ world/COMMANDS (* box BOX-WORDS) n)))
+(defn results-of [(w (ptr World)) (box i64)] (-> (ptr i64)) (cast (ptr i64) (+ (.at w) world/RESULTS (* box RESULTS-EACH))))
+
+(defn pipes [] (-> (array i32 2))
+  (let [(mut a) (zeroed (array i32 2))]
+    (when (!= (pipe (cast (ptr i32) (mut a))) 0) (panic "there is no pipe to be had"))
+    a))
+(defn send-byte! [(fd i32) (b u8)] (-> void) (let [(mut x) b] (write fd (cast (ptr i8) (mut x)) 1) (do)))
+;;; The next byte from a pipe; -1 when nobody can write to it any more.
+(defn next-byte [(fd i32)] (-> i64)
+  (let [(mut x) (: 0 u8)]
+    (block :got (loop (let [n (read fd (cast (ptr i8) (mut x)) 1)]
+      (when (= n 1) (return-from :got (cast i64 x)))
+      (when (= n 0) (return-from :got -1)))))))
+
+;;; Makes the nursery. To be done first of all, once the world's memory is mapped.
+(defn processes [(w (ptr World))] (-> (ptr Processes))
+  (let [heap (malloc-allocator) (mut boxes) (ArrayList::new [Box] heap) (mut alive) (ArrayList::new [bool] heap) ask (pipes)]
+    (for [_ (range 0 MAILBOXES)]
+      (let [a (pipes) b (pipes)] (push! (mut boxes) (Box :wake-in (get a 0) :wake-out (get a 1) :done-in (get b 0) :done-out (get b 1))))
+      (push! (mut alive) false))
+    (let [child (fork)]
+      (when (< child 0) (panic "no process can be made"))
+      (when (= child 0) (close (get ask 1)) (nursery w (mut boxes) (get ask 0))))
+    (close (get ask 0))
+    (alloc/box! heap Processes (Processes :w w :boxes boxes :ask-out (get ask 1) :alive alive))))
+
+;;; Forks who is asked for until there is nobody left to ask.
+(defn nursery [(w (ptr World)) (boxes (ptr (ArrayList Box))) (ask i32)] (-> never)
+  (signal 20 1)                                                       ; SIGCHLD, ignored: keepers are not waited for
+  (signal 2 1)                                                        ; SIGINT is for who asks
+  ; only who asks may hold these ends: when it ends, however it does, everybody hears of it
+  (for [b (load boxes)] (close (.wake-out b)) (close (.done-in b)))
+  (loop
+    (let [n (next-byte ask)]
+      (when (< n 0) (end-all! w boxes) (_exit 0))
+      (when (= (fork) 0) (keeper w (get boxes n) n ask)))))
+
+;;; Nobody is left to ask: ends those who may be at work without end.
+(defn end-all! [(w (ptr World)) (boxes (ptr (ArrayList Box)))] (-> void)
+  (for [n (range 0 (len boxes))]
+    (when (= (load (box-word w n STARTED)) 1)
+      ; a process that was only just asked for says its number soon
+      (while (= (load-again (box-word w n PID)) 0) 0)
+      (when (= (load-again (box-word w n GONE)) 0) (kill (cast i32 (load (box-word w n PID))) 9) 0)))
+  (do))
+
+;;; Forks the one who works, and tells of its end.
+(defn keeper [(w (ptr World)) (b Box) (n i64) (ask i32)] (-> never)
+  (signal 20 0)
+  (close ask)
+  (let [child (fork) (mut status) (: 0 i32)]
+    (when (= child 0) (worker w b n))
+    (store! (box-word w n PID) (cast i64 child))
+    (waitpid child (mut status) 0)
+    (store! (box-word w n GONE) 1)
+    (store! (box-word w n ENDED) (cast i64 status))
+    (send-byte! (.done-out b) #\D)
+    (_exit 0)))
+
+;;; ---- in the process that works ---------------------------------------------------------------
+
+(def the-world (var-static i64 0))
+(def the-box (var-static i64 0))
+(def nested (var-static i64 0))
+
+;;; What another process wrote to memory is not yet what this one's processor runs.
+(defn see-new-code! :cc (cc/NativeCc::C) [] (-> void) (p/machine-code (Aarch64) 0xdf 0x3f 0x03 0xd5))
+
+(defn worker [(w (ptr World)) (b Box) (n i64)] (-> never)
+  (set the-world (cast i64 w))
+  (set the-box n)
+  (when (!= (world/mprotect (cast (ptr i8) (+ (.at w) world/CODE)) (cast u64 world/CODE-SIZE) 5) 0) (panic "code cannot be made runnable"))
+  (when (!= n PROGRAM) (own-memory! (+ (.at w) world/MARKS) world/MOST-SLOTS) (own-memory! (.at w) 16384 ) (own-state! w))
+  (loop
+    (let [m (next-byte (.wake-in b))]
+      (when (< m 0) (_exit 0))
+      (see-new-code!)
+      (case (load (box-word* w n TODO))
+        RUN (run-slot! w (load (box-word* w n SLOT)) (load (box-word* w n HOW)))
+        TAKE-UP-FRAME (do (own-state! w)
+                          (let [at (take-up! w (+ (.at w) world/SAVED))]
+                            (run-slot! w (load (box-word* w n FROM)) (load (box-word* w n HOW)))
+                            (take-up! w at))
+                          (run-slot! w (load (box-word* w n SLOT)) (load (box-word* w n HOW))))
+        TAKE-UP (do (own-state! w) (take-up! w (+ (.at w) world/SAVED)) (run-slot! w (load (box-word* w n SLOT)) (load (box-word* w n HOW))))
+        TESTS (tests! w n)
+        (panic "a process was told to do something unknown"))
+      (finish-command! w n))))
+
+;;; A private process has its own first page, where it says why it stopped; its mailbox it
+;;; reads where the results are, which everybody shares.
+(defn box-word* [(w (ptr World)) (n i64) (i i64)] (-> (ptr i64))
+  (if (= n PROGRAM) (box-word w n i) (index (results-of w n) (+ OWN i))))
+
+(defn finish-command! [(w (ptr World)) (n i64)] (-> void)
+  (send-done! n))
+
+(def done-pipes (var-static i64 0))
+(defn send-done! [(n i64)] (-> void) (send-byte! (cast i32 (load (box-word* (cast (ptr World) (get the-world)) n NAMED))) #\K))
+
+(defn own-memory! [(at i64) (size i64)] (-> void)
+  (when (= (cast i64 (world/mmap (cast (ptr i8) at) (cast u64 size) 3 (: 0x1012 i32) -1 0)) -1) (panic "a process cannot have memory of its own")))
+(defn own-state! [(w (ptr World))] (-> void) (own-memory! (+ (.at w) world/STATE) (- world/SIZE world/STATE)))
+
+(defn run-slot! [(w (ptr World)) (slot i64) (how i64)] (-> void)
+  (let [f (cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) (world/slot-code w slot how)))] (f)))
+
+;;; What stops a program: compiled code calls this and it does not return.
+(defn stopped :cc (cc/NativeCc::C) [(why i64) (part i64) (node i64)] (-> void)
+  (let [w (cast (ptr World) (get the-world)) n (get the-box)]
+    (store! (world/word w world/STOP-WHY) why)
+    (store! (world/word w world/STOP-PART) part)
+    (store! (world/word w world/STOP-NODE) node)
+    (when (and (!= n PROGRAM) (= (load (box-word* w n TODO)) TESTS))
+      (end-test! w n)
+      (set nested (+ 1 (get nested)))
+      (when (< (get nested) 200) (tests! w n) (finish-command! w n))
+      (_exit 4))
+    (when (!= n PROGRAM)
+      (for [i (range 0 128)] (store! (index (results-of w n) (+ 32 i)) (load (world/word w i)))))
+    (_exit 3)))
+
+;;; Empties a collection: every row in use is so no more, and references to it are to nothing.
+(defn emptied :cc (cc/NativeCc::C) [(header (ptr i64)) (generations (ptr u32))] (-> void) (world/empty! header generations))
+
+;;; ---- tests -----------------------------------------------------------------------------------
+
+;;; A process's results: its mailbox, then from word TEST-LIST on the slots of tests, and
+;;; from RECORDS on what became of each: why it stopped, the part, the node, how many leaves
+;;; and those, how many functions it entered and their slots.
+(const TEST-LIST 256)
+(const BEGIN-LIST 200000)
+(const RECORDS 262144)
+(const RECORDS-END (- (/ RESULTS-EACH 8) 262144))
+
+;;; Runs the tests of the list from the one at FROM on; HOW is where the next record goes.
+(defn tests! [(w (ptr World)) (n i64)] (-> void)
+  (while (and (< (load (box-word* w n FROM)) (load (box-word* w n COUNT))) (< (load (box-word* w n HOW)) RECORDS-END))
+    (own-state! w)
+    (libc/memset (cast (ptr i8) (world/mark-address w 0)) (: 0 i32) (load (box-word* w n SLOT)))
+    (store! (world/word w world/STOP-WHY) world/FINE)
+    (store! (world/word w world/STOP-LEAVES) 0)
+    ; Where nothing asks whether a cell has begun, all of them do first.
+    (for [i (range 0 (load (box-word* w n BEGINS)))] (run-slot! w (load (index (results-of w n) (+ BEGIN-LIST i))) world/PLAIN))
+    (run-slot! w (load (index (results-of w n) (+ TEST-LIST (load (box-word* w n FROM))))) (load (box-word* w n TESTED)))
+    (end-test! w n)))
+
+(defn end-test! [(w (ptr World)) (n i64)] (-> void)
+  (let [r (results-of w n) (mut at) (load (box-word* w n HOW)) why (load (world/word w world/STOP-WHY))
+        leaves (if (= why world/UNEQUAL) (* 2 (load (world/word w world/STOP-LEAVES))) 0)]
+    (store! (index r at) why)
+    (store! (index r (+ at 1)) (load (world/word w world/STOP-PART)))
+    (store! (index r (+ at 2)) (load (world/word w world/STOP-NODE)))
+    (store! (index r (+ at 3)) leaves)
+    (for [i (range 0 leaves)] (store! (index r (+ at 4 i)) (load (world/word w (+ world/STOP-VALUES i)))))
+    (set! at (+ at 4 leaves))
+    (let [counted at marks (cast (ptr u8) (world/mark-address w 0))]
+      (set! at (+ at 1))
+      (for [i (range 0 (load (box-word* w n SLOT)))]
+        (when (!= (load (index marks i)) 0) (store! (index r at) i) (set! at (+ at 1))))
+      (store! (index r counted) (- at counted 1)))
+    (store! (box-word* w n HOW) at)
+    (store! (box-word* w n FROM) (+ 1 (load (box-word* w n FROM))))))
+
+;;; ---- the state, saved --------------------------------------------------------------------------
+
+;;; What is saved is a number of pieces: where, how many bytes, and they. A 0 ends it. Gives
+;;; where what comes after it is.
+(defn take-up! [(w (ptr World)) (from i64)] (-> i64)
+  (let [(mut at) from]
+    (while (!= (load (cast (ptr i64) at)) 0)
+      (let [where (load (cast (ptr i64) at)) n (load (cast (ptr i64) (+ at 8)))]
+        (libc/memcpy (cast (ptr i8) where) (cast (ptr i8) (+ at 16)) n)
+        (set! at (+ at 16 (& (+ n 7) -8)))))
+    (+ at 8)))
+
+;;; ---- in the process that asks -------------------------------------------------------------------
+
+(defn start! [(q (ptr Processes)) (n i64)] (-> void)
+  (unless (get (.alive q) n)
+    (store! (box-word* (.w q) n NAMED) (cast i64 (.done-out (get (.boxes q) n))))
+    (store! (box-word (.w q) n GONE) 0)
+    (store! (box-word (.w q) n PID) 0)
+    (store! (box-word (.w q) n STARTED) 1)
+    (send-byte! (.ask-out q) (cast u8 n))
+    (set! (field q alive) n true)))
+
+(defn tell! [(q (ptr Processes)) (n i64) (todo i64)] (-> void)
+  (start! q n)
+  (store! (box-word* (.w q) n TODO) todo)
+  (send-byte! (.wake-out (get (.boxes q) n)) #\G))
+
+(const DONE 0) (const DIED 1) (const LATE 2)
+
+;;; Waits until `n` is done, or `ms` have passed (-1: however long it takes).
+(defn wait! [(q (ptr Processes)) (n i64) (ms i64)] (-> i64)
+  (let [fd (.done-in (get (.boxes q) n)) (mut x) (PollFd :fd fd :events (: 1 i16) :revents (: 0 i16))]
+    (if (= (poll (mut x) (: 1 u32) (cast i32 ms)) 0) LATE
+        (if (= (next-byte fd) (cast i64 #\K)) DONE
+            (do (set! (field q alive) n false) DIED)))))
+
+;;; Ends a process that takes too long, and waits until it has.
+(defn end! [(q (ptr Processes)) (n i64)] (-> void)
+  (when (get (.alive q) n)
+    (while (= (load-again (box-word (.w q) n PID)) 0) 0)
+    (kill (cast i32 (load (box-word (.w q) n PID))) 9)
+    (while (= (wait! q n -1) DONE) 0)))
+(defn load-again [(a (ptr i64))] (-> i64) (atomic/read a))
+
+;;; How a process ended: the signal that ended it, 0 if it ended itself.
+(defn ended-by [(q (ptr Processes)) (n i64)] (-> i64) (& (load (box-word (.w q) n ENDED)) 127))
+
+;;; Closes everything, which ends the nursery and whoever is left.
+(defn close! [(q (ptr Processes))] (-> void)
+  (close (.ask-out q))
+  (for [b (.boxes q)] (close (.wake-in b)) (close (.wake-out b)) (close (.done-in b)) (close (.done-out b)))
+  (do))

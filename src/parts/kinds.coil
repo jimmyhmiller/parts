@@ -1,0 +1,356 @@
+;;; What a tree is made of: every kind of node, said once.
+;;;
+;;; A kind has a name (the head of its written form), what its atom is, and its slots. The
+;;; reader, the printer, the edit engine and completion all work from this table; none of
+;;; them knows a kind of its own.
+;;;
+;;; An atom is one of
+;;;   -  none
+;;;   b  a name this node gives to something (a binder), which references hold by identity
+;;;   r  a reference to a part, a member of one, or a binder in scope
+;;;   n  a number    w  a whole number    t  text    o  an operator    q  a word
+;;;
+;;; Slots are written in order, separated by spaces, each a letter for what goes in it:
+;;;   e  an expression     s  a step (an expression, or a binder for what follows)
+;;;   y  a type            k:NAME  a node of that kind
+;;; and `*` after one says any number of it, `?` that it may be left out. Only the last can.
+(module parts.kinds)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.var" :as var)
+(import "coil.string" :use [StringBuilder])
+
+(defstruct Kind [(name String) (atom u8) (slots String) (says String)])
+
+;;; (kinds TABLE (CONSTANT "name" #\atom "slots" "what it is") …): the table, and a constant
+;;; for the place of each in it.
+(defn kinds [(table Code) & (rows Code)] (-> Code)
+  (let [(mut consts) (primitive/code-list-new)
+        (mut entries) (primitive/code-list-new)
+        (mut n) 0]
+    (for [row rows]
+      (let [name (get row 0) written (get row 1) atom (get row 2) slots (get row 3) says (get row 4)
+            at n]
+        (push! (mut consts) `(const ~name ~at))
+        (push! (mut entries) `(Kind :name ~written :atom ~atom :slots ~slots :says ~says)))
+      (set! n (+ n 1)))
+    `(do ~@consts (def ~table [~@entries]))))
+
+(kinds KINDS
+  (HOLE "?" #\- "" "something still to be filled in")
+  (WRONG "wrong" #\t "e*" "text that could not be read as anything")
+  ; ---- parts
+  (FUNCTION "function" #\- "k:params y s" "computes a result from its inputs")
+  (PARAMS "params" #\- "k:param*" "inputs")
+  (PARAM "param" #\b "y" "an input")
+  (CHANGE "change" #\b "y" "an input whose changes the caller sees")
+  (SHAPE "shape" #\- "k:field*" "fields that go together")
+  (FIELD "field" #\b "y e?" "a field, and what it is unless said")
+  (CHOICE "choice" #\- "k:variant*" "one of several, each with fields of its own; and first, fields that all have")
+  (VARIANT "variant" #\b "k:field*" "one of a choice")
+  (CELL "one" #\- "y e e" "one value that stays: its type, region and beginning")
+  (COLLECTION "collection" #\- "y e k:stored k:rows" "any number of rows of a type, in a region")
+  (STORED "stored" #\q "" "how a collection is laid out: rows or columns")
+  (ROWS "rows" #\- "e*" "what a collection begins with")
+  (REGION "region" #\- "e?" "memory freed at once; inside another")
+  (TEST "test" #\- "s" "something that must hold")
+  ; ---- steps
+  (DO "do" #\- "s*" "one thing after another; the last is the result")
+  (LET "let" #\b "e" "names a value")
+  (VAR "var" #\b "e" "names a value that can be set")
+  (ALIAS "alias" #\b "e" "another name for a place, or for a value")
+  (SET "set" #\- "e e" "changes a place")
+  (WHILE "while" #\- "e s" "as long as something holds")
+  (EXPECT "expect" #\- "e e" "in a test: the first must be the second")
+  ; ---- expressions
+  (NUM "num" #\n "" "a number")
+  (INT "int" #\w "" "a whole number")
+  (TEXT "text" #\t "" "text")
+  (REF "ref" #\r "" "something named")
+  (OP "op" #\o "e*" "an operator")
+  (CALL "call" #\r "e*" "uses a function")
+  (GET "." #\r "e" "a field of something")
+  (ITS "its" #\r "e" "the one field of something that is of a type, or the thing itself")
+  (HALT "halt" #\t "" "stops the program here, and says this")
+  (MAKE "make" #\r "k:give*" "a new value of a shape or a choice")
+  (GIVE "give" #\r "e" "a field's value")
+  (IF "if" #\- "e s s?" "one or the other")
+  ; ---- decision tables
+  (TABLE "table" #\- "k:when k:case*" "a result for each combination")
+  (WHEN "when" #\- "e*" "what a table looks at")
+  (CASE "case" #\- "k:cells s" "a row of a table: what must be so, and the result")
+  (CELLS "cells" #\- "k:any*" "what each thing looked at must be")
+  (ANY "any" #\- "" "whatever it is")
+  (YES "yes" #\- "" "holds")
+  (NO "no" #\- "" "does not hold")
+  (IS "is" #\r "k:as?" "is this one of a choice")
+  (AS "as" #\b "" "names its fields")
+  ; ---- pipelines
+  (PIPE "pipe" #\- "s s*" "work on many things at once")
+  (FROM "from" #\b "e" "each row of a collection")
+  (RANGE "range" #\b "e e" "each whole number from one up to another")
+  (WHERE "where" #\- "e" "only those for which it holds")
+  (COUNT "count" #\- "" "how many")
+  (SUM "sum" #\- "e" "all added up")
+  (LEAST "least" #\- "e" "the row for which it is least")
+  (GREATEST "greatest" #\- "e" "the row for which it is greatest")
+  (SOME "some" #\- "" "whether there is any")
+  (EACH "each" #\- "s*" "does something for each")
+  ; ---- rows
+  (ADD-ROW "add" #\- "e e" "a new row of a collection; gives a reference to it")
+  (REMOVE "remove" #\- "e" "takes a row away")
+  (ROW-OF "row-of" #\- "e" "a reference to a row")
+  (WITH "with" #\b "e s s?" "the row a reference is to, if it is still there")
+  (CLEAR "clear" #\- "e" "frees everything in a region")
+  ; ---- types
+  (ROW-TYPE "row" #\- "e" "a reference to a row of a collection")
+  ; ---- parts of which there is one at a time in something
+  (TELL "tell" #\r "e e*" "tells something what happened, if it is of a kind that can be told")
+  (STEP "step" #\- "e" "lets something do what it does each time")
+  (IN "in" #\r "e" "whether something is this one of a choice, or in this state")
+  ; ---- made by kinds
+  (KIND "kind" #\- "k:holds k:means k:looks k:hands k:checks" "defines a kind of part")
+  (HOLDS "holds" #\- "k:form*" "the forms it is made of")
+  (FORM "form" #\b "k:give*" "a form: what is in it, and how it is typed and shown")
+  (MEANS "means" #\- "k:gives*" "the parts it turns into")
+  (GIVES "gives" #\q "k:part" "one of them: `type`, `call`, or something it can be told")
+  (THE "the" #\w "" "in what a kind means: this child of what is being gone through")
+  (ITSELF "itself" #\- "" "in what a kind means: all of what is being gone through")
+  (WITHIN "within" #\w "s*" "in what a kind means: goes through this child")
+  (FOR-EACH "for-each" #\q "e s*" "in what a kind means: goes through each child of a form, from one on")
+  (ONLY "only" #\q "s*" "in what a kind means: if what is being gone through is of a form")
+  (AGAIN "again" #\- "s*" "in what a kind means: from the root, with a note of where it was")
+  (FROM-ROOT "from-root" #\- "s*" "in what a kind means: from the root")
+  (NOTED "noted" #\- "s*" "in what a kind means: if what is being gone through refers to what was noted")
+  (UNLESS-NOTED "unless-noted" #\w "s*" "in what a kind means: if no child from one on refers to what was noted")
+  (UNLESS-USED "unless-used" #\- "s*" "in what a kind means: if nothing in the part refers to what is being gone through")
+  (MATCHING "matching" #\w "" "in what a kind means: what is in the same place in a child of what was noted")
+  (LOOKS "looks" #\- "s*" "how it is drawn")
+  (HANDS "hands" #\- "k:hand*" "what can be done to it")
+  (HAND "hand" #\q "k:params s*" "something that can be done")
+  (CHECKS "checks" #\- "k:check*" "mistakes it points at")
+  (CHECK "check" #\t "" "something wrong with what is being gone through")
+  (GAP "gap" #\t "" "something still to be done to what is being gone through")
+  (LIST "list" #\- "e*" "several, known when compiled"))
+
+;;; ---- what else the tree and the editor need to know of some ---------------------------------
+;;;
+;;; What it `is`: families it can stand for in a slot `k:FAMILY`; `member`, if other parts can
+;;; refer to it; `names`, if what it names can be used by the steps after it.
+;;;
+;;; What it `shows`: which names can be used in which of its children, the nearest first. Each
+;;; is WHERE:WHAT. WHERE is a child, `1`, or all from it on, `1+`. WHAT is
+;;;   @    itself            <    those before that child that are `names`
+;;;   =0   child 0           *0   the children of child 0
+;;;   ~0   any `as` in it    <2   the children of child 2 that are `names`
+(defstruct Trait [(kind i64) (is String) (shows String)])
+(defn traits [(table Code) & (rows Code)] (-> Code)
+  (let [(mut entries) (primitive/code-list-new)]
+    (for [row rows]
+      (let [kind (get row 0) is (get row 1) shows (get row 2)] (push! (mut entries) `(Trait :kind ~kind :is ~is :shows ~shows))))
+    `(def ~table [~@entries])))
+
+(traits TRAITS
+  (SHAPE "part" "")
+  (CHOICE "part" "")
+  (CELL "part" "")
+  (COLLECTION "part" "")
+  (REGION "part" "")
+  (TEST "part" "")
+  (KIND "part" "")
+  (FUNCTION "part" "1+:*0")
+  (HAND "" "1+:*0")
+  (CHANGE "param" "")
+  (GAP "check" "")
+  (FIELD "member variant" "")
+  (VARIANT "member" "")
+  (DO "" "0+:<")
+  (EACH "" "0+:<")
+  (LOOKS "" "0+:<")
+  (PIPE "" "0+:<")
+  (LET "names" "")
+  (VAR "names" "")
+  (ALIAS "names" "")
+  (FROM "names" "")
+  (RANGE "names" "")
+  (WITH "" "1:@")
+  (CASE "" "1:~0")
+  (YES "any" "")
+  (NO "any" "")
+  (IS "any" "")
+  (INT "any" "")
+  (NUM "any" "")
+  (TEXT "any" "")
+  (WRONG "any" ""))
+
+;;; A rule of `shows`, taken apart. `what` is its sign, and `of` the child it is about.
+(defstruct Rule [(from i64) (on bool) (what u8) (of i64)])
+
+;;; What a form was until the forms were changed for the `until`th time.
+(defstruct Was [(until i64) (atom u8) (slots String)])
+
+;;; `owner` is the part that defines it, 0 for those of the language, and `row` where in it: the
+;;; uid of a node. A form that nothing defines any more has no name.
+(defstruct Form [(owner u64) (row i64) (was (ArrayList Was)) (shows String) (refers String) (kind Kind) (is String) (member bool) (names bool) (rules (ArrayList Rule))])
+
+;;; Every kind of node there is: those above, and then those that parts define.
+(def FORMS (var/var-static (ptr (ArrayList Form)) (cast (ptr (ArrayList Form)) 0)))
+
+(defn forms [] (-> (ptr (ArrayList Form)))
+  (when (= (get FORMS) (cast (ptr (ArrayList Form)) 0))
+    (let [all (alloc/box! (malloc-allocator) (ArrayList Form) (ArrayList::new [Form] (malloc-allocator)))]
+      (for [k KINDS] (push! all (form 0 k "" "")))
+      (for [t TRAITS] (set! all (.kind t) (form 0 (get KINDS (.kind t)) (.is t) (.shows t))))
+      (set FORMS all)))
+  (get FORMS))
+
+(defn form [(owner u64) (k Kind) (is String) (shows String)] (-> Form)
+  (Form :owner owner :row -1 :was (ArrayList::new [Was] (malloc-allocator)) :shows shows :refers "" :kind k :is is :member (one-of? is "member") :names (one-of? is "names") :rules (rules shows)))
+
+(defn rules [(shows String)] (-> (ArrayList Rule))
+  (let [(mut out) (ArrayList::new [Rule] (malloc-allocator))]
+    (for [w (split shows " ")]
+      (when (> (len w) 0)
+        (let [colon (match (find w ":") (Some [c] c) (None [] (panic "`{}` does not say in which child and what" w)))
+              on (= (get w (- colon 1)) #\+) what (get w (+ colon 1))]
+          (unless (or (= what #\@) (= what #\<) (= what #\=) (= what #\*) (= what #\~)) (panic "nothing is shown by `{}`" w))
+          (push! (mut out) (Rule :from (digits (sub w 0 (if on (- colon 1) colon))) :on on :what what
+                                 :of (if (> (len w) (+ colon 2)) (digits (sub w (+ colon 2) (len w))) -1))))))
+    out))
+;;; Whether a word is such a rule.
+(defn rule? [(w String)] (-> bool)
+  (match (find w ":")
+    (None [] false)
+    (Some [c]
+      (let [from (sub w 0 (if (and (> c 0) (= (get w (- c 1)) #\+)) (- c 1) c)) rest (sub w (+ c 1) (len w))]
+        (and (number? from) (> (len rest) 0) (contains? "@<=*~" (sub rest 0 1)) (or (= (len rest) 1) (number? (sub rest 1 (len rest))))
+             (or (> (len rest) 1) (or (= rest "@") (= rest "<"))))))))
+(defn number? [(w String)] (-> bool) (and (> (len w) 0) (block :all (for [c (bytes w)] (unless (and (>= c #\0) (<= c #\9)) (return-from :all false))) true)))
+(defn digits [(w String)] (-> i64) (match (parse-int w) (Some [n] n) (None [] (panic "`{}` is not the number of a child" w))))
+
+(defn one-of? [(words String) (w String)] (-> bool)
+  (block :found (for [x (split words " ")] (when (and (> (len x) 0) (= x w)) (return-from :found true))) false))
+
+;;; How often what forms can hold has changed. A tree notes when it was made, so that one that
+;;; is older can be told, and be given the form that is now.
+(def CHANGES (var/var-static i64 0))
+(defn changes [] (-> i64) (get CHANGES))
+
+;;; Gives form `old` what it says now, or adds one if that is -1. Its number stays the same for
+;;; as long as the program runs: trees have it in them.
+(defn define! [(old i64) (owner u64) (row i64) (k Kind) (is String) (shows String)] (-> i64)
+  (let [all (forms) (mut f) (form owner k is shows)]
+    (set! (.row f) row)
+    (if (< old 0) (do (push! all f) (- (len all) 1))
+        (let [was (get all old)]
+          (when (or (!= (.atom (.kind was)) (.atom k)) (!= (.slots (.kind was)) (.slots k)))
+            (set CHANGES (+ (get CHANGES) 1))
+            (push! (mut (.was (elem all old))) (Was :until (get CHANGES) :atom (.atom (.kind was)) :slots (.slots (.kind was)))))
+          (set! (.was f) (.was (get all old)))
+          (free! (mut (.rules (elem all old))))
+          (set! all old f)
+          old))))
+;;; Calls a form something else; nothing, if there is no such form any more.
+(defn call! [(f i64) (name String)] (-> void) (set! (.name (.kind (elem (forms) f))) name))
+;;; Calls it something else wherever it is said that it can be, and could be before.
+(defn rename! [(f i64) (name String)] (-> void)
+  (let [old (kind-name f) owner (owner-of f) all (forms)]
+    (when (> (len old) 0)
+      (for [i (range (len KINDS) (len all))]
+        (let [x (elem all i)]
+          (when (= (.owner x) owner)
+            (set! (.slots (.kind x)) (words-changed (.slots (.kind x)) #\: old name))
+            (for [j (range 0 (len (.was x)))] (let [w (elem (field x was) j)] (set! (.slots w) (words-changed (.slots w) #\: old name))))))))
+    (call! f name)))
+;;; A text in which a name is another one wherever it is a word by itself after `behind`.
+(defn words-changed [(s String) (behind u8) (old String) (new String)] (-> String)
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) (mut i) 0]
+    (while (< i (len s))
+      (if (and (starts-with-at? s i old) (and (and (> i 0) (= (get s (- i 1)) behind)) (or (= (+ i (len old)) (len s)) (not (in-name? (get s (+ i (len old))))))))
+          (do (push-str! (mut b) new) (set! i (+ i (len old))))
+          (do (push! (mut b) (get s i)) (set! i (+ i 1)))))
+    (finish! (mut b))))
+(defn in-name? [(c u8)] (-> bool) (or (and (>= c #\a) (<= c #\z)) (or (and (>= c #\A) (<= c #\Z)) (or (and (>= c #\0) (<= c #\9)) (or (= c #\-) (= c #\_))))))
+;;; Has a form hold something else for as long as it takes to see what fits in it.
+(defn try! [(f i64) (k Kind) (is String)] (-> void)
+  (let [x (elem (forms) f) was (load x)]
+    (set CHANGES (+ (get CHANGES) 1))
+    (push! (field x was) (Was :until (get CHANGES) :atom (.atom (.kind was)) :slots (.slots (.kind was))))
+    (set! (.is x) is)
+    (set! (.kind x) k)))
+(defn untry! [(f i64) (was Form)] (-> void) (let [x (elem (forms) f)] (pop! (field x was)) (set! (.kind x) (.kind was)) (set! (.is x) (.is was)) (do)))
+
+;;; What a form was for a tree that was made when they had changed `then` times.
+(defn was-at [(k i64) (then i64)] (-> Was)
+  (block :found
+    (for [w (.was (get (forms) k))] (when (> (.until w) then) (return-from :found w)))
+    (Was :until (changes) :atom (.atom (kind k)) :slots (.slots (kind k)))))
+
+;;; The words of a form's slots: how many there are, and the `i`th without what it ends with.
+(defstruct Slot [(what String) (many bool) (maybe bool)])
+(defn slots-of [(slots String)] (-> (ArrayList Slot))
+  (let [(mut out) (ArrayList::new [Slot] (malloc-allocator))]
+    (for [s (split slots " ")]
+      (when (> (len s) 0)
+        (let [last (get s (- (len s) 1)) many (= last #\*) maybe (= last #\?)]
+          (push! (mut out) (Slot :what (if (or many maybe) (sub s 0 (- (len s) 1)) s) :many many :maybe maybe)))))
+    out))
+;;; The form of what its atom is the name of, in the same part; "" if it is not such a name.
+(defn refers! [(k i64) (to String)] (-> void) (set! (.refers (elem (forms) k)) to))
+(defn refers [(k i64)] (-> String) (.refers (get (forms) k)))
+(defn form-at [(k i64)] (-> Form) (get (forms) k))
+(defn owner-of [(k i64)] (-> u64) (.owner (get (forms) k)))
+;;; What is written in a template instead of something, whatever that is.
+(defn template? [(k i64)] (-> bool) (and (>= k THE) (<= k MATCHING)))
+(defn built-in? [(k i64)] (-> bool) (< k (len KINDS)))
+
+(defn kind-count [] (-> i64) (len (forms)))
+(defn kind [(k i64)] (-> Kind) (.kind (get (forms) k)))
+(defn kind-name [(k i64)] (-> String) (.name (kind k)))
+(defn member? [(k i64)] (-> bool) (.member (get (forms) k)))
+(defn names? [(k i64)] (-> bool) (.names (get (forms) k)))
+(defn rules-of [(k i64)] (-> (ArrayList Rule)) (.rules (get (forms) k)))
+;;; Whether one can be where a slot asks for a node of kind `wanted`.
+(defn stands-for? [(k i64) (wanted String)] (-> bool) (or (= (kind-name k) wanted) (one-of? (.is (get (forms) k)) wanted)))
+
+;;; The kind that stands for others where a slot asks for `wanted`: the one of that name, or
+;;; else the first there is of that family.
+(defn first-for [(wanted String)] (-> i64)
+  (let [own (kind-named wanted)]
+    (if (>= own 0) own
+        (block :found (for [i (range 0 (kind-count))] (when (stands-for? i wanted) (return-from :found i))) -1))))
+
+;;; The kind written `name`, or -1.
+(defn kind-named [(name String)] (-> i64)
+  (block :found
+    (for [i (range 0 (kind-count))] (when (= (kind-name i) name) (return-from :found i)))
+    -1))
+
+(defn binder? [(k i64)] (-> bool) (= (.atom (kind k)) #\b))
+
+(defn part-kind? [(k i64)] (-> bool) (one-of? (.is (get (forms) k)) "part"))
+
+;;; What goes in place `i` of a node of kind `k`: the slot's text, or "" if nothing does.
+(defn slot-at [(k i64) (i i64)] (-> String)
+  (block :found
+    (let [(mut at) 0]
+      (for [s (split (.slots (kind k)) " ")]
+        (when (> (len s) 0)
+          (let [last (get s (- (len s) 1))]
+            (cond (= last #\*) (return-from :found (sub s 0 (- (len s) 1)))
+                  (= at i) (return-from :found (if (= last #\?) (sub s 0 (- (len s) 1)) s)))
+            (set! at (+ at 1)))))
+      "")))
+
+;;; Whether one with nothing in it means something: it has no atom, and nothing it must have
+;;; but others that can be empty.
+(defn can-be-empty? [(k i64)] (-> bool)
+  (and (>= k 0) (= (.atom (kind k)) #\-) (> (len (.slots (kind k))) 0) (!= k DO) (!= k EACH) (!= k PIPE) (!= k CASE)
+       (block :all
+         (for [s (split (.slots (kind k)) " ")]
+           (when (> (len s) 0)
+             (let [last (get s (- (len s) 1))]
+               (unless (or (= last #\*) (= last #\?) (and (starts-with? s "k:") (can-be-empty? (kind-named (sub s 2 (len s))))))
+                 (return-from :all false)))))
+         true)))

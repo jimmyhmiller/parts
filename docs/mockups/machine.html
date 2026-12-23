@@ -1,0 +1,21 @@
+<!doctype html><link rel=stylesheet href=base.css><body>
+<div class="abs top"><b>Nightwatch</b><span class=dim>canvas: Watch</span><span class=ok>running, frame 9,040</span><span style="margin-left:auto" class=dim>following guard 1 of 24</span></div>
+<div class=card style="left:40px;top:84px;width:1180px;height:800px"><h3>Watch <span class=k>machine, used by Guard.brain</span><span class=r>16 bytes: a tag and the largest state</span></h3></div>
+<svg width=1720 height=1080><defs><marker id=a viewBox="0 0 10 10" refX=9 refY=5 markerWidth=8 markerHeight=8 orient=auto><path d="M0 0L10 5L0 10z" fill="#59616b"/></marker><marker id=b viewBox="0 0 10 10" refX=9 refY=5 markerWidth=8 markerHeight=8 orient=auto><path d="M0 0L10 5L0 10z" fill="#c46a10"/></marker></defs>
+<g fill=none stroke="#59616b" stroke-width=1.7 marker-end="url(#a)"><path d="M320 285H620"/><path d="M710 355V592" stroke="#c46a10" stroke-width=2.6 marker-end="url(#b)"/><path d="M620 640H330"/><path d="M205 598V350"/><path d="M820 265C960 200 1000 300 830 312"/><path d="M620 328H322"/></g></svg>
+<div class=st style="left:90px;top:250px;width:230px;height:98px"><b>Patrolling</b><small>next stop, route</small><br><span class=live>17 guards</span></div>
+<div class=st style="left:622px;top:250px;width:200px;height:104px"><b>Suspicious</b><small>where, since</small><br><span class=live>4 guards</span></div>
+<div class="st on" style="left:622px;top:596px;width:200px;height:98px"><b>Chasing</b><small>target, last seen</small><br><span class=live>2 guards, one is guard 1</span></div>
+<div class=st style="left:90px;top:600px;width:240px;height:98px"><b>Returning</b><small>path home</small><br><span class=live>1 guard</span></div>
+<div class=abs style="left:386px;top:258px"><b>heard</b> (place)</div><div class=abs style="left:386px;top:334px">after <b>3 s</b></div>
+<div class=abs style="left:728px;top:440px;color:#a2540a"><b>saw player</b><br>do: raise alarm</div>
+<div class=abs style="left:376px;top:612px">lost sight for <b>2 s</b></div><div class=abs style="left:224px;top:462px"><b>arrived</b></div>
+<div class=abs style="left:970px;top:236px"><b>heard</b> (place)<br><span class=dim>look there instead</span></div>
+<div class=abs style="left:90px;top:780px;width:1080px;border-top:1px solid #e7e3d9;padding-top:14px"><span style="color:#9b3524">Patrolling has no answer to <b>saw player</b>.</span> <span class=dim>A guard who sees the player without hearing them first does nothing. Draw a move, or say it is ignored.</span></div>
+<div class=card style="left:1260px;top:84px;width:420px"><h3>guard 1 <span class=k>its history</span></h3><table>
+<tr><td class=dim>8,102</td><td>Patrolling</td><td class=dim>started</td></tr><tr><td class=dim>8,190</td><td>Suspicious</td><td class=dim>heard (201, 98)</td></tr><tr style="background:#fff3df"><td class=dim>8,214</td><td>Chasing</td><td class=dim>saw player</td></tr></table></div>
+<div class=card style="left:1260px;top:310px;width:420px"><h3>Chasing <span class=k>while in it, each frame</span></h3><div class=pad>
+<div class=step>1 &nbsp;<span class=m style="font-size:16px"><i>dir</i> = unit(<i>target</i>.at − <i>g</i>.at)</span><br><span class=live>(−0.99, 0.11)</span></div>
+<div class=step>2 &nbsp;<span class=m style="font-size:16px"><i>g</i>.at ← <i>g</i>.at + <i>dir</i> · speed · <i>dt</i></span><br><span style="color:#9b3524">writes g</span></div>
+<div class=step>3 &nbsp;if can see (g, target): <i>last seen</i> ← now</div></div></div>
+<div class=card style="left:1260px;top:610px;width:420px"><h3>target <span class=k>row reference to players</span></h3><div class=pad>If the row is gone: <b>move to Returning</b><div class=dim style="margin-top:6px;font-size:13px">Required, because a player can leave while being chased.</div></div></div>

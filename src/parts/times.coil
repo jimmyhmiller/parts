@@ -1,0 +1,12 @@
+;;; How long frames took.
+(module parts.times)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.slice" :use [sort])
+
+(defn by-size :cc (cc/NativeCc::C) [(a (ref f64)) (b (ref f64))] (-> i64) (if (< a b) -1 (if (> a b) 1 0)))
+
+(defn say! [(times (ptr (ArrayList f64)))] (-> void)
+  (sort (slice (load times)) (fnptr-of by-size))
+  (when (> (len times) 0) (println "{} frames: half within {:.1} us, the quickest {:.1}" (len times) (get times (/ (len times) 2)) (get times 0)))
+  (do))

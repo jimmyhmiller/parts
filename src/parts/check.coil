@@ -1,0 +1,942 @@
+;;; The checker: what type everything in a part has, and what is wrong with it.
+;;;
+;;; It never gives up on a part. What is wrong is noted at its node and marked bad; what is
+;;; around it is checked on, and compiled: running into a bad node, or a hole, stops the
+;;; program there (parts.emit).
+;;;
+;;; A function's inputs and result are written down, so checking one part reads only the
+;;; signatures and forms of others, never what is in them.
+(module parts.check)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "parts.kinds" :as k)
+(import "parts.ops" :as ops)
+(import "parts.tree" :as tree)
+(import "parts.base" :as base)
+(import "parts.text" :as text)
+(import "parts.means" :as means)
+(import "parts.types" :as ty :use [Type])
+
+;;; Something wrong. A gap is only unfinished: a hole, or a case nothing is said of.
+(defstruct Problem [(uid i64) (says String) (gap bool)])
+
+;;; The most inputs a function can have that it changes, and how many of a value's leaves are
+;;; told apart: the last bit stands for all from there on.
+(const MOST-CHANGED 8)
+(const LAST-LEAF 63)
+(const EVERY-LEAF (: 0xffffffffffffffff u64))
+
+(defstruct Check
+  [(version i64)                      ; of the part's tree it is of
+   (types (ArrayList Type))           ; by node
+   (bad (ArrayList bool))
+   (problems (ArrayList Problem))
+   (reads ty/Reads)
+   (changes (array u64 MOST-CHANGED)) ; which leaves of each input marked `change` it writes
+   (touches (ArrayList u64))          ; the cells, collections and regions it writes
+   (through (ArrayList i64))          ; the names in cells of tables, by uid, that it writes through
+   (busy bool)                        ; while it is being made
+   (stale bool)])                     ; something it read says something else now
+
+(defstruct C [(p (ptr base/Part)) (t (ptr tree/Tree)) (out (ptr Check)) (b (ptr base/Base))])
+
+(defn new-check [(p (ptr base/Part)) (b (ptr base/Base)) (say (fnptr (cc/NativeCc::C) [(ptr base/Base) u64 i64] u64))] (-> (ptr Check))
+  (let [c (alloc/box! (malloc-allocator) Check
+            (Check :version (.version p) :types (ArrayList::new [Type] (malloc-allocator)) :bad (ArrayList::new [bool] (malloc-allocator))
+                   :problems (ArrayList::new [Problem] (malloc-allocator)) :reads (ty/reads b say) :changes (zeroed (array u64 MOST-CHANGED))
+                   :touches (ArrayList::new [u64] (malloc-allocator)) :through (ArrayList::new [i64] (malloc-allocator)) :busy true :stale false))]
+    (for [_ (range 0 (tree/size (.tree p)))]
+      (push! (field c types) (ty/simple ty/UNKNOWN))
+      (push! (field c bad) false))
+    c))
+
+(defn free-check! [(c (ptr Check))] (-> void)
+  (free! (field c types)) (free! (field c bad)) (free! (field c problems)) (free! (field (field c reads) all)) (free! (field c touches)) (free! (field c through))
+  (alloc/destroy (malloc-allocator) c))
+
+;;; ---- saying what is wrong ----------------------------------------------------------------
+
+(defn type-of [(c (ptr C)) (i i64)] (-> Type) (get (.types (.out c)) i))
+(defn reads-of [(c (ptr C))] (-> (ptr ty/Reads)) (field (.out c) reads))
+(defn unknown [] (-> Type) (ty/simple ty/UNKNOWN))
+(defn nothing [] (-> Type) (ty/simple ty/NOTHING))
+
+(defn wrong! [(c (ptr C)) (i i64) (says String)] (-> Type)
+  (push! (field (.out c) problems) (Problem :uid (.uid (tree/node (.t c) i)) :says says :gap false))
+  (set! (field (.out c) bad) i true)
+  (unknown))
+(defn gap! [(c (ptr C)) (i i64) (says String)] (-> void)
+  (push! (field (.out c) problems) (Problem :uid (.uid (tree/node (.t c) i)) :says says :gap true)))
+
+;;; (wrong c i "…" args…): `wrong!` with what is said put together.
+(defn wrong [(c Code) (i Code) (text Code) & (args Code)] (-> Code) `(wrong! ~c ~i (format (malloc-allocator) ~text ~@args)))
+
+(defn called [(c (ptr C)) (t Type)] (-> String) (ty/type-name (.b c) t))
+
+;;; ---- what names are -----------------------------------------------------------------------
+
+;;; Notes that this part depends on what a name is, for a name that is nothing yet.
+(defn unfound! [(c (ptr C)) (name String)] (-> void)
+  (push! (field (reads-of c) all) (ty/Read :part (tree/mix-text 1 name) :side ty/NAME :says 0)))
+
+;;; The part node `i` refers to, looked up by name if it is not known.
+(defn target! [(c (ptr C)) (i i64)] (-> (ptr base/Part))
+  (let [n (tree/live (.t c) i)]
+    (when (and (= (.part n) 0) (< (.member n) 0))
+      (let [p (base/find-name (.b c) (.name n))]
+        (if (base/there? p) (set! (.part n) (.id p)) (unfound! c (.name n)))))
+    (let [p (base/find-id (.b c) (.part n))]
+      ; one that is taken out may come back
+      (if (and (base/there? p) (.gone p)) (do (ty/note! (reads-of c) (.id p) ty/FORM) (base/no-part)) p))))
+
+;;; What plays a role in what a part means, or the part itself if it is of an ordinary kind.
+(defn meant! [(c (ptr C)) (p (ptr base/Part)) (role String)] (-> (ptr base/Part))
+  (if (or (not (base/there? p)) (k/built-in? (base/root-kind p))) p
+      (do (ty/note! (reads-of c) (base/made-id (.id p) role) ty/FORM)
+          (base/made (.b c) (.id p) role))))
+
+;;; What node `i` writes as a type.
+(defn type-here! [(c (ptr C)) (i i64)] (-> Type)
+  (let [n (tree/node (.t c) i)]
+    (cond
+      (= (.kind n) k/HOLE) (do (gap! c i "a type is still to be chosen") (unknown))
+      (= (.kind n) k/ROW-TYPE)
+        (let [inner (tree/kid (.t c) i 0)]
+          (target! c inner)
+          (let [t (ty/type-at (.t c) i (reads-of c))]
+            (if (ty/known? t) (do (ty/note! (reads-of c) (.of t) ty/FORM) t) (wrong! c inner "a reference is to a row of a collection, and this is none"))))
+      (= (.kind n) k/REF)
+        (do
+          (when (= (.part n) 0) (target! c i))
+          (let [t (ty/type-at (.t c) i (reads-of c))]
+            (if (ty/known? t) t (wrong c i "`{}` is no type" (.name n)))))
+      :else (wrong! c i "a type should be here"))))
+
+;;; ---- expressions --------------------------------------------------------------------------
+
+;;; Checks node `i`, where a value of type `want` is wanted: UNKNOWN if any will do, NOTHING
+;;; if its value is not used.
+(defn expr! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [got (infer! c i want)
+        fits (or (not (ty/known? got)) (or (not (ty/known? want)) (or (= (.tag want) ty/NOTHING) (= got want))))]
+    ; what is still to be said counts as what is wanted there, so that the rest can go on; but a
+    ; name or a field of which nobody knows what it is stops a program that comes to it
+    (set! (field (.out c) types) i
+      (if (and (not (ty/known? got)) (and (!= (.tag want) ty/NOTHING) (and (!= (kind c i) k/REF) (!= (kind c i) k/GET)))) want got))
+    (if fits got
+        (do
+          (when (not (get (.bad (.out c)) i))
+            (if (and (= (.tag got) ty/WHOLE) (= (.tag want) ty/NUMBER))
+                (wrong! c i "this is a whole number where a number is wanted: `number-of` makes one of it")
+                (wrong c i "this is {}, where {} is wanted" (called c got) (called c want))))
+          (set! (field (.out c) types) i want)
+          want))))
+
+(defn kids-of [(c (ptr C)) (i i64)] (-> i64) (tree/kid-count (.t c) i))
+(defn kid [(c (ptr C)) (i i64) (n i64)] (-> i64) (tree/kid (.t c) i n))
+(defn kind [(c (ptr C)) (i i64)] (-> i64) (tree/kind-of (.t c) i))
+
+(defn infer! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [t (.t c) n (tree/node t i)]
+    (case (.kind n)
+      k/HOLE (do (gap! c i (if (and (ty/known? want) (!= (.tag want) ty/NOTHING))
+                               (format (malloc-allocator) "{} is still to be filled in here" (called c want))
+                               "something is still to be filled in here"))
+                 want)
+      k/WRONG (wrong c i "`{}` is nothing that can be here" (.name n))
+      k/NUM (if (= (.tag want) ty/PRECISE) want (ty/simple ty/NUMBER))
+      k/INT (if (or (= (.tag want) ty/NUMBER) (= (.tag want) ty/PRECISE)) want (ty/simple ty/WHOLE))
+      k/TEXT (ty/simple ty/WORDS)
+      k/YES (ty/simple ty/YES-NO)
+      k/NO (ty/simple ty/YES-NO)
+      k/REF (reference! c i)
+      k/OP (operator! c i want)
+      k/CALL (call! c i)
+      k/GET (get! c i)
+      k/ITS (held! c i)
+      k/HALT (if (ty/known? want) want (nothing))
+      k/MAKE (make! c i want)
+      k/IF (if! c i want)
+      k/DO (do! c i 0 want)
+      k/TABLE (table! c i want)
+      k/PIPE (pipe! c i)
+      k/ADD-ROW (add-row! c i)
+      k/ROW-OF (row-of! c i)
+      k/REMOVE (do (removed! c i) (nothing))
+      k/CLEAR (do (cleared! c i) (nothing))
+      k/WITH (with! c i want)
+      k/SET (do (set-place! c i) (nothing))
+      k/WHILE (do (expr! c (kid c i 0) (ty/simple ty/YES-NO)) (expr! c (kid c i 1) (nothing)) (nothing))
+      k/LET (do (named! c i) (nothing))
+      k/VAR (do (named! c i) (nothing))
+      k/ALIAS (do (named! c i) (nothing))
+      k/EXPECT (let [a (expr! c (kid c i 0) (unknown))]
+                 (expr! c (kid c i 1) a)
+                 (nothing))
+      k/TELL (tell! c i)
+      k/STEP (step! c i)
+      k/IN (in! c i)
+      (wrong c i "`{}` cannot be here" (k/kind-name (.kind n))))))
+
+(defn named! [(c (ptr C)) (i i64)] (-> void)
+  (let [v (expr! c (kid c i 0) (unknown))]
+    (when (or (= (.tag v) ty/NOTHING) (= (.tag v) ty/TABLE)) (wrong c (kid c i 0) "{} cannot be given a name" (called c v)))
+    (set! (field (.out c) types) (kid c i 0) v))
+  (do))
+
+;;; The type of what a binder names.
+(defn bound-type [(c (ptr C)) (b i64)] (-> Type)
+  (case (kind c b)
+    k/PARAM (type-of c (kid c b 0))
+    k/CHANGE (type-of c (kid c b 0))
+    k/FIELD (type-of c (kid c b 0))
+    k/LET (type-of c (kid c b 0))
+    k/VAR (type-of c (kid c b 0))
+    k/ALIAS (type-of c (kid c b 0))
+    k/WITH (let [r (type-of c (kid c b 0))] (if (= (.tag r) ty/ROW) (row-value c r) (unknown)))
+    (type-of c b)))
+
+;;; The type of the rows of the collection a row type or a table type is of.
+(defn row-value [(c (ptr C)) (r Type)] (-> Type)
+  (ty/note! (reads-of c) (.of r) ty/FORM)
+  (let [p (base/find-id (.b c) (.of r))] (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 0) (reads-of c))))
+
+(defn reference! [(c (ptr C)) (i i64)] (-> Type)
+  (let [n (tree/node (.t c) i)]
+    (if (and (= (.part n) 0) (>= (.member n) 0))
+        (let [b (tree/find-uid (.t c) (.member n))]
+          (if (or (= b tree/NONE) (not (visible? c b i)))
+              (wrong c i "`{}` is not known here" (.name n))
+              (bound-type c b)))
+        (let [p (target! c i)]
+          (if (not (base/there? p)) (wrong c i "nothing is called `{}`" (.name n))
+              (case (base/root-kind p)
+                k/CELL (do (ty/note! (reads-of c) (.id p) ty/FORM)
+                           (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 0) (reads-of c)))
+                k/COLLECTION (do (ty/note! (reads-of c) (.id p) ty/FORM) (Type :tag ty/TABLE :of (.id p) :m -1))
+                k/REGION (Type :tag ty/REGION :of (.id p) :m -1)
+                k/FUNCTION (wrong c i "`{}` is a function: `({} …)` uses it" (.name p) (.name p))
+                (wrong c i "`{}` is no value" (.name p))))))))
+
+(defn visible? [(c (ptr C)) (b i64) (from i64)] (-> bool)
+  (let [(mut scope) (ArrayList::new [i64] (malloc-allocator))]
+    (tree/in-scope! (.t c) from (mut scope))
+    (let [yes (block :found (for [s scope] (when (= s b) (return-from :found true))) false)]
+      (free! (mut scope))
+      yes)))
+
+(defn literal? [(c (ptr C)) (i i64)] (-> bool)
+  (or (= (kind c i) k/INT) (or (= (kind c i) k/NUM)
+    (and (= (kind c i) k/OP) (block :all (for [n (range 0 (kids-of c i))] (unless (literal? c (kid c i n)) (return-from :all false))) (> (kids-of c i) 0))))))
+
+(defn addable? [(c (ptr C)) (t Type)] (-> bool) (or (ty/number? t) (ty/all-numbers? (reads-of c) t)))
+
+(defn operator! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [o (ops/op (.whole (tree/node (.t c) i))) takes (.takes o) n (kids-of c i)
+        yes (ty/simple ty/YES-NO) number (ty/simple ty/NUMBER) whole (ty/simple ty/WHOLE)]
+    (if (!= n (len takes))
+        ; `and` and `or` take any number; so do `+` and `*`
+        (if (and (> n 2) (or (= (get takes 0) #\b) (or (= (.name o) "+") (= (.name o) "*"))))
+            (many! c i want)
+            (do (for [j (range 0 n)] (expr! c (kid c i j) (unknown)))
+                (wrong c i "`{}` takes {}, not {}" (.name o) (len takes) n)))
+        (let [first (get takes 0)
+              took (cond
+                     (= first #\b) (do (for [j (range 0 n)] (expr! c (kid c i j) yes)) yes)
+                     (= first #\w) (do (for [j (range 0 n)] (expr! c (kid c i j) whole)) whole)
+                     (= first #\n) (let [w (if (= (.tag want) ty/PRECISE) want number)]
+                                     (if (= n 1)
+                                         (let [a (expr! c (kid c i 0) (if (literal? c (kid c i 0)) w (unknown)))]
+                                           (if (and (ty/known? a) (and (!= a number) (!= (.tag a) ty/PRECISE)))
+                                               (wrong c (kid c i 0) "this is {}, where a number is wanted" (called c a)) a))
+                                         (pair! c i want)))
+                     (= n 1) (expr! c (kid c i 0) (if (literal? c (kid c i 0)) want (unknown)))
+                     :else (pair! c i want))]
+          (cond
+            (not (ty/known? took)) (if (= (.gives o) #\b) yes (unknown))
+            (and (= first #\a) (not (addable? c took))) (wrong c i "{} cannot be added up" (called c took))
+            (and (= first #\m) (not (addable? c took))) (wrong c i "{} cannot be multiplied" (called c took))
+            (and (= first #\s) (not (ty/number? took))) (wrong c i "{} is no number" (called c took))
+            (and (= first #\v) (not (ty/all-numbers? (reads-of c) took))) (wrong c i "{} has no `{}`" (called c took) (.name o))
+            (and (= first #\c) (or (= (.tag took) ty/TABLE) (= (.tag took) ty/NOTHING))) (wrong c i "{} cannot be compared" (called c took))
+            (= (.gives o) #\=) took
+            (= (.gives o) #\b) yes
+            (= (.gives o) #\w) whole
+            (= (.gives o) #\f) (if (= (.tag want) ty/PRECISE) want number)
+            (and (= (.gives o) #\n) (= (.tag took) ty/PRECISE)) took
+            :else number)))))
+
+(defn many! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [bool-op (= (get (.takes (ops/op (.whole (tree/node (.t c) i)))) 0) #\b)
+        (mut t) (if bool-op (ty/simple ty/YES-NO) (if (addable-wanted? c want) want (unknown)))]
+    (unless (ty/known? t)
+      (for [j (range 0 (kids-of c i))] (when (and (not (ty/known? t)) (not (literal? c (kid c i j)))) (set! t (expr! c (kid c i j) (unknown))))))
+    (unless (ty/known? t) (set! t (expr! c (kid c i 0) (unknown))))
+    (for [j (range 0 (kids-of c i))] (expr! c (kid c i j) t))
+    t))
+(defn addable-wanted? [(c (ptr C)) (t Type)] (-> bool) (and (ty/known? t) (and (!= (.tag t) ty/NOTHING) (addable? c t))))
+
+;;; Two operands of one type. A literal takes the other's; for `*` and `/` one may be a shape
+;;; and the other a number.
+(defn pair! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [a (kid c i 0) b (kid c i 1)
+        mixed (= (get (.takes (ops/op (.whole (tree/node (.t c) i)))) 0) #\m)
+        number (ty/simple ty/NUMBER)
+        same (= (.gives (ops/op (.whole (tree/node (.t c) i)))) #\=)
+        hint (if (and same (ty/number? want)) want (unknown))
+        a-type (if (literal? c a) (unknown) (expr! c a (unknown)))
+        b-type (if (literal? c b) (unknown) (expr! c b (unknown)))]
+    (cond
+      (and (literal? c a) (literal? c b))
+        (let [t (if (ty/known? hint) hint
+                    (if (or (= (.tag (expr! c a (unknown))) ty/NUMBER) (= (.tag (expr! c b (unknown))) ty/NUMBER)) number (ty/simple ty/WHOLE)))]
+          (expr! c a t) (expr! c b t) t)
+      (literal? c a) (cond (not (ty/known? b-type)) (do (expr! c a (unknown)) (unknown))
+                           (and mixed (= (.tag b-type) ty/PART)) (do (expr! c a number) b-type)
+                           :else (do (expr! c a b-type) b-type))
+      (literal? c b) (cond (not (ty/known? a-type)) (do (expr! c b (unknown)) (unknown))
+                           (and mixed (= (.tag a-type) ty/PART)) (do (expr! c b number) a-type)
+                           :else (do (expr! c b a-type) a-type))
+      (or (not (ty/known? a-type)) (not (ty/known? b-type))) (if (ty/known? a-type) a-type b-type)
+      (= a-type b-type) a-type
+      (and mixed (and (= (.tag a-type) ty/PART) (= (.tag b-type) ty/NUMBER))) a-type
+      (and mixed (and (= (.tag b-type) ty/PART) (= (.tag a-type) ty/NUMBER))) b-type
+      :else (wrong c i "`{}` is between {} and {}" (.name (ops/op (.whole (tree/node (.t c) i)))) (called c a-type) (called c b-type)))))
+
+(defn if! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (expr! c (kid c i 0) (ty/simple ty/YES-NO))
+  (if (= (kids-of c i) 2)
+      (do (expr! c (kid c i 1) (nothing))
+          (when (and (ty/known? want) (!= (.tag want) ty/NOTHING)) (do (wrong c i "without an otherwise this gives nothing, where {} is wanted" (called c want)) (do)))
+          (nothing))
+      (let [a (expr! c (kid c i 1) want)
+            b (expr! c (kid c i 2) (if (= (.tag want) ty/NOTHING) want (if (ty/known? want) want a)))]
+        (if (= (.tag want) ty/NOTHING) want (if (ty/known? a) a b)))))
+
+;;; The steps of node `i` from child `from` on. The last gives the value.
+(defn do! [(c (ptr C)) (i i64) (from i64) (want Type)] (-> Type)
+  (let [n (kids-of c i) (mut last) (nothing)]
+    (for [j (range from n)]
+      (set! last (expr! c (kid c i j) (if (= j (- n 1)) want (nothing)))))
+    (when (and (>= from n) (and (ty/known? want) (!= (.tag want) ty/NOTHING))) (wrong! c i "there is nothing here to give a value") 0)
+    last))
+
+;;; ---- fields -------------------------------------------------------------------------------
+
+;;; Which member of `owner` a node is known to name: it was found before, or its file says. -1 if not.
+(defn known [(c (ptr C)) (n (ptr tree/Node)) (owner u64)] (-> i64)
+  (if (= (.part n) owner) (.member n) (if (= (.part n) 0) (base/member-meant (field (.p c) uses) (.name n) owner) -1)))
+(defn variant-of [(c (ptr C)) (n (ptr tree/Node)) (p (ptr base/Part))] (-> i64)
+  (let [v (known c n (.id p))] (if (>= v 0) v (variant-named p (.name n)))))
+
+;;; Finds the field node `i` names, of a value of type `t`: its type. Notes in the tree which it is.
+(defn field! [(c (ptr C)) (i i64) (t Type)] (-> Type)
+  (let [n (tree/live (.t c) i)
+        at (ty/find-field (reads-of c) t (.name n) (known c n (.of t)))]
+    (if (= at tree/NONE)
+        (if (= (.kind n) k/GIVE)
+            (wrong c i "{} has no `{}`" (called c t) (.name n))
+            (wrong c i "{} has no `{}`" (called c t) (.name n)))
+        (let [tr (.tree (base/find-id (.b c) (.of t)))]
+          (set! (.part n) (.of t))
+          (set! (.member n) (.uid (tree/node tr at)))
+          (ty/type-at tr (tree/kid tr at 0) (reads-of c))))))
+
+(defn get! [(c (ptr C)) (i i64)] (-> Type)
+  (let [of (expr! c (kid c i 0) (unknown))]
+    (cond (not (ty/known? of)) (unknown)
+          (or (= (.tag of) ty/PART) (= (.tag of) ty/VARIANT)) (field! c i of)
+          (= (.tag of) ty/ROW) (wrong c i "this is a reference to a row: `with` gives the row, if it is still there")
+          :else (wrong c i "{} has no fields" (called c of)))))
+
+;;; The fields that are given to a new value of type `t`, whose fields are in tree `tr` at `fields`.
+(defn gives! [(c (ptr C)) (i i64) (t Type)] (-> void)
+  (let [at (ty/fields-of (reads-of c) t)
+        tr (.tree (base/find-id (.b c) (.of t)))]
+    (for [j (range 0 (kids-of c i))]
+      (let [g (kid c i j) ft (field! c g t)]
+        (set! (field (.out c) types) g ft)
+        (expr! c (kid c g 0) ft)
+        (for [e (range 0 j)]
+          (let [x (tree/node (.t c) (kid c i e)) y (tree/node (.t c) g)]
+            (when (and (= (.member x) (.member y)) (>= (.member x) 0)) (wrong c g "`{}` is given twice" (.name y)) 0)))))
+    (for [f (range 0 (tree/kid-count tr at))]
+      (let [fnode (tree/kid tr at f) uid (.uid (tree/node tr fnode))]
+        (when (and (= (tree/kid-count tr fnode) 1)
+                   (block :none (for [j (range 0 (kids-of c i))] (when (= (.member (tree/node (.t c) (kid c i j))) uid) (return-from :none false))) true))
+          (wrong c i "`{}` is not given, and has no value of its own" (.name (tree/node tr fnode)))
+          0))))
+  (do))
+
+(defn make! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [n (tree/live (.t c) i)
+        dot (find (.name n) ".")]
+    ; `Watch.Chasing`, or only `Chasing` where a Watch is wanted
+    (when (= (.part n) 0)
+      (match dot
+        (Some [d] (let [p (meant! c (base/find-name (.b c) (sub (.name n) 0 d)) "type")]
+                    (when (base/there? p)
+                      (let [v (variant-named p (sub (.name n) (+ d 1) (len (.name n))))]
+                        (when (>= v 0) (set! (.part n) (.id p)) (set! (.member n) v))))))
+        (None [] (when (= (.tag want) ty/PART)
+                   (let [p (base/find-id (.b c) (.of want))
+                         v (if (= (base/root-kind p) k/SHAPE) -1 (variant-named p (.name n)))]
+                     (when (>= v 0) (set! (.part n) (.id p)) (set! (.member n) v)))))))
+    (let [p (target! c i)]
+      (cond
+        (not (base/there? p)) (do (for [j (range 0 (kids-of c i))] (expr! c (kid c (kid c i j) 0) (unknown)))
+                                  (wrong c i "nothing is called `{}`" (.name n)))
+        (= (base/root-kind p) k/SHAPE) (do (gives! c i (ty/part-type (.id p))) (ty/part-type (.id p)))
+        (= (base/root-kind p) k/CHOICE)
+          (if (or (< (.member n) 0) (< (ty/variant-index (.tree p) (.member n)) 0))
+              (wrong c i "which of {} is it? `{}.…` says" (.name p) (.name p))
+              (do (gives! c i (Type :tag ty/VARIANT :of (.id p) :m (.member n))) (ty/part-type (.id p))))
+        :else (wrong c i "`{}` is nothing that is made of fields" (.name p))))))
+
+(defn variant-named [(p (ptr base/Part)) (name String)] (-> i64)
+  (let [t (.tree p)]
+    (if (!= (base/root-kind p) k/CHOICE) -1
+        (block :found
+          (for [v (range 0 (ty/variant-count t))]
+            (let [n (tree/node t (ty/variant-node t v))] (when (= (.name n) name) (return-from :found (.uid n)))))
+          -1))))
+
+;;; ---- places -------------------------------------------------------------------------------
+
+;;; Whether node `i` is somewhere a value can be put; if it is in an input marked `change`,
+;;; or in a cell or a collection, notes that it is written. `mask` is which of its leaves are.
+(defn place! [(c (ptr C)) (i i64) (leaves (ptr (ArrayList i64)))] (-> bool)
+  (case (kind c i)
+    k/GET (let [(mut mine) (ArrayList::new [i64] (malloc-allocator))
+                n (tree/node (.t c) i)
+                of (type-of c (kid c i 0))]
+            (when (and (or (= (.tag of) ty/PART) (= (.tag of) ty/VARIANT)) (>= (.member n) 0)) (ty/field-leaves! (reads-of c) of (.member n) (mut mine)))
+            (part-place! c (kid c i 0) (mut mine) leaves))
+    k/ITS (let [(mut mine) (ArrayList::new [i64] (malloc-allocator)) of (type-of c (kid c i 0)) t (type-of c i)]
+             (when (and (ty/known? of) (ty/known? t)) (ty/held-leaves! (reads-of c) of (.of t) (mut mine)))
+             (part-place! c (kid c i 0) (mut mine) leaves))
+    k/REF (let [n (tree/node (.t c) i)]
+            (if (= (.part n) 0)
+                (let [b (tree/find-uid (.t c) (.member n))]
+                  (if (= b tree/NONE) true
+                    (case (kind c b)
+                      k/VAR true
+                      k/ALIAS (place! c (kid c b 0) leaves)
+                      k/CHANGE (do (changed! c b leaves) true)
+                      k/FROM (do (touched! c (.part (tree/node (.t c) (kid c b 0)))) true)
+                      k/WITH (do (touched! c (.of (type-of c (kid c b 0)))) true)
+                      k/AS (place-as? c b leaves)
+                      false)))
+                (let [p (base/find-id (.b c) (.part n))]
+                  (if (and (base/there? p) (= (base/root-kind p) k/CELL)) (do (touched! c (.id p)) true) false))))
+    false))
+
+;;; The same for `leaves` of some of what node `i` is, whose own leaves there are `mine`.
+(defn part-place! [(c (ptr C)) (i i64) (mine (ptr (ArrayList i64))) (leaves (ptr (ArrayList i64)))] (-> bool)
+  (let [(mut outer) (ArrayList::new [i64] (malloc-allocator))]
+    (for [l leaves] (push! (mut outer) (if (< l (len mine)) (get mine l) 0)))
+    (let [r (place! c i (mut outer))]
+      (free! (mut outer)) (free! mine)
+      r)))
+
+;;; What a table's `(is … (as x))` names is what was looked at, if that is a place. What is
+;;; written to a field of `x` is kept there too, for as long as it still is what the cell said.
+(defn place-as? [(c (ptr C)) (b i64) (leaves (ptr (ArrayList i64)))] (-> bool)
+  (let [t (.t c) cell (tree/parent t b) cells (tree/parent t cell) table (tree/parent t (tree/parent t cells))]
+    (if (or (!= (kind c cell) k/IS) (!= (kind c table) k/TABLE)) false
+        (let [ok (place! c (kid c (kid c table 0) (tree/place-in-parent t cell)) leaves)]
+          (when ok (push! (field (.out c) through) (.uid (tree/node t b))))
+          ok))))
+
+(defn changed! [(c (ptr C)) (b i64) (leaves (ptr (ArrayList i64)))] (-> void)
+  (let [up (tree/parent (.t c) b) (mut which) 0]
+    (when (= (kind c up) k/PARAMS)
+      (block :found
+        (for [j (range 0 (kids-of c up))]
+          (when (= (kid c up j) b) (return-from :found 0))
+          (when (= (kind c (kid c up j)) k/CHANGE) (set! which (+ which 1))))
+        0)
+      (when (< which MOST-CHANGED)
+        (let [(mut m) (get (.changes (.out c)) which)]
+          (for [l leaves] (set! m (| m (leaf-bit l))))
+          (set! (field (.out c) changes) which m)))))
+  (do))
+(defn leaf-bit [(l i64)] (-> u64) (<< (: 1 u64) (cast u64 (if (< l LAST-LEAF) l LAST-LEAF))))
+(defn leaf-in? [(mask u64) (l i64)] (-> bool) (!= (& mask (leaf-bit l)) 0))
+
+(defn touched! [(c (ptr C)) (id u64)] (-> void)
+  (block :once
+    (for [t (.touches (.out c))] (when (= t id) (return-from :once 0)))
+    (push! (field (.out c) touches) id)
+    0)
+  (do))
+
+(defn every-leaf! [(c (ptr C)) (t Type) (out (ptr (ArrayList i64)))] (-> void)
+  (when (and (ty/known? t) (and (!= (.tag t) ty/TABLE) (!= (.tag t) ty/VARIANT)))
+    (for [l (range 0 (ty/leaf-count (reads-of c) t))] (push! out l)))
+  (do))
+
+(defn set-place! [(c (ptr C)) (i i64)] (-> void)
+  (let [p (kid c i 0) t (expr! c p (unknown)) (mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (every-leaf! c t (mut l))
+    (when (ty/known? t)
+      (unless (place! c p (mut l)) (wrong c p "this cannot be set: only a `var`, an input marked `change`, a row or a cell can") 0))
+    (free! (mut l))
+    (expr! c (kid c i 1) t))
+  (do))
+
+;;; ---- calls --------------------------------------------------------------------------------
+
+(defn call! [(c (ptr C)) (i i64)] (-> Type)
+  (let [n (tree/node (.t c) i) q (target! c i) p (meant! c q "call")]
+    (if (or (not (base/there? p)) (!= (base/root-kind p) k/FUNCTION))
+        (do (for [j (range 0 (kids-of c i))] (expr! c (kid c i j) (unknown)))
+            (if (base/there? q) (wrong c i "`{}` is no function" (.name q)) (wrong c i "no function is called `{}`" (.name n))))
+        (do
+          (ty/note! (reads-of c) (.id p) ty/SIGN)
+          (arguments! c i 0 (.tree p) (tree/kid (.tree p) (base/root p) 0) p)
+          (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 1) (reads-of c))))))
+
+;;; The children of `i` from `from` on, given to the inputs in tree `pt` at `params`. `callee`
+;;; is the function, for which leaves of its inputs it changes.
+(defn arguments! [(c (ptr C)) (i i64) (from i64) (pt (ptr tree/Tree)) (params i64) (callee (ptr base/Part))] (-> void)
+  (let [want (tree/kid-count pt params) got (- (kids-of c i) from) (mut which) 0]
+    (when (!= want got) (wrong c i "`{}` takes {}, not {}" (.name (tree/node (.t c) i)) want got) 0)
+    (for [j (range 0 got)]
+      (let [a (kid c i (+ from j))]
+        (if (>= j want) (do (expr! c a (unknown)) (do))
+            (let [param (tree/kid pt params j) t (ty/type-at pt (tree/kid pt param 0) (reads-of c))]
+              (expr! c a t)
+              (when (= (tree/kind-of pt param) k/CHANGE)
+                (let [(mut l) (ArrayList::new [i64] (malloc-allocator))
+                      mask (changes-of callee which)]
+                  (for [x (range 0 (ty/leaf-count (reads-of c) t))] (when (leaf-in? mask x) (push! (mut l) x)))
+                  (unless (or (get (.bad (.out c)) a) (place! c a (mut l)))
+                    (wrong c a "`{}` changes this, so it must be somewhere that can be set" (.name (tree/node (.t c) i))) 0)
+                  (free! (mut l))
+                  (set! which (+ which 1)))))))))
+  (do))
+
+;;; Which leaves of its input `which` marked `change` a function writes: all of them while it
+;;; is itself being checked, which it is when it calls itself.
+(defn changes-of [(p (ptr base/Part)) (which i64)] (-> u64)
+  (let [c (cast (ptr Check) (.check p))]
+    (if (or (= c (cast (ptr Check) 0)) (or (.busy c) (>= which MOST-CHANGED))) EVERY-LEAF (get (.changes c) which))))
+
+;;; ---- decision tables ----------------------------------------------------------------------
+
+(defn table! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [when-node (kid c i 0) columns (kids-of c when-node) (mut result) want]
+    (for [j (range 0 columns)] (expr! c (kid c when-node j) (unknown)))
+    (for [r (range 1 (kids-of c i))]
+      (let [row (kid c i r) cells (kid c row 0)]
+        (when (!= (kids-of c cells) columns) (wrong c row "this looks at {}, and the table at {}" (kids-of c cells) columns) 0)
+        (for [j (range 0 (kids-of c cells))]
+          (when (< j columns) (cell! c (kid c cells j) (type-of c (kid c when-node j)))))
+        (let [t (expr! c (kid c row 1) result)]
+          (unless (ty/known? result) (set! result t)))))
+    (when (= (kids-of c i) 1) (wrong! c i "a table needs a row") 0)
+    (cover! c i columns)
+    result))
+
+(defn cell! [(c (ptr C)) (i i64) (t Type)] (-> void)
+  (case (kind c i)
+    k/ANY (do)
+    k/HOLE (gap! c i "what must be so is still to be said")
+    k/IS (if (and (= (.tag t) ty/PART) (!= (base/root-kind (base/find-id (.b c) (.of t))) k/SHAPE))
+             (let [n (tree/live (.t c) i) p (base/find-id (.b c) (.of t))]
+               (when (or (!= (.part n) (.of t)) (< (.member n) 0))
+                 (let [v (variant-of c n p)] (when (>= v 0) (set! (.part n) (.of t)) (set! (.member n) v))))
+               (if (or (!= (.part n) (.of t)) (< (ty/variant-index (.tree p) (.member n)) 0))
+                   (do (wrong c i "{} is never `{}`" (.name p) (.name n)) (do))
+                   (when (> (kids-of c i) 0)
+                     (set! (field (.out c) types) (kid c i 0) (Type :tag ty/VARIANT :of (.of t) :m (.member n))))))
+             (when (ty/known? t) (wrong c i "this is {}, which is not one of several" (called c t)) 0))
+    (do (expr! c i t) (do)))
+  (do))
+
+;;; Goes through every combination of what a table looks at: says which has no row, and which
+;;; rows can never be the one.
+(defn cover! [(c (ptr C)) (i i64) (columns i64)] (-> void)
+  (let [rows (- (kids-of c i) 1)
+        (mut left) (ArrayList::new [i64] (malloc-allocator))
+        (mut used) (ArrayList::new [bool] (malloc-allocator))
+        (mut said) (StringBuilder::new (malloc-allocator))
+        (mut missing) 0]
+    (for [r (range 0 rows)]
+      (when (= (kids-of c (kid c (kid c i (+ r 1)) 0)) columns) (push! (mut left) r))
+      (push! (mut used) false))
+    (when (and (<= columns 16) (= (len left) rows))
+      (combinations! c i columns 0 (mut left) (mut used) (mut said) (mut missing))
+      (when (> missing 0)
+        (gap! c i (format (malloc-allocator) "nothing is said for {}{}" (as-str said) (if (> missing 1) (format (malloc-allocator) ", and {} more" (- missing 1)) ""))))
+      (for [r (range 0 rows)] (unless (get used r) (wrong! c (kid c i (+ r 1)) "a row above covers everything this one does") (set! (field (.out c) bad) (kid c i (+ r 1)) false) 0)))
+    (free! (mut left)) (free! (mut used))))
+
+(defn combinations! [(c (ptr C)) (i i64) (columns i64) (at i64) (left (ptr (ArrayList i64))) (used (ptr (ArrayList bool)))
+                     (said (ptr StringBuilder)) (missing (ptr i64))] (-> void)
+  (cond
+    (= (len left) 0) (do (store! missing (+ (load missing) 1)) (do))
+    (= at columns) (do (set! used (get left 0) true) (do))
+    :else
+      (let [t (type-of c (kid c (kid c i 0) at))
+            many (values-of c t)
+            (mut some) (ArrayList::new [i64] (malloc-allocator))]
+        (if (> many 0)
+            (for [v (range 0 many)]
+              (clear! (mut some))
+              (for [r left] (when (matches? c (cell-of c i r at) t v) (push! (mut some) r)))
+              (step-in! c i columns at (value-name c t v) (mut some) used said missing))
+            ; anything else: each value a row names, and all the others
+            (do
+              (for [r left]
+                (let [x (cell-of c i r at)]
+                  (when (and (!= (kind c x) k/ANY) (!= (kind c x) k/HOLE))
+                    (clear! (mut some))
+                    (for [q left] (let [y (cell-of c i q at)] (when (or (= (kind c y) k/ANY) (or (= (kind c y) k/HOLE) (= (tree/digest (.t c) x) (tree/digest (.t c) y)))) (push! (mut some) q))))
+                    (step-in! c i columns at (text/to-text (.t c) x) (mut some) used said missing))))
+              (clear! (mut some))
+              (for [r left] (let [x (cell-of c i r at)] (when (or (= (kind c x) k/ANY) (= (kind c x) k/HOLE)) (push! (mut some) r))))
+              (step-in! c i columns at "anything else" (mut some) used said missing)))
+        (free! (mut some)))))
+
+(defn step-in! [(c (ptr C)) (i i64) (columns i64) (at i64) (value String) (some (ptr (ArrayList i64))) (used (ptr (ArrayList bool)))
+                (said (ptr StringBuilder)) (missing (ptr i64))] (-> void)
+  (let [was (len (as-str said)) before (load missing)]
+    (when (= before 0) (format! said "{}{}" (if (= was 0) "" ", ") value))
+    (combinations! c i columns (+ at 1) some used said missing)
+    (when (and (= before 0) (= (load missing) 0)) (truncate! said was)))
+  (do))
+
+(defn cell-of [(c (ptr C)) (i i64) (r i64) (at i64)] (-> i64) (kid c (kid c (kid c i (+ r 1)) 0) at))
+
+;;; How many values a type has, if they can be gone through; 0 if not.
+(defn values-of [(c (ptr C)) (t Type)] (-> i64)
+  (cond (= (.tag t) ty/YES-NO) 2
+        (= (.tag t) ty/PART) (let [p (base/find-id (.b c) (.of t))] (if (= (base/root-kind p) k/SHAPE) 0 (ty/variant-count (.tree p))))
+        :else 0))
+(defn value-name [(c (ptr C)) (t Type) (v i64)] (-> String)
+  (if (= (.tag t) ty/YES-NO) (if (= v 0) "yes" "no")
+      (let [tr (.tree (base/find-id (.b c) (.of t)))] (.name (tree/node tr (ty/variant-node tr v))))))
+(defn matches? [(c (ptr C)) (x i64) (t Type) (v i64)] (-> bool)
+  (case (kind c x)
+    k/ANY true
+    k/HOLE true
+    k/YES (= v 0)
+    k/NO (= v 1)
+    k/IS (and (= (.tag t) ty/PART) (= (ty/variant-index (.tree (base/find-id (.b c) (.of t))) (.member (tree/node (.t c) x))) v))
+    true))
+
+;;; ---- collections --------------------------------------------------------------------------
+
+(defn pipe! [(c (ptr C)) (i i64)] (-> Type)
+  (let [n (kids-of c i) (mut result) (nothing) (mut rows) false]
+    (for [j (range 0 n)]
+      (let [s (kid c i j) last (= j (- n 1))]
+        (case (kind c s)
+          k/FROM (let [t (expr! c (kid c s 0) (unknown))]
+                   (one-collection! c (kid c s 0))
+                   (if (= (.tag t) ty/TABLE)
+                       (do (set! rows true) (set! (field (.out c) types) s (row-value c t)) 0)
+                       (do (when (ty/known? t) (wrong c (kid c s 0) "this is {}, and rows come from a collection" (called c t))) 0)))
+          k/RANGE (do (expr! c (kid c s 0) (ty/simple ty/WHOLE)) (expr! c (kid c s 1) (ty/simple ty/WHOLE))
+                      (set! (field (.out c) types) s (ty/simple ty/WHOLE)) 0)
+          k/WHERE (do (expr! c (kid c s 0) (ty/simple ty/YES-NO)) 0)
+          k/LET (do (named! c s) (set! (field (.out c) types) s (nothing)) 0)
+          (if (not last) (do (wrong c s "`{}` can only end a pipeline" (k/kind-name (kind c s))) 0)
+              (do
+                (set! result
+                  (case (kind c s)
+                    k/COUNT (ty/simple ty/WHOLE)
+                    k/SUM (let [t (expr! c (kid c s 0) (unknown))]
+                            (if (or (not (ty/known? t)) (addable? c t)) t (wrong c s "{} cannot be added up" (called c t))))
+                    k/SOME (ty/simple ty/YES-NO)
+                    k/LEAST (best! c i s rows)
+                    k/GREATEST (best! c i s rows)
+                    k/EACH (do (do! c s 0 (nothing)) (nothing))
+                    k/HOLE (do (gap! c s "what comes of it is still to be said") (nothing))
+                    (wrong c s "`{}` cannot be in a pipeline" (k/kind-name (kind c s)))))
+                (set! (field (.out c) types) s result)
+                0)))
+        (when (and last (= (.tag result) ty/NOTHING))
+          (let [q (kind c s)] (when (or (= q k/FROM) (or (= q k/RANGE) (or (= q k/WHERE) (= q k/LET)))) (gap! c i "what comes of these is still to be said: a count, a sum, something for each") 0)))))
+    result))
+
+(defn best! [(c (ptr C)) (i i64) (s i64) (rows bool)] (-> Type)
+  (let [t (expr! c (kid c s 0) (unknown))]
+    (cond (not rows) (wrong! c s "there are no rows here to choose from")
+          (and (ty/known? t) (not (ty/number? t))) (wrong c (kid c s 0) "rows are compared by a number, and this is {}" (called c t))
+          :else (ty/row-type (.part (tree/node (.t c) (kid c (last-from c i) 0)))))))
+
+;;; The last step of a pipeline that takes rows from a collection.
+(defn last-from [(c (ptr C)) (i i64)] (-> i64)
+  (let [(mut r) tree/NONE] (for [j (range 0 (kids-of c i))] (when (= (kind c (kid c i j)) k/FROM) (set! r (kid c i j)))) r))
+
+;;; Where rows are is known when a program is compiled: it is one collection, by its name.
+(defn one-collection! [(c (ptr C)) (i i64)] (-> void)
+  (when (and (!= (kind c i) k/REF) (!= (kind c i) k/HOLE)) (wrong c i "a collection goes here, by its name") 0) (do))
+
+(defn add-row! [(c (ptr C)) (i i64)] (-> Type)
+  (let [t (expr! c (kid c i 0) (unknown))]
+    (one-collection! c (kid c i 0))
+    (if (= (.tag t) ty/TABLE)
+        (do (expr! c (kid c i 1) (row-value c t)) (touched! c (.of t)) (ty/row-type (.of t)))
+        (do (expr! c (kid c i 1) (unknown)) (if (ty/known? t) (wrong c (kid c i 0) "a row is added to a collection, and this is {}" (called c t)) t)))))
+
+;;; The collection that the row a binder names is in; 0 if it names none.
+(defn row-binder [(c (ptr C)) (i i64)] (-> u64)
+  (let [n (tree/node (.t c) i)]
+    (if (or (!= (.kind n) k/REF) (or (!= (.part n) 0) (< (.member n) 0))) 0
+        (let [b (tree/find-uid (.t c) (.member n))]
+          (cond (= b tree/NONE) 0
+                (= (kind c b) k/FROM) (.part (tree/node (.t c) (kid c b 0)))
+                (= (kind c b) k/WITH) (.of (type-of c (kid c b 0)))
+                :else 0)))))
+
+(defn row-of! [(c (ptr C)) (i i64)] (-> Type)
+  (expr! c (kid c i 0) (unknown))
+  (let [r (row-binder c (kid c i 0))]
+    (if (= r 0) (wrong! c i "only what names a row, in a pipeline or a `with`, has a reference") (ty/row-type r))))
+
+(defn removed! [(c (ptr C)) (i i64)] (-> void)
+  (let [t (expr! c (kid c i 0) (unknown)) r (row-binder c (kid c i 0))]
+    (cond (!= r 0) (touched! c r)
+          (= (.tag t) ty/ROW) (touched! c (.of t))
+          (ty/known? t) (do (wrong! c (kid c i 0) "only a row can be removed") (do))
+          :else (do))))
+
+(defn cleared! [(c (ptr C)) (i i64)] (-> void)
+  (let [t (expr! c (kid c i 0) (unknown))]
+    (if (= (.tag t) ty/REGION) (touched! c (.of t))
+        (when (ty/known? t) (wrong! c (kid c i 0) "a region is cleared, and this is none") 0)))
+  (do))
+
+(defn with! [(c (ptr C)) (i i64) (want Type)] (-> Type)
+  (let [t (expr! c (kid c i 0) (unknown))]
+    (when (and (ty/known? t) (!= (.tag t) ty/ROW)) (wrong c (kid c i 0) "this is {}, and a reference to a row is wanted" (called c t)) 0)
+    (let [a (expr! c (kid c i 1) (if (= (kids-of c i) 2) (nothing) want))]
+      (if (= (kids-of c i) 2)
+          (do (when (and (ty/known? want) (!= (.tag want) ty/NOTHING)) (wrong! c i "the row may be gone: say what there is then") 0)
+              (nothing))
+          (do (expr! c (kid c i 2) (if (ty/known? want) want a)) (if (= (.tag want) ty/NOTHING) want a))))))
+
+;;; ---- being told something ------------------------------------------------------------------
+
+;;; What a shape has a field of that is one of several things because of its kind, as the state
+;;; of a machine is. None if it has none.
+(defn held-state [(r (ptr ty/Reads)) (t Type)] (-> (ptr base/Part))
+  (let [at (if (= (.tag t) ty/PART) (ty/fields-of r t) tree/NONE) (mut found) (base/no-part)]
+    (when (!= at tree/NONE)
+      (let [tr (.tree (base/find-id (.b r) (.of t)))]
+        (for [f (range 0 (tree/kid-count tr at))]
+          (let [ft (ty/type-at tr (tree/kid tr (tree/kid tr at f) 0) r)]
+            (when (= (.tag ft) ty/PART)
+              (let [p (base/find-id (.b r) (.of ft))] (when (and (!= (.made-by p) 0) (= (base/root-kind p) k/CHOICE)) (set! found p))))))))
+    found))
+
+;;; Something is told something, or does what it does each time: a function that its type means,
+;;; whose first input it is. None if its type means no such thing.
+(defn told! [(c (ptr C)) (i i64) (name String)] (-> (ptr base/Part))
+  (let [t (expr! c (kid c i 0) (unknown)) n (tree/live (.t c) i) step (= (.kind n) k/STEP)
+        p (ty/told (reads-of c) t name (if step -1 (.member n)))]
+    (when (base/there? p)
+      (unless step
+        (set! (.part n) (.made-by p))
+        (match (parse-int (.role p)) (Some [m] (set! (.member n) m)) (None [] (do))))
+      (ty/note! (reads-of c) (.id p) ty/SIGN)
+      (arguments! c i 0 (.tree p) (tree/kid (.tree p) (base/root p) 0) p))
+    p))
+
+(defn step! [(c (ptr C)) (i i64)] (-> Type)
+  (let [p (told! c i "step")]
+    (if (base/there? p) (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 1) (reads-of c))
+        (untold! c i "does nothing by itself"))))
+
+(defn tell! [(c (ptr C)) (i i64)] (-> Type)
+  (let [p (told! c i (.name (tree/node (.t c) i)))]
+    (if (base/there? p) (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 1) (reads-of c))
+        (untold! c i (format (malloc-allocator) "cannot be told `{}`" (.name (tree/node (.t c) i)))))))
+;;; What is told, or is to do something, is of a type that knows nothing of it.
+(defn untold! [(c (ptr C)) (i i64) (says String)] (-> Type)
+  (for [j (range 1 (kids-of c i))] (expr! c (kid c i j) (unknown)))
+  (let [t (type-of c (kid c i 0))] (if (ty/known? t) (wrong c i "{} {}" (called c t) says) (unknown))))
+
+(defn in! [(c (ptr C)) (i i64)] (-> Type)
+  (let [t (expr! c (kid c i 0) (unknown)) n (tree/live (.t c) i)
+        held (held-state (reads-of c) t)
+        m (if (base/there? held) held (if (= (.tag t) ty/PART) (base/find-id (.b c) (.of t)) (base/no-part)))]
+    (if (or (not (base/there? m)) (= (base/root-kind m) k/SHAPE)) (if (ty/known? t) (wrong c i "{} is not one of several" (called c t)) (ty/simple ty/YES-NO))
+        (let [v (variant-of c n m)]
+          (ty/note! (reads-of c) (.id m) ty/FORM)
+          (if (or (< v 0) (< (ty/variant-index (.tree m) v) 0)) (wrong c i "{} is never `{}`" (.name m) (.name n))
+              (do (set! (.part n) (.id m)) (set! (.member n) v) (ty/simple ty/YES-NO)))))))
+
+;;; Where the leaves of a field of type `of` are among those of the shape that has it.
+(defn leaves-of-type! [(r (ptr ty/Reads)) (owner Type) (of u64) (out (ptr (ArrayList i64)))] (-> void)
+  (let [at (ty/fields-of r owner)]
+    (when (!= at tree/NONE)
+      (let [tr (.tree (base/find-id (.b r) (.of owner)))]
+        (for [f (range 0 (tree/kid-count tr at))]
+          (let [ft (ty/type-at tr (tree/kid tr (tree/kid tr at f) 0) r)]
+            (when (and (= (.tag ft) ty/PART) (= (.of ft) of))
+              (ty/field-leaves! r owner (.uid (tree/node tr (tree/kid tr at f))) out) 0))))))
+  (do))
+
+;;; ---- parts --------------------------------------------------------------------------------
+
+(defn params! [(c (ptr C)) (i i64)] (-> void)
+  (let [(mut changed) 0]
+    (for [j (range 0 (kids-of c i))]
+      (let [p (kid c i j) t (type-here! c (kid c p 0))]
+        (set! (field (.out c) types) (kid c p 0) t)
+        (when (= (.tag t) ty/NOTHING) (wrong! c p "an input cannot be nothing") 0)
+        (when (= (kind c p) k/CHANGE) (set! changed (+ changed 1))
+              (when (> changed MOST-CHANGED) (wrong c p "a function changes at most {} of its inputs" MOST-CHANGED) 0))
+        (twice! c i j))))
+  (do))
+
+(defn twice! [(c (ptr C)) (i i64) (j i64)] (-> void)
+  (for [e (range 0 j)]
+    (when (= (.name (tree/node (.t c) (kid c i e))) (.name (tree/node (.t c) (kid c i j))))
+      (wrong c (kid c i j) "there are two called `{}`" (.name (tree/node (.t c) (kid c i j)))) 0))
+  (do))
+
+(defn fields! [(c (ptr C)) (i i64) (defaults bool)] (-> void)
+  (for [j (range 0 (kids-of c i))]
+    (let [f (kid c i j) t (type-here! c (kid c f 0))]
+      (one-field! c f t)
+      (twice! c i j)))
+  (do))
+(defn one-field! [(c (ptr C)) (f i64) (t Type)] (-> void)
+  (set! (field (.out c) types) (kid c f 0) t)
+  (when (= (.tag t) ty/NOTHING) (wrong! c f "a field cannot be nothing") 0)
+  (when (and (= (.tag t) ty/PART) (or (= (.of t) (.id (.p c))) (ty/endless? (reads-of c) (.id (.p c)) (.of t) 0)))
+    (wrong c f "{} would be inside itself: a reference to a row can be" (.name (.p c))) 0)
+  (when (> (kids-of c f) 1) (expr! c (kid c f 1) t) 0))
+
+;;; A choice: first the fields that all its variants have, and then those.
+(defn choice! [(c (ptr C)) (root i64)] (-> void)
+  (let [shared (ty/shared-count (.t c))]
+    (for [v (range 0 (kids-of c root))]
+      (let [x (kid c root v)]
+        (cond
+          (!= (kind c x) k/FIELD) (fields! c x true)
+          (>= v shared) (do (wrong! c x "a field that all of them have comes before the first of them") (do))
+          :else (do (one-field! c x (type-here! c (kid c x 0)))
+                    (when (= (kids-of c x) 1) (gap! c x "all of them have this, so it has to say what it begins as")))))
+      (twice! c root v)))
+  (do))
+
+;;; The field of something that is of a type.
+(defn held! [(c (ptr C)) (i i64)] (-> Type)
+  (let [t (expr! c (kid c i 0) (unknown)) q (target! c i) p (meant! c q "type") (mut l) (ArrayList::new [i64] (malloc-allocator))]
+    (let [r (cond (not (base/there? p)) (wrong c i "nothing is called `{}`" (.name (tree/node (.t c) i)))
+                  (not (ty/known? t)) (unknown)
+                  (ty/held-leaves! (reads-of c) t (.id p) (mut l)) (ty/part-type (.id p))
+                  :else (wrong c i "{} does not have one field that is a {}" (called c t) (.name q)))]
+      (free! (mut l))
+      r)))
+
+;;; The region a cell or a collection says it is in, and whether what it holds may refer to
+;;; what it refers to: only to rows that live at least as long.
+(defn in-region! [(c (ptr C)) (root i64) (t Type)] (-> void)
+  (let [r (kid c root 1) rt (expr! c r (unknown))]
+    (if (!= (.tag rt) ty/REGION) (when (ty/known? rt) (wrong! c r "the region it is in should be here") 0)
+        (when (ty/known? t) (shorter! c (kid c root 0) t (.of rt) 0))))
+  (do))
+
+(defn shorter! [(c (ptr C)) (at i64) (t Type) (region u64) (deep i64)] (-> void)
+  (cond
+    (= (.tag t) ty/ROW)
+      (let [other (region-of (.b c) (.of t))]
+        (ty/note! (reads-of c) (.of t) ty/FORM)
+        (unless (outlives? (reads-of c) other region)
+          (wrong c at "{} lives in {}, which can be freed while this still refers to it" (base/name-of (.b c) (.of t)) (base/name-of (.b c) other)) 0))
+    (and (= (.tag t) ty/PART) (< deep 24))
+      (let [tr (.tree (base/find-id (.b c) (.of t)))]
+        (ty/note! (reads-of c) (.of t) ty/FORM)
+        (for [i (range 0 (tree/size tr))]
+          (when (= (tree/kind-of tr i) k/FIELD) (shorter! c at (ty/type-at tr (tree/kid tr i 0) (reads-of c)) region (+ deep 1)))))
+    :else (do))
+  (do))
+
+(defn region-of [(b (ptr base/Base)) (id u64)] (-> u64)
+  (let [p (base/find-id b id)] (.part (tree/node (.tree p) (tree/kid (.tree p) (base/root p) 1)))))
+
+;;; Whether region `a` is `b`, or one that `b` is inside.
+(defn outlives? [(r (ptr ty/Reads)) (a u64) (b u64)] (-> bool)
+  (let [(mut at) b (mut deep) 0]
+    (block :found
+      (while (and (!= at 0) (< deep 64))
+        (when (= at a) (return-from :found true))
+        (ty/note! r at ty/FORM)
+        (set! at (parent-region (.b r) at))
+        (set! deep (+ deep 1)))
+      false)))
+(defn parent-region [(b (ptr base/Base)) (id u64)] (-> u64)
+  (let [p (base/find-id b id)]
+    (if (or (not (base/there? p)) (or (!= (base/root-kind p) k/REGION) (= (tree/kid-count (.tree p) (base/root p)) 0))) 0
+        (.part (tree/node (.tree p) (tree/kid (.tree p) (base/root p) 0))))))
+
+;;; Checks a whole part into `out`.
+;;; What the kind of a part has to say of it.
+(defn of-kind! [(c (ptr C)) (root i64)] (-> void)
+  (let [d (base/find-id (.b c) (k/owner-of (kind c root))) (mut l) (ArrayList::new [means/Said] (malloc-allocator)) (mut none) (ArrayList::new [means/Said] (malloc-allocator))]
+    (ty/note! (reads-of c) (k/owner-of (kind c root)) ty/BODY)
+    (if (or (not (base/there? d)) (.gone d)) (do (wrong! c root "its kind is not there any more") (do))
+        (do (means/faults! d (.p c) (mut l) (mut none))
+            (found! c) (not-made! c d (slice none))
+            (for [x l] (if (.gap x) (gap! c (.at x) (.says x)) (do (wrong! c (.at x) (.says x)) (do))))))
+    (free! (mut l)) (free! (mut none))))
+;;; What was found when the part, or the forms it holds, were made something of.
+(defn found! [(c (ptr C))] (-> void)
+  (for [f (.faults (.p c))]
+    (let [at (tree/find-uid (.t c) (.uid f)) i (if (= at tree/NONE) (base/root (.p c)) at)] (if (.gap f) (gap! c i (.says f)) (do (wrong! c i (.says f)) (do))))))
+;;; What the kind asks for that is not in this part.
+(defn not-made! [(c (ptr C)) (d (ptr base/Part)) (l (slice means/Said))] (-> void)
+  (for [x l] (wrong c (base/root (.p c)) "the checks of `{}` cannot be made of this: {}" (.name d) (.says x)))
+  (do))
+
+(defn check-part! [(b (ptr base/Base)) (p (ptr base/Part)) (out (ptr Check))] (-> void)
+  (base/link! b p)
+  (let [(mut whole) (C :p p :t (.tree p) :out out :b b)
+        c (cast (ptr C) (mut whole))
+        root (base/root p)]
+    (case (kind c root)
+      k/FUNCTION
+        (let [t (type-here! c (kid c root 1))]
+          (params! c (kid c root 0))
+          (set! (field out types) (kid c root 1) t)
+          (expr! c (kid c root 2) t)
+          (do))
+      k/SHAPE (fields! c root true)
+      k/CHOICE (choice! c root)
+      k/REGION (when (> (kids-of c root) 0)
+                 (let [t (expr! c (kid c root 0) (unknown))]
+                   (when (and (ty/known? t) (!= (.tag t) ty/REGION)) (wrong! c (kid c root 0) "a region is inside another region") 0)
+                   (when (and (= (.tag t) ty/REGION) (outlives? (reads-of c) (.id p) (.of t))) (wrong! c (kid c root 0) "a region cannot be inside itself") 0)))
+      k/CELL (let [t (type-here! c (kid c root 0))]
+               (in-region! c root t)
+               (expr! c (kid c root 2) t)
+               (do))
+      k/COLLECTION
+        (let [t (type-here! c (kid c root 0)) stored (.name (tree/node (.t c) (kid c root 2)))]
+          (in-region! c root t)
+          (unless (or (= stored "rows") (= stored "columns")) (wrong c (kid c root 2) "a collection is stored as `rows` or `columns`, not `{}`" stored) 0)
+          (for [j (range 0 (kids-of c (kid c root 3)))] (expr! c (kid c (kid c root 3) j) t))
+          (do))
+      k/TEST (let [t (expr! c (kid c root 0) (unknown))]
+               (when (and (ty/known? t) (and (!= (.tag t) ty/NOTHING) (!= (.tag t) ty/YES-NO)))
+                 (wrong c (kid c root 0) "a test expects something, or comes to yes or no; this is {}" (called c t)) 0)
+               (do))
+      k/KIND (let [(mut l) (ArrayList::new [means/Said] (malloc-allocator))]
+               (found! c)
+               (means/unfinished! p (mut l))
+               (for [x l] (if (.gap x) (gap! c (.at x) (.says x)) (do (wrong! c (.at x) (.says x)) (do))))
+               (free! (mut l)))
+      ; what it means is what is checked
+      (if (k/built-in? (kind c root)) (do (wrong c root "a `{}` is no part" (k/kind-name (kind c root))) (do)) (of-kind! c root))))
+  (set! (.busy out) false))

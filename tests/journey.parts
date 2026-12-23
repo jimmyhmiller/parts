@@ -1,0 +1,18 @@
+; Plays Nightwatch from start to finish, by going from place to place and waiting for guards to
+; pass. It is read after the game: cat examples/nightwatch.parts tests/journey.parts
+(part leg (function (params (param n whole)) point (table (when n) (case (cells 0) (at 60.0 320.0)) (case (cells 1) (at 190.0 310.0)) (case (cells 2) (at 200.0 250.0)) (case (cells 3) (at 160.0 110.0)) (case (cells 4) (at 200.0 125.0)) (case (cells 5) (at 310.0 125.0)) (case (cells 6) (at 330.0 225.0)) (case (cells 7) (at 418.0 232.0)) (case (cells 8) (at 420.0 130.0)) (case (cells 9) (at 418.0 232.0)) (case (cells 10) (at 555.0 232.0)) (case (cells 11) (at 560.0 60.0)) (case (cells 12) (at 560.0 330.0)) (case (cells 13) (at 440.0 330.0)) (case (cells 14) (at 600.0 360.0)) (case (cells any) (at 600.0 360.0)))))
+(part steer (function (params (param to point)) nothing (do
+  (let d (- to (. player at)))
+  (set (. held left) (< (. d x) -2.0)) (set (. held right) (> (. d x) 2.0))
+  (set (. held up) (< (. d y) -2.0)) (set (. held down) (> (. d y) 2.0)))))
+(part still (function (params) nothing (do (set (. held left) no) (set (. held right) no) (set (. held up) no) (set (. held down) no))))
+(part journey (function (params (param waits whole) (param sneaks whole)) whole (do
+  (var n 0) (var i 0) (var rest 0)
+  (while (and (< i 9000) (= going (Going.playing))) (do
+    (set i (+ i 1)) (set passed 0.0166666667) (set now (+ now 0.0166666667))
+    (set (. held slow) (= (bit-and (shift-right sneaks n) 1) 1))
+    (if (> rest 0) (do (set rest (- rest 1)) (still))
+      (if (< (distance (leg n) (. player at)) 4.0) (do (set rest (* 110 (bit-and (shift-right waits (* 3 n)) 7))) (set n (+ n 1)) (still)) (steer (leg n))))
+    (play)))
+  (if (= going (Going.away)) 100 n))))
+(part the-whole-game (test (expect (journey 28570122869889 14792) 100)))

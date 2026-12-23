@@ -1,0 +1,83 @@
+;;; The operators, said once: how each is written and shown, what it takes, what it gives, and
+;;; which operation of CIR it is, for whole numbers and for others.
+;;;
+;;; What it takes, a letter each:
+;;;   a  anything that can be added up: a number of any sort, or a shape made only of numbers
+;;;   m  as `a`, or a plain number beside a shape (which is then used for each field)
+;;;   s  a number of any sort    c  anything that can be compared    x  anything at all
+;;;   b  yes or no    n  a number    w  a whole number    v  a shape made only of numbers
+;;; What it gives: `=` what it took, or one of b n w, or f: a number, precise only where that is wanted.
+(module parts.ops)
+(import "native.cir-ops" :as cop)
+(import "native.cir" :as cir)
+(import "coil.primitive" :as primitive)
+
+;;; How an operator becomes CIR.
+(defsum How
+  (Two [(whole i64) (float i64)])          ; one operation of two operands
+  (One [(whole i64) (float i64)])          ; of one
+  (Compare [(whole i64) (float i64)])      ; a comparison, by its predicates
+  (Libm [(which i64)])                     ; a function of the C library
+  (Special))                               ; parts.emit knows it
+
+(defstruct Op [(name String) (shown String) (takes String) (gives u8) (binds i64) (how How)])
+
+(defn ops [(table Code) & (rows Code)] (-> Code)
+  (let [(mut consts) (primitive/code-list-new)
+        (mut entries) (primitive/code-list-new)
+        (mut n) 0]
+    (for [row rows]
+      (let [name (get row 0) written (get row 1) shown (get row 2) takes (get row 3) gives (get row 4) binds (get row 5) how (get row 6) at n]
+        (push! (mut consts) `(const ~name ~at))
+        (push! (mut entries) `(Op :name ~written :shown ~shown :takes ~takes :gives ~gives :binds ~binds :how ~how)))
+      (set! n (+ n 1)))
+    `(do ~@consts (def ~table [~@entries]))))
+
+(ops OPS
+  ;        written  shown takes gives binds
+  (ADD     "+"      "+"   "aa"  #\=   5  (Two cop/OP-ADD cop/OP-FADD))
+  (SUBTRACT "-"     "−"   "aa"  #\=   5  (Two cop/OP-SUB cop/OP-FSUB))
+  (TIMES   "*"      "·"   "mm"  #\=   6  (Two cop/OP-MUL cop/OP-FMUL))
+  (DIVIDE  "/"      "/"   "mm"  #\=   6  (Special))
+  (REST    "mod"    "mod" "ss"  #\=   6  (Special))
+  (NEGATE  "neg"    "−"   "a"   #\=   7  (One cop/OP-NEG cop/OP-FNEG))
+  (LESS    "<"      "<"   "ss"  #\b   4  (Compare cir/P-SLT cir/F-OLT))
+  (AT-MOST "<="     "≤"   "ss"  #\b   4  (Compare cir/P-SLE cir/F-OLE))
+  (MORE    ">"      ">"   "ss"  #\b   4  (Compare cir/P-SGT cir/F-OGT))
+  (AT-LEAST ">="    "≥"   "ss"  #\b   4  (Compare cir/P-SGE cir/F-OGE))
+  (EQUAL   "="      "="   "cc"  #\b   4  (Compare cir/P-EQ cir/F-OEQ))
+  (DIFFERS "!="     "≠"   "cc"  #\b   4  (Compare cir/P-NE cir/F-UNE))
+  (AND     "and"    "and" "bb"  #\b   3  (Special))
+  (OR      "or"     "or"  "bb"  #\b   2  (Special))
+  (NOT     "not"    "not" "b"   #\b   7  (Special))
+  (SMALLER "min"    "min" "ss"  #\=   0  (Special))
+  (LARGER  "max"    "max" "ss"  #\=   0  (Special))
+  (ABS     "abs"    "abs" "s"   #\=   0  (Special))
+  (ROOT    "sqrt"   "√"   "n"   #\n   0  (One -1 cop/OP-FSQRT))
+  (FLOOR   "floor"  "floor" "n" #\n   0  (Special))
+  (ROUND   "round"  "round" "n" #\n   0  (Special))
+  (SINE    "sin"    "sin" "n"   #\n   0  (Libm 0))
+  (COSINE  "cos"    "cos" "n"   #\n   0  (Libm 1))
+  (ARCTAN  "atan2"  "atan2" "nn" #\n  0  (Libm 2))
+  (POWER   "pow"    "pow" "nn"  #\n   0  (Libm 3))
+  (LENGTH  "length" "length" "v" #\n  0  (Special))
+  (DOT     "dot"    "dot" "vv"  #\n   0  (Special))
+  (TO-WHOLE "whole" "whole" "n" #\w   0  (Special))
+  (TO-NUMBER "number-of" "number of" "s" #\f 0 (Special))
+  (BIT-AND "bit-and" "bit-and" "ww" #\w 0 (Two cop/OP-AND -1))
+  (BIT-OR  "bit-or" "bit-or" "ww" #\w 0  (Two cop/OP-OR -1))
+  (BIT-XOR "bit-xor" "bit-xor" "ww" #\w 0 (Two cop/OP-XOR -1))
+  (LEFT    "shift-left" "shift-left" "ww" #\w 0 (Two cop/OP-SHL -1))
+  (RIGHT   "shift-right" "shift-right" "ww" #\w 0 (Two cop/OP-LSHR -1)))
+
+(defn op [(i i64)] (-> Op) (get OPS i))
+(defn op-count [] (-> i64) (len OPS))
+(defn op-named [(name String)] (-> i64)
+  (block :found
+    (for [i (range 0 (len OPS))] (when (= (.name (get OPS i)) name) (return-from :found i)))
+    -1))
+;;; Whether it is written between what it takes.
+(defn infix? [(i i64)] (-> bool) (and (> (.binds (get OPS i)) 0) (= (len (.takes (get OPS i))) 2)))
+
+;;; Whether more than two can be written behind one.
+(defn chains? [(op i64)] (-> bool) (or (= op ADD) (= op TIMES) (= op AND) (= op OR)))

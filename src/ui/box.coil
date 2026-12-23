@@ -1,0 +1,230 @@
+;;; Boxes: what is on a card, laid out.
+;;;
+;;; A box is text, or holds others: beside each other on one line of writing (ROW), below each
+;;; other (COLUMN), in rows whose cells are aligned (GRID, of ROWs), one over another with a bar
+;;; between (FRACTION), or under a root. They are made in the order in which they are read,
+;;; with `open!` and `close!`, measured from within, and placed from without.
+(module ui.box)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "vl.platform.objc" :use [class sel msg])
+(import "vl.platform.display" :as d :use [Color Scene])
+(import "vl.platform.text" :as text)
+(import "vl.platform.path" :as path)
+
+(const TEXT 0) (const ROW 1) (const COLUMN 2) (const GRID 3) (const FRACTION 4) (const ROOT 5) (const SPACE 6)
+
+(const SANS 0) (const BOLD 1) (const SERIF 2) (const ITALIC 3) (const MONO 4) (const MEDIUM 5)
+
+(defstruct Box
+  [(kind i64) (parent i64) (first i64) (last i64) (next i64)
+   (left f32) (top f32) (right f32) (bottom f32) (gap f32)      ; room around what is in it, and between
+   (min-w f32) (stretch bool) (apart bool)                      ; children as wide as it is; the last child of a row at its end
+   (fill Color) (border Color) (border-width f32) (radius f32) (shadow f32) (line Color)   ; `line`: a line above it
+   (face i64) (size f32) (color Color) (text String)
+   (uid i64) (atom bool)                                         ; what in a tree it shows, or -1
+   (act i64) (arg i64)                                           ; what a click on it does (ui.app), 0 for nothing
+   (x f32) (y f32) (w f32) (h f32) (base f32)])                  ; from the corner of the whole; `base`: from its top to the line of writing
+
+(defstruct Line [(shaped text/ShapedLine)])
+;;; Text that was shaped, by what it says, its face and its size.
+(defstruct Texts [(atlas text/TextAtlas) (index (HashMap u64 i64)) (lines (ArrayList Line)) (sharp f32)])
+
+;;; `kept`: the text that is theirs, and goes when they do. `caret`: the box of the cursor, or -1.
+(defstruct Boxes [(all (ArrayList Box)) (at i64) (t (ptr Texts)) (kept (ArrayList String)) (caret i64)])
+
+(defn clear [] (-> Color) (d/rgba 0.0 0.0 0.0 0.0))
+(defn color [(hex i64)] (-> Color)
+  (d/rgb (/ (cast f32 (& (>> hex 16) 255)) 255.0) (/ (cast f32 (& (>> hex 8) 255)) 255.0) (/ (cast f32 (& hex 255)) 255.0)))
+(defn faint [(c Color) (a f32)] (-> Color) (d/rgba (.r c) (.g c) (.b c) a))
+
+(defn texts [(device (ptr i8)) (scale f32)] (-> (ptr Texts))
+  (alloc/box! (malloc-allocator) Texts
+    (Texts :atlas (text/text-atlas-new device 2048 2048 12 scale) :index (HashMap::new [u64 i64] (malloc-allocator)) :lines (ArrayList::new [Line] (malloc-allocator)) :sharp 1.0)))
+
+;;; ---- fonts ------------------------------------------------------------------------------------------
+
+(defn string-of [(s (ptr i8))] (-> (ptr i8)) (msg (ptr i8) (class c"NSString") (sel c"stringWithUTF8String:") [(ptr i8)] s))
+(defn font [(face i64) (size f64)] (-> (ptr i8))
+  (if (= face MONO) (msg (ptr i8) (class c"NSFont") (sel c"monospacedSystemFontOfSize:weight:") [f64 f64] size 0.0)
+      (let [plain (msg (ptr i8) (class c"NSFont") (sel c"systemFontOfSize:weight:") [f64 f64] size (cond (= face BOLD) 0.4 (= face MEDIUM) 0.23 :else 0.0))]
+        (if (and (!= face SERIF) (!= face ITALIC)) plain
+            (let [d0 (msg (ptr i8) plain (sel c"fontDescriptor") [])
+                  d1 (msg (ptr i8) d0 (sel c"fontDescriptorWithDesign:") [(ptr i8)] (string-of c"NSCTFontUIFontDesignSerif"))
+                  d2 (if (= face ITALIC) (msg (ptr i8) d1 (sel c"fontDescriptorWithSymbolicTraits:") [u32] (: 1 u32)) d1)]
+              (msg (ptr i8) (class c"NSFont") (sel c"fontWithDescriptor:size:") [(ptr i8) f64] d2 size))))))
+
+;;; Numbers that change all the time would otherwise be kept for ever.
+(const MOST-LINES 20000)
+(defn forget-lines! [(t (ptr Texts))] (-> void)
+  (for [i (range 0 (len (.lines t)))] (text/shaped-line-free! (mut (.shaped (elem (field t lines) i)))))
+  (clear! (field t lines)) (clear! (field t index)))
+(defn shaped [(t (ptr Texts)) (s String) (face i64) (size f32)] (-> (ptr text/ShapedLine))
+  (let [(mut h) (: 1469598103934665603 u64) (mut a) (malloc-allocator)]
+    (for [b (bytes s)] (set! h (primitive/imul (^ h (cast u64 b)) (: 1099511628211 u64))))
+    (set! h (primitive/imul (^ h (cast u64 (+ (* face 100000) (cast i64 (* size 100.0))))) (: 1099511628211 u64)))
+    (match (get (.index t) h)
+      (Some [i] (field (elem (field t lines) i) shaped))
+      (None []
+        (when (> (len (.lines t)) MOST-LINES) (forget-lines! t))
+        (let [cs (str/to-cstr a s) l (text/text-shape-line-font! (mut (.atlas t)) cs (font face (* (cast f64 size) (cast f64 (.scale (.atlas t))))))]
+          (str/free-cstr a cs)
+          (set! (field t index) h (len (.lines t)))
+          (push! (field t lines) (Line :shaped l))
+          (field (elem (field t lines) (- (len (.lines t)) 1)) shaped))))))
+
+;;; ---- making boxes --------------------------------------------------------------------------------------
+
+(defn boxes [(t (ptr Texts))] (-> Boxes) (Boxes :all (ArrayList::new [Box] (malloc-allocator)) :at -1 :t t :kept (ArrayList::new [String] (malloc-allocator)) :caret -1))
+(defn free-boxes! [(b (ptr Boxes))] (-> void)
+  (for [s (.kept b)] (String::free! (malloc-allocator) s))
+  (free! (field b kept)) (free! (field b all)))
+;;; Text that was made for these boxes, to go when they do.
+(defn own! [(b (ptr Boxes)) (s String)] (-> String) (push! (field b kept) s) s)
+
+(defn add! [(b (ptr Boxes)) (kind i64)] (-> i64)
+  (let [i (len (.all b)) p (.at b) none (clear)]
+    (push! (field b all)
+      (Box :kind kind :parent p :first -1 :last -1 :next -1 :left 0.0 :top 0.0 :right 0.0 :bottom 0.0 :gap 0.0 :min-w 0.0 :stretch false :apart false
+           :fill none :border none :border-width 0.0 :radius 0.0 :shadow 0.0 :line none :face SANS :size 14.0 :color none :text "" :uid -1 :atom false :act 0 :arg 0
+           :x 0.0 :y 0.0 :w 0.0 :h 0.0 :base 0.0))
+    (when (>= p 0)
+      (if (< (.first (box b p)) 0) (set! (.first (box b p)) i) (set! (.next (box b (.last (box b p)))) i))
+      (set! (.last (box b p)) i))
+    i))
+(defn box [(b (ptr Boxes)) (i i64)] (-> (ptr Box)) (elem (field b all) i))
+(defn open! [(b (ptr Boxes)) (kind i64) (gap f32)] (-> i64) (let [i (add! b kind)] (set! (.gap (box b i)) gap) (set! (.at b) i) i))
+(defn close! [(b (ptr Boxes))] (-> void) (set! (.at b) (.parent (box b (.at b)))))
+(defn write! [(b (ptr Boxes)) (s String) (face i64) (size f32) (c Color)] (-> i64)
+  (let [i (add! b TEXT) x (box b i)] (set! (.text x) (if (= (len s) 0) "" (own! b (String::copy (malloc-allocator) (cast (slice u8) s))))) (set! (.face x) face) (set! (.size x) size) (set! (.color x) c) i))
+(defn space! [(b (ptr Boxes)) (w f32) (h f32)] (-> i64) (let [i (add! b SPACE)] (set! (.w (box b i)) w) (set! (.h (box b i)) h) i))
+(defn pad! [(b (ptr Boxes)) (i i64) (x f32) (y f32)] (-> void)
+  (let [q (box b i)] (set! (.left q) x) (set! (.right q) x) (set! (.top q) y) (set! (.bottom q) y)))
+
+;;; ---- measuring and placing --------------------------------------------------------------------------------
+
+(defn larger [(a f32) (b f32)] (-> f32) (if (> a b) a b))
+
+(defn measure! [(b (ptr Boxes)) (i i64)] (-> void)
+  (let [q (box b i) (mut w) (: 0.0 f32) (mut up) (: 0.0 f32) (mut down) (: 0.0 f32) (mut c) (.first q) (mut n) 0]
+    (while (>= c 0) (measure! b c) (set! c (.next (box b c))))
+    (case (.kind q)
+      TEXT (let [l (shaped (.t b) (.text q) (.face q) (.size q))] (set! w (.width l)) (set! up (.ascent l)) (set! down (.descent l)))
+      ROW (do
+            (set! c (.first q))
+            (while (>= c 0)
+              (let [k (box b c)] (set! w (+ w (.w k) (if (> n 0) (.gap q) 0.0))) (set! up (larger up (.base k))) (set! down (larger down (- (.h k) (.base k)))) (set! n (+ n 1)) (set! c (.next k)))))
+      COLUMN (do
+               (set! c (.first q))
+               (while (>= c 0)
+                 (let [k (box b c)]
+                   (set! w (larger w (.w k)))
+                   (if (= n 0) (do (set! up (.base k)) (set! down (- (.h k) (.base k)))) (set! down (+ down (.gap q) (.h k))))
+                   (set! n (+ n 1)) (set! c (.next k)))))
+      GRID (let [(mut wide) (ArrayList::new [f32] (malloc-allocator))]
+             (widths! b i (mut wide))
+             (set! c (.first q))
+             (while (>= c 0)
+               (let [r (box b c) (mut x) (.first r) (mut j) 0 (mut rw) (+ (.left r) (.right r))]
+                 (while (>= x 0) (let [k (box b x)] (set! (.w k) (get wide j)) (set! rw (+ rw (.w k) (if (> j 0) (.gap r) 0.0))) (set! j (+ j 1)) (set! x (.next k))))
+                 (set! (.w r) (larger (.w r) rw))
+                 (set! w (larger w (.w r)))
+                 (if (= n 0) (do (set! up (.base r)) (set! down (- (.h r) (.base r)))) (set! down (+ down (.gap q) (.h r))))
+                 (set! n (+ n 1)) (set! c (.next r))))
+             (free! (mut wide)))
+      FRACTION (let [a (box b (.first q)) z (box b (.last q)) axis (* (.size q) 0.3)]
+                 (set! w (+ 8.0 (larger (.w a) (.w z)))) (set! up (+ (.h a) 3.0 axis)) (set! down (- (+ (.h z) 3.0) axis)))
+      ROOT (let [a (box b (.first q))] (set! w (+ (.w a) 15.0)) (set! up (+ (.base a) 4.0)) (set! down (- (.h a) (.base a))))
+      SPACE (do (set! w (.w q)) (set! up (.h q)))
+      (do))
+    (set! (.w q) (larger (.min-w q) (+ w (.left q) (.right q))))
+    (set! (.base q) (+ up (.top q)))
+    (set! (.h q) (+ up down (.top q) (.bottom q)))))
+
+;;; How wide each column of a grid is.
+(defn widths! [(b (ptr Boxes)) (i i64) (out (ptr (ArrayList f32)))] (-> void)
+  (let [(mut r) (.first (box b i))]
+    (while (>= r 0)
+      (let [(mut c) (.first (box b r)) (mut j) 0]
+        (while (>= c 0)
+          (let [k (box b c)]
+            (if (< j (len out)) (when (> (.w k) (get out j)) (set! out j (.w k))) (push! out (.w k)))
+            (set! j (+ j 1)) (set! c (.next k)))))
+      (set! r (.next (box b r))))))
+
+(defn arrange! [(b (ptr Boxes)) (i i64) (x f32) (y f32)] (-> void)
+  (let [q (box b i) (mut c) (.first q) (mut at) (: 0.0 f32) (mut n) 0]
+    (set! (.x q) x) (set! (.y q) y)
+    (case (.kind q)
+      ROW (do
+            (set! at (+ x (.left q)))
+            (while (>= c 0)
+              (let [k (box b c)]
+                (when (and (.apart q) (and (< (.next k) 0) (> n 0))) (set! at (- (+ x (.w q)) (+ (.right q) (.w k)))))
+                (arrange! b c at (- (+ y (.base q)) (.base k)))
+                (set! at (+ at (.w k) (.gap q))) (set! n (+ n 1)) (set! c (.next k)))))
+      FRACTION (let [a (box b (.first q)) z (box b (.last q)) bar (- (+ y (.base q)) (* (.size q) 0.3))]
+                 (arrange! b (.first q) (+ x (/ (- (.w q) (.w a)) 2.0)) (- bar (+ 3.0 (.h a))))
+                 (arrange! b (.last q) (+ x (/ (- (.w q) (.w z)) 2.0)) (+ bar 3.0)))
+      ROOT (arrange! b (.first q) (+ x 13.0) (- (+ y (.base q)) (.base (box b (.first q)))))
+      (do
+        (set! at (+ y (.top q)))
+        (while (>= c 0)
+          (let [k (box b c)]
+            (when (or (.stretch q) (= (.kind q) GRID)) (set! (.w k) (- (.w q) (+ (.left q) (.right q)))))
+            (arrange! b c (+ x (.left q)) at)
+            (set! at (+ at (.h k) (.gap q))) (set! c (.next k))))))))
+
+(defn lay-out! [(b (ptr Boxes))] (-> void) (when (> (len (.all b)) 0) (measure! b 0) (arrange! b 0 0.0 0.0)))
+(defn width [(b (ptr Boxes))] (-> f32) (if (= (len (.all b)) 0) 0.0 (.w (box b 0))))
+(defn height [(b (ptr Boxes))] (-> f32) (if (= (len (.all b)) 0) 0.0 (.h (box b 0))))
+
+;;; The innermost box at a point that shows something of a tree, or does something; -1 if none.
+(defn hit [(b (ptr Boxes)) (x f32) (y f32) (acts bool)] (-> i64)
+  (let [(mut best) -1 (mut area) (: 1.0e18 f32)]
+    (for [i (range 0 (len (.all b)))]
+      (let [q (box b i)]
+        (when (and (if acts (!= (.act q) 0) (>= (.uid q) 0)) (and (>= x (.x q)) (and (<= x (+ (.x q) (.w q))) (and (>= y (.y q)) (<= y (+ (.y q) (.h q)))))))
+          (let [a (* (.w q) (.h q))] (when (<= a area) (set! best i) (set! area a))))))
+    best))
+
+;;; ---- drawing ------------------------------------------------------------------------------------------------
+
+(defn visible? [(c Color)] (-> bool) (> (.a c) 0.0))
+(defn line! [(s (ptr Scene)) (x f32) (y f32) (w f32) (h f32) (c Color)] (-> void) (d/scene-rect! (mut s) (d/rect x y w h) c (: 0 i32)) (do))
+
+;;; Text at size `size`, its line of writing beginning at x, y.
+(defn paint-text! [(t (ptr Texts)) (s (ptr Scene)) (words String) (face i64) (size f32) (x f32) (y f32) (c Color)] (-> void)
+  (let [q (.sharp t) l (shaped t words face (* size q)) before (d/scene-push-transform! (mut s) (d/affine-multiply (d/affine-translate x y) (d/affine-scale (/ 1.0 q) (/ 1.0 q))))]
+    (text/paint-shaped-line! (mut s) (load l) 0.0 (- (.ascent l)) c (: 0 i32))
+    (d/scene-pop-transform! (mut s) before))
+  (do))
+
+(defn stroke! [(s (ptr Scene)) (p (ptr path/Path)) (width f32) (c Color)] (-> void)
+  (let [(mut t) (path/path-stroke-tessellate (load p) width 4.0)] (d/scene-path-fill! (mut s) t c (: 0 i32)) (path/tessellation-free! (mut t)))
+  (do))
+
+(defn paint! [(b (ptr Boxes)) (s (ptr Scene))] (-> void)
+  (for [i (range 0 (len (.all b)))]
+    (let [q (box b i) r (d/rect (.x q) (.y q) (.w q) (.h q))]
+      (when (> (.shadow q) 0.0) (d/scene-shadow! (mut s) r 0.0 2.0 (.shadow q) 0.0 (.radius q) (d/rgba 0.0 0.0 0.0 0.07) (: 0 i32)))
+      (when (or (visible? (.fill q)) (and (visible? (.border q)) (> (.border-width q) 0.0)))
+        (d/scene-rounded-rect! (mut s) r (.fill q) (.radius q) (.border-width q) (.border q) (: 0 i32)))
+      (when (visible? (.line q)) (line! s (.x q) (.y q) (.w q) 1.0 (.line q)))
+      (case (.kind q)
+        TEXT (when (> (len (.text q)) 0) (paint-text! (.t b) s (.text q) (.face q) (.size q) (+ (.x q) (.left q)) (+ (.y q) (.base q)) (.color q)))
+        FRACTION (line! s (+ (.x q) 1.0) (- (+ (.y q) (.base q)) (* (.size q) 0.3)) (- (.w q) 2.0) 1.2 (.color q))
+        ROOT (let [(mut p) (path/path-new) x (.x q) foot (+ (.y q) (- (.h q) 2.0)) top (+ (.y q) 2.0)]
+               (path/path-move-to! (mut p) (+ x 1.0) (- foot 6.0))
+               (path/path-line-to! (mut p) (+ x 4.0) (- foot 7.5))
+               (path/path-line-to! (mut p) (+ x 7.5) foot)
+               (path/path-line-to! (mut p) (+ x 11.5) top)
+               (path/path-line-to! (mut p) (+ x (.w q)) top)
+               (stroke! s (mut p) 1.2 (.color q))
+               (path/path-free! (mut p))
+               (do))
+        (do))))
+  (do))

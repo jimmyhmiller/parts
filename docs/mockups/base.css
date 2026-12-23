@@ -1,0 +1,14 @@
+*{box-sizing:border-box;margin:0;padding:0}
+body{width:1720px;height:1080px;background:#f3f1ec;font:14px/1.4 "SF Pro Text",-apple-system,Helvetica,sans-serif;color:#23262b;position:relative;overflow:hidden;
+background-image:radial-gradient(#d9d5cb 1px,transparent 1px);background-size:24px 24px}
+.abs{position:absolute}.top{left:0;top:0;width:100%;height:48px;background:#fbfaf7;border-bottom:1px solid #d8d3c7;display:flex;align-items:center;padding:0 18px;gap:22px}
+.top b{font-size:15px}.dim{color:#7a7c80}.ok{color:#2c7a4b}.card{position:absolute;background:#fff;border:1px solid #cfcabd;border-radius:7px;box-shadow:0 2px 7px #0000000f}
+.card>h3{font-size:14px;font-weight:600;padding:9px 13px;border-bottom:1px solid #e7e3d9;display:flex;gap:9px;align-items:baseline}
+.card>h3 .k{font-weight:400;color:#7a7c80;font-size:12.5px}.card>h3 .r{margin-left:auto;font-weight:400;font-size:12.5px;color:#7a7c80}
+.pad{padding:12px 14px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:5px 12px;text-align:left;border-bottom:1px solid #eeebe3;font-size:13.5px;white-space:nowrap}th{font-weight:500;color:#7a7c80;font-size:12.5px}
+.t{color:#2f5f9e}.live{color:#a2540a;font-variant-numeric:tabular-nums}.m{font-family:"New York","STIX Two Text",Georgia,serif;font-size:18px}
+.m i{font-style:italic}.region{position:absolute;border:1.5px solid #8d99a8;border-radius:12px;background:#8d99a80d}.region>span{position:absolute;top:-11px;left:18px;background:#f3f1ec;padding:0 8px;font-size:13px;color:#56616e;font-weight:500}
+svg{position:absolute;left:0;top:0;pointer-events:none}.st{position:absolute;border:1.5px solid #59616b;border-radius:18px;background:#fff;padding:9px 16px;min-width:150px}
+.st b{display:block;font-size:14.5px}.st small{color:#7a7c80;font-size:12.5px}.on{background:#fff3df;border-color:#c46a10}
+.step{border:1px solid #dcd7cb;border-radius:5px;padding:8px 11px;margin-bottom:8px}.hole{background:#fbe3df;border:1.5px dashed #bb4a37;border-radius:4px;padding:1px 9px;color:#9b3524}
