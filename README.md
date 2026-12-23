@@ -30,6 +30,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | One row | end a pipeline with `first`, `least b.n` or `greatest b.n`: a reference, to no row if there is none. `with b = that then …` gives the row, and `with b then …` does if `b` is the reference already |
 | Rows | `at=at(100,100),size=9` in the first row makes the fields; each row after it has the same cells. `,` or Tab after the last cell adds a field |
 | How rows are kept | press `rows` or `columns`, `all` or `the last`, or type `last 90` after one of the first two (`examples/trail.parts`) |
+| Which rows are near | `found near at` on a collection's card, `at` being its field that is a point |
 | A machine | after a state's name, `after 2 Green`, `on hit Red` (or `on hit go Red`, as it reads) or `during …`, on the same line or the next. A state that a move goes to, or `state Red`, on the next line is another state |
 | A pipeline | `from c in coins`, Enter, `average(c.worth)`. `gather spread` in the search makes another thing for one to end in |
 | The picture | click it to play; Escape gives the keys back |
@@ -55,6 +56,23 @@ a variable again and again is no worse than once: `all += name + "\n"` a thousan
 A cell that began as a file keeps what it has while the program runs, as with every edit; a function that reads
 the file itself has the new text from the next frame on. `tests/shopping.parts` is a small program with all of this.
 
+## Rows found by where they are
+
+`found near at` on a collection's card, after how it is stored, names the field that says where a row is, a point.
+From then on
+
+    from b in balls
+    where distance(a.at, b.at) < 10
+
+looks only at the balls around `a`. Nothing else changes: the same rows come, in the same order, also when they move, are
+added or go while they are gone through. It works where the `where` comes right after the `from`, asks for a `distance`
+less than something, and what the distance and its limit are measured from has nothing to do with `b`. With `and` more can be asked, after it
+or, if it only looks, before it. Where a `where` does not help, the card says *goes through all* beside the `from`.
+
+It costs a call for each row that moves, and 16 to 28 bytes a row while the program runs; none of that is in what is saved.
+It pays from some hundred rows on, if few of them are near; where most are, going through all is quicker. A collection that
+keeps only the last so many rows cannot have it. `tests/meeting.parts` says what holds, `bench/meet.py` measures it.
+
 ## Checks
 
 | Check | What it does |
@@ -70,6 +88,7 @@ the file itself has the new text from the next frame on. `tests/shopping.parts` 
 | `selftest lasts SEED` | collections that keep the last rows, against a plain list, while storage changes and time goes back |
 | `check-undo.sh FIRST LAST KEYS` | random keys in several parts, all undone and done again: codebase and files say the same to the letter |
 | `check-killed.py SEED TIMES` | kills the editor at random, half of the time while it writes a file: at most the line being typed is lost |
+| `./check-near.sh [HOW-MANY] [SEED]` | random programs whose rows meet, move, come and go: the same with rows found by where they are as with all gone through |
 | `./check-files.sh` | a file that a program names: what happens when it changes, is missing, or is no text |
 | `./check-words.py [SEED]` | random texts taken apart, against Python |
 | `selftest texts SEED` | texts that a running program makes and stores, while shapes, storage and regions change and time goes back |

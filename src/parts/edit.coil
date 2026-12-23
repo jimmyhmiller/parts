@@ -1186,7 +1186,7 @@
           ENTER (enter! e)
           TAB (tab! e)
           BACK-TAB (do (commit! e false) (beside! e -1 true))
-          BACKSPACE (do (set! (.writing e) false) (back! e))
+          BACKSPACE (let [emptied (and (.writing e) (.atom e))] (set! (.writing e) false) (if (and emptied (only-name? e (.cur e))) (do-without! e (.cur e)) (back! e)))
           DELETE (do (write! e "") (set! (.writing e) false) (delete! e (.cur e)))
           LEFT (do (commit! e false) (beside! e -1 false))
           RIGHT (do (commit! e false) (beside! e 1 false))
@@ -1481,10 +1481,11 @@
 
 ;;; Takes out node `i`: a hole is left where there must be something.
 (defn empty! [(e (ptr Edit)) (i i64)] (-> void)
-  (if (or (= (up e i) tree/NONE) (and (k/can-be-empty? (kind e i)) (and (= (kid-count e i) 0) (not (listed? e i))))) (do)
-      (if (group-here? e i)
-          (empty! e (up e i))
-          (let [h (hole! e)] (become! e i h) (land! e h)))))
+  (cond
+    (or (= (up e i) tree/NONE) (and (k/can-be-empty? (kind e i)) (and (= (kid-count e i) 0) (not (listed? e i))))) (do)
+    (only-name? e i) (do-without! e i)
+    (group-here? e i) (empty! e (up e i))
+    :else (let [h (hole! e)] (become! e i h) (land! e h))))
 
 ;;; Delete: what the cursor is at goes. Where nothing is left, what that was a place of does, and an
 ;;; empty line: so that pressing it again takes away more.
@@ -1497,6 +1498,11 @@
           (listed? e i) (back-out! e i)
           (!= (up e p) tree/NONE) (empty! e p)
           :else (do))))
+;;; Whether a name is all there is of node `i`, which may be left out: it goes with its name.
+(defn only-name? [(e (ptr Edit)) (i i64)] (-> bool)
+  (and (!= (up e i) tree/NONE) (and (= (kid-count e i) 0) (and (looks/own-atom? (kind e i)) (and (optional? e i) (not (listed? e i)))))))
+(defn do-without! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [p (up e i) at (place e i)] (take-out! e i) (if (> at 0) (to-end! e (kid e p (- at 1))) (land! e p))))
 ;;; Backspace at a hole, or at something with nothing in it.
 (defn back-out! [(e (ptr Edit)) (i i64)] (-> void)
   (let [p (up e i)]
@@ -1518,7 +1524,7 @@
                         (applied? e p) (do (land! e p) (unless (open? e p) (push! (field e open) (.uid (node e p)))))
                         (looks/inner? (kind e p)) (let [q (if (and (group? (kind e p)) (!= (up e p) tree/NONE)) (up e p) p)] (land! e q) (set! (.atom e) (looks/own-atom? (kind e q))))
                         :else (land! e p))))
-      (optional? e i) (let [at (place e i)] (take-out! e i) (if (> at 0) (to-end! e (kid e p (- at 1))) (land! e p)))
+      (optional? e i) (do-without! e i)
       (and (= (kind e p) k/GIVE) (listed? e p)) (do (let [h (hole! e)] (become! e p h) (land! e h) (back-out! e h)))
       (and (= (kind e p) k/OP) (bare? e p)) (if (= (looks/op-form (.whole (node e p))) looks/PREFIX) (empty! e p) (unapply! e p))
       (and (bare? e p) (not (named? e p))) (if (= (up e p) tree/NONE) (beside! e -1 false) (empty! e p))

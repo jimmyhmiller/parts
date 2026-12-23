@@ -1,0 +1,262 @@
+;;; Rows found by where they are.
+;;;
+;;; A collection that is `found near` one of its fields has its rows in squares, and a pipeline that asks for
+;;; those within some distance looks only into the squares that are as near. What comes of it is what would come of
+;;; going through all: this only leaves out rows for which the question is certain to be answered no, and
+;;; gives the others in the order they have in the collection.
+;;;
+;;; The squares are no part of a program's state. Each process has its own, made when the first question of a
+;;; frame is asked, and from then until the frame is over whatever moves a row, adds or removes one says so
+;;; here. So there is nothing that could be left from another time, or another process.
+(module parts.nearby)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.math" :use [max min])
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [var-static])
+
+(extern malloc :cc (cc/NativeCc::C) [i64] (-> (ptr i8)))
+(extern realloc :cc (cc/NativeCc::C) [(ptr i8) i64] (-> (ptr i8)))
+(extern floor :cc (cc/NativeCc::C) [f64] (-> f64))
+
+;;; The squares of one collection. A row is in the list of its square, or rather in the one of all squares
+;;; that share a number; `list` says in which, plus 1, or 0 if it is in none.
+(defstruct Squares
+  [(header i64) (generations i64) (xs i64) (ys i64) (stride i64)
+   (turn i64)                     ; when somebody last asked
+   (laid bool)                    ; whether its rows are in squares since
+   (sizes i64)                    ; how many sizes of square were tried since
+   (side f64)
+   (mask i64) (first (ptr i32))   ; the first row of each list, plus 1
+   (room i64) (next (ptr i32)) (before (ptr i32)) (list (ptr i32))])
+
+(def the-turn (var-static i64 1))
+(def all-squares (var-static i64 0))      ; an (ArrayList Squares)
+(defn all :inline (Always) [] (-> (ptr (ArrayList Squares)))
+  (when (= (get all-squares) 0)
+    (let [l (cast (ptr (ArrayList Squares)) (malloc (cast i64 (sizeof (ArrayList Squares)))))]
+      (store! l (ArrayList::new [Squares] (malloc-allocator)))
+      (set all-squares (cast i64 l))))
+  (cast (ptr (ArrayList Squares)) (get all-squares)))
+
+;;; What was known of where rows are is no longer so: another frame, another state.
+(defn begin-anew! [] (-> void) (set the-turn (+ (get the-turn) 1)) (set how-deep 0))
+
+(defn squares-of :inline (Always) [(header i64)] (-> (ptr Squares))
+  (let [l (all)] (block :found (for [i (range 0 (len l))] (when (= (.header (elem l i)) header) (return-from :found (elem l i)))) (cast (ptr Squares) 0))))
+(defn in-use? :inline (Always) [(q (ptr Squares))] (-> bool) (and (!= (cast i64 q) 0) (= (.turn q) (get the-turn))))
+
+(defn at-row :inline (Always) [(p (ptr i32)) (i i64)] (-> i64) (cast i64 (load (index p i))))
+(defn put-row! :inline (Always) [(p (ptr i32)) (i i64) (v i64)] (-> void) (store! (index p i) (cast i32 v)))
+(defn place :inline (Always) [(from i64) (stride i64) (row i64)] (-> f64) (cast f64 (load (cast (ptr f32) (+ from (* row stride))))))
+(defn alive? :inline (Always) [(generations i64) (row i64)] (-> bool) (= (& (load (cast (ptr i32) (+ generations (* 8 row)))) (: 1 i32)) (: 1 i32)))
+
+;;; Which square something is in, along one side. So far out that nobody counts, all are in one.
+(const FAR 1.0e12)
+(defn square :inline (Always) [(x f64) (side f64)] (-> i64) (let [n (floor (/ x side))] (cast i64 (if (< n (- 0.0 FAR)) (- 0.0 FAR) (if (> n FAR) FAR n)))))
+(defn list-of :inline (Always) [(q (ptr Squares)) (a i64) (b i64)] (-> i64)
+  (let [h (^ (primitive/imul a 73856093) (primitive/imul b 19349663))] (& (^ h (>> h 17)) (.mask q))))
+
+(defn put-in! :inline (Always) [(q (ptr Squares)) (row i64)] (-> void)
+  (let [x (place (.xs q) (.stride q) row) y (place (.ys q) (.stride q) row)]
+    ; what is nowhere is not near anything
+    (if (and (= x x) (= y y))
+        (let [l (list-of q (square x (.side q)) (square y (.side q))) first (at-row (.first q) l)]
+          (put-row! (.next q) row first)
+          (put-row! (.before q) row 0)
+          (when (!= first 0) (put-row! (.before q) (- first 1) (+ row 1)))
+          (put-row! (.first q) l (+ row 1))
+          (put-row! (.list q) row (+ l 1)))
+        (put-row! (.list q) row 0))))
+(defn take-out! :inline (Always) [(q (ptr Squares)) (row i64)] (-> void)
+  (let [l (at-row (.list q) row)]
+    (when (!= l 0)
+      (let [next (at-row (.next q) row) before (at-row (.before q) row)]
+        (if (= before 0) (put-row! (.first q) (- l 1) next) (put-row! (.next q) (- before 1) next))
+        (when (!= next 0) (put-row! (.before q) (- next 1) before))
+        (put-row! (.list q) row 0)))))
+
+(defn as-room! [(p (ptr i32)) (n i64)] (-> (ptr i32))
+  (let [r (realloc (cast (ptr i8) p) (* 4 n))] (when (= (cast i64 r) 0) (panic "there is no memory for where {} rows are" n)) (cast (ptr i32) r)))
+(defn has-room! [(q (ptr Squares)) (rows i64)] (-> void)
+  (when (> rows (.room q))
+    (let [n (max 256 (* 2 rows)) was (.room q)]
+      (set! (.next q) (as-room! (.next q) n)) (set! (.before q) (as-room! (.before q) n)) (set! (.list q) (as-room! (.list q) n))
+      (libc/memset (cast (ptr i8) (index (.list q) was)) (: 0 i32) (* 4 (- n was)))
+      (set! (.room q) n))))
+
+(defn rows-in :inline (Always) [(header i64)] (-> i64) (load (cast (ptr i64) header)))
+(defn lay-out! [(q (ptr Squares)) (side f64)] (-> void)
+  (let [n (rows-in (.header q)) (mut lists) 64]
+    (while (< lists n) (set! lists (* 2 lists)))
+    (has-room! q n)
+    (when (!= (- lists 1) (.mask q)) (set! (.first q) (as-room! (.first q) lists)) (set! (.mask q) (- lists 1)))
+    (libc/memset (cast (ptr i8) (.first q)) (: 0 i32) (* 4 lists))
+    (set! (.side q) side)
+    (for [row (range 0 n)] (if (alive? (.generations q) row) (put-in! q row) (put-row! (.list q) row 0)))))
+
+;;; A row has moved, or is new.
+(defn moved :cc (cc/NativeCc::C) [(header i64) (row i64)] (-> void)
+  (let [q (squares-of header)]
+    ; nobody has asked for any yet
+    (when (in-use? q)
+      (let [x (place (.xs q) (.stride q) row) y (place (.ys q) (.stride q) row)]
+        (when (> (get how-deep) 0) (came-near! header row x y))
+        (when (.laid q)
+          (has-room! q (+ row 1))
+          (let [l (at-row (.list q) row)]
+            (unless (and (!= l 0) (and (and (= x x) (= y y)) (= (- l 1) (list-of q (square x (.side q)) (square y (.side q))))))
+              (take-out! q row)
+              (put-in! q row)))))))
+  (do))
+(defn gone :cc (cc/NativeCc::C) [(header i64) (row i64)] (-> void)
+  (let [q (squares-of header)] (when (and (in-use? q) (.laid q)) (when (< row (.room q)) (take-out! q row))))
+  (do))
+
+;;; What was found is in lists: how many there are, what the list is good for, and then the rows, each in 4
+;;; bytes, in the order of the collection. One that is asked for while another is gone through is after it, and
+;;; goes with it. A row that comes near while a list is gone through is put into it where it belongs; one that is
+;;; not near any more stays, since each is asked again whether it is.
+(const HEAD 16)
+(const HERE 0) (const NOT-ALL 1) (const EVERYWHERE 2)      ; good for the place asked for; for nothing; for any place
+(const MOST-DEEP 64)
+(defstruct Found [(at i64) (room i64) (header i64) (x f64) (y f64) (r f64) (spent i64)])
+(def the-lists (var-static (array Found MOST-DEEP) (zeroed (array Found MOST-DEEP))))
+(def how-deep (var-static i64 0))
+(defn list-at :inline (Always) [(n i64)] (-> (ptr Found)) (index (cast (ptr Found) (.cell the-lists)) n))
+(defn word* :inline (Always) [(list i64) (n i64)] (-> (ptr i64)) (cast (ptr i64) (+ list (* 8 n))))
+(defn rows-of :inline (Always) [(list i64)] (-> (ptr i32)) (cast (ptr i32) (+ list HEAD)))
+
+;;; The list for whoever has `old` and asks again; a new one if that is 0.
+(defn begin-list! [(old i64) (header i64) (rows i64)] (-> (ptr Found))
+  (through old)
+  (let [n (get how-deep)]
+    (when (>= n MOST-DEEP) (panic "more than {} pipelines, one in another, go through what is near" MOST-DEEP))
+    (let [f (list-at n) wanted (+ HEAD (* 4 rows))]
+      (when (> wanted (.room f))
+        (let [size (+ 256 (* 2 wanted)) m (realloc (cast (ptr i8) (.at f)) size)]
+          (when (= (cast i64 m) 0) (panic "there is no memory for {} rows that may be near" rows))
+          (set! (.at f) (cast i64 m)) (set! (.room f) size)))
+      (when (= old 0) (set! (.spent f) 0))
+      (set! (.header f) header)
+      (set how-deep (+ n 1))
+      f)))
+;;; Whoever has a list is through with it.
+(defn through :cc (cc/NativeCc::C) [(list i64)] (-> void)
+  (when (!= list 0)
+    (let [(mut n) (- (get how-deep) 1)]
+      (while (and (>= n 0) (!= (.at (list-at n)) list)) (set! n (- n 1)))
+      (when (>= n 0) (set how-deep n))))
+  (do))
+
+(defn near-by? :inline (Always) [(x f64) (y f64) (px f64) (py f64) (r f64)] (-> bool) (and (<= (size (- px x)) r) (<= (size (- py y)) r)))
+;;; Puts a row that is at a place now in the lists of all that it is near to.
+(defn came-near! [(header i64) (row i64) (px f64) (py f64)] (-> void)
+  (for [n (range 0 (get how-deep))]
+    (let [f (list-at n)]
+      (when (and (= (.header f) header) (and (!= (load (word* (.at f) 1)) NOT-ALL) (near-by? (.x f) (.y f) px py (.r f))))
+        (let [count (load (word* (.at f) 0)) rows (rows-of (.at f)) (mut low) 0 (mut high) count]
+          (while (< low high) (let [m (/ (+ low high) 2)] (if (< (at-row rows m) row) (set! low (+ m 1)) (set! high m))))
+          (unless (and (< low count) (= (at-row rows low) row))
+            (if (> (+ HEAD (* 4 (+ count 1))) (.room f)) (store! (word* (.at f) 1) NOT-ALL)
+                (do
+                  ; what comes after it goes one up; whoever is past here sees a row again that was seen, and skips it
+                  (libc/memmove (cast (ptr i8) (index rows (+ low 1))) (cast (ptr i8) (index rows low)) (* 4 (- count low)))
+                  (put-row! rows low row)
+                  (store! (word* (.at f) 0) (+ count 1))))))))))
+
+;;; A collection has no rows any more.
+(defn emptied! [(header i64)] (-> void) (let [q (squares-of header)] (when (in-use? q) (set! (.laid q) false))))
+
+;;; The rows that can be nearer than `r` to a place, or as near: where a list of them is. `old` is what whoever
+;;; asks has got before and is not through with, as what it measures from may change on the way; or 0.
+(defn near :cc (cc/NativeCc::C) [(header i64) (generations i64) (xs i64) (ys i64) (stride i64) (old i64) (x0 f32) (y0 f32) (r0 f32)] (-> i64)
+  (let [q (asked! header generations xs ys stride) n (rows-in header) f (begin-list! old header n) list (.at f) rows (rows-of list) x (cast f64 x0) y (cast f64 y0)
+        ; the program reckons with fewer digits: what it may round to as near is near
+        r (+ (cast f64 r0) (* 1.0e-6 (+ (size x) (size y) (size (cast f64 r0)))) 1.0e-18)
+        ; asking again and again may take longer than going through all
+        every (> (.spent f) n)]
+    (set! (.x f) (if every 0.0 x)) (set! (.y f) (if every 0.0 y)) (set! (.r f) (if every (/ 1.0 0.0) (if (>= r0 (: 0.0 f32)) r -1.0)))
+    (let [count (cond every (among-all q f rows)
+                      (or (not (>= (.r f) 0.0)) (or (!= x x) (!= y y))) 0
+                      (< n 24) (among-all q f rows)
+                      :else (in-squares! q f rows))]
+      (store! (word* list 0) count)
+      (store! (word* list 1) (if every EVERYWHERE HERE))
+      (set! (.spent f) (+ (.spent f) (+ count 8)))
+      list)))
+(defn size :inline (Always) [(x f64)] (-> f64) (if (< x 0.0) (- 0.0 x) x))
+(defn among-all [(q (ptr Squares)) (f (ptr Found)) (rows (ptr i32))] (-> i64)
+  (let [(mut count) 0]
+    (for [row (range 0 (rows-in (.header q)))]
+      (when (and (near-by? (.x f) (.y f) (place (.xs q) (.stride q) row) (place (.ys q) (.stride q) row) (.r f)) (alive? (.generations q) row))
+        (put-row! rows count row)
+        (set! count (+ count 1))))
+    count))
+(defn in-squares! [(q (ptr Squares)) (f (ptr Found)) (rows (ptr i32))] (-> i64)
+  (let [x (.x f) y (.y f) r (.r f) n (rows-in (.header q))]
+    (as-wide! q r)
+    (let [side (.side q) a0 (square (- x r) side) a1 (square (+ x r) side) b0 (square (- y r) side) b1 (square (+ y r) side) (mut count) 0]
+      ; with so many squares, or so many near, looking at all is sooner done than putting them in order
+      (block :found
+          (when (> (* (cast f64 (+ 1 (- a1 a0))) (cast f64 (+ 1 (- b1 b0)))) (max 32.0 (/ (cast f64 n) 4.0))) (return-from :found (among-all q f rows)))
+          (let [many (max 16 (/ n 16))]
+            (for [a (range a0 (+ a1 1))]
+              (for [b (range b0 (+ b1 1))]
+                (let [(mut at) (at-row (.first q) (list-of q a b))]
+                  (while (!= at 0)
+                    (let [row (- at 1) px (place (.xs q) (.stride q) row) py (place (.ys q) (.stride q) row)]
+                      ; others may share the list
+                      (when (and (near-by? x y px py r) (and (= (square px side) a) (= (square py side) b)))
+                        (when (>= count many) (return-from :found (among-all q f rows)))
+                        (put-row! rows count row)
+                        (set! count (+ count 1)))
+                      (set! at (at-row (.next q) row)))))))
+            (in-order! rows count)
+            count)))))
+
+;;; What is known of a collection whose rows are asked for.
+(defn asked! [(header i64) (generations i64) (xs i64) (ys i64) (stride i64)] (-> (ptr Squares))
+  (when (= (cast i64 (squares-of header)) 0)
+    (let [none (cast (ptr i32) 0)]
+      (push! (all) (Squares :header header :generations generations :xs xs :ys ys :stride stride :turn 0 :laid false :sizes 0 :side 1.0 :mask 0 :first none :room 0 :next none :before none :list none))))
+  (let [q (squares-of header)]
+    (unless (in-use? q)
+      (set! (.generations q) generations) (set! (.xs q) xs) (set! (.ys q) ys) (set! (.stride q) stride)
+      (set! (.laid q) false) (set! (.sizes q) 0)
+      (set! (.turn q) (get the-turn)))
+    q))
+;;; Has its rows be in squares twice as wide as what was first asked for is far, so that four of them are looked into; if something far wider or narrower is
+;;; asked for, they are laid out for that, but not again and again.
+(const MOST-SIZES 4)
+(defn as-wide! [(q (ptr Squares)) (r f64)] (-> void)
+  (when (or (not (.laid q)) (and (< (.sizes q) MOST-SIZES) (or (> r (* 2.0 (.side q))) (< r (/ (.side q) 8.0)))))
+    (set! (.sizes q) (+ (.sizes q) 1))
+    (set! (.laid q) true)
+    (lay-out! q (* 2.0 r))))
+
+;;; As they are in the collection: few by putting each where it belongs, many with a heap.
+(defn in-order! [(rows (ptr i32)) (n i64)] (-> void)
+  (if (<= n 24)
+      (for [i (range 1 n)]
+        (let [x (load (index rows i)) (mut j) i]
+          (while (and (> j 0) (> (load (index rows (- j 1))) x)) (store! (index rows j) (load (index rows (- j 1)))) (set! j (- j 1)))
+          (store! (index rows j) x)))
+      ; a heap: the greatest first, which goes to the end
+      (do
+        (let [(mut i) (/ n 2)] (while (> i 0) (set! i (- i 1)) (sink! rows i n)))
+        (let [(mut end) (- n 1)]
+          (while (> end 0)
+            (let [x (load (index rows 0))] (store! (index rows 0) (load (index rows end))) (store! (index rows end) x))
+            (sink! rows 0 end)
+            (set! end (- end 1)))))))
+(defn sink! [(rows (ptr i32)) (from i64) (n i64)] (-> void)
+  (let [(mut i) from x (load (index rows from)) (mut going) true]
+    (while going
+      (let [left (+ (* 2 i) 1)]
+        (if (>= left n) (set! going false)
+            (let [c (if (and (< (+ left 1) n) (> (load (index rows (+ left 1))) (load (index rows left)))) (+ left 1) left)]
+              (if (> (load (index rows c)) x) (do (store! (index rows i) (load (index rows c))) (set! i c)) (set! going false))))))
+    (store! (index rows i) x)))

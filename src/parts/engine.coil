@@ -18,6 +18,7 @@
 (import "parts.kinds" :as k)
 (import "parts.tree" :as tree)
 (import "parts.made" :as made)
+(import "parts.nearby" :as nearby)
 (import "parts.means" :as means)
 (import "parts.base" :as base :use [Base Part])
 (import "parts.types" :as ty)
@@ -119,7 +120,7 @@
           (case side
             ty/FORM
               (cond (or (= kind k/CELL) (= kind k/COLLECTION))
-                      (tree/mix (tree/mix h (tree/digest t (tree/kid t root 0))) (tree/mix (tree/digest t (tree/kid t root 1)) (if (= kind k/CELL) 0 (tree/digest t (tree/kid t root 2)))))
+                      (tree/mix (tree/mix h (tree/digest t (tree/kid t root 0))) (tree/mix (tree/digest t (tree/kid t root 1)) (if (= kind k/CELL) 0 (tree/mix (tree/digest t (tree/kid t root 2)) (if (> (tree/kid-count t root) 4) (tree/digest t (tree/kid t root 4)) 0)))))
                     (= kind k/REGION) (tree/digest t root)
                     (= kind k/FUNCTION) h
                     :else (with-check (tree/mix h (tree/digest t root)) (check! e p settled)))
@@ -560,6 +561,8 @@
           :texts (emit/Texts :joined (cast i64 (p/cast (ptr i8) (fnptr-of made/joined))) :kept (cast i64 (p/cast (ptr i8) (fnptr-of made/kept))) :shown (cast i64 (p/cast (ptr i8) (fnptr-of made/shown)))
                              :whole (cast i64 (p/cast (ptr i8) (fnptr-of made/whole-text))) :number (cast i64 (p/cast (ptr i8) (fnptr-of made/number-text)))
                              :precise (cast i64 (p/cast (ptr i8) (fnptr-of made/precise-text))))
+          :near (emit/Nearby :near (cast i64 (p/cast (ptr i8) (fnptr-of nearby/near))) :moved (cast i64 (p/cast (ptr i8) (fnptr-of nearby/moved)))
+                             :gone (cast i64 (p/cast (ptr i8) (fnptr-of nearby/gone))) :through (cast i64 (p/cast (ptr i8) (fnptr-of nearby/through))))
           :rounds (cast (ptr st/Rounds) 0) :looping 0 :whole whole :called (ArrayList::new [i64] (malloc-allocator))))
 
 ;;; Has what the loops of a finished function only read be read before them.

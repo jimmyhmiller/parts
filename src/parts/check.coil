@@ -762,6 +762,89 @@
           (and (ty/known? t) (not (ty/number? t))) (wrong c (kid c s 0) "rows are compared by a number, and this is {}" (called c t))
           :else (chosen-row c i))))
 
+;;; ---- rows found by where they are ---------------------------------------------------------
+
+;;; Which field says where a row is, in a collection that finds its rows by that.
+(defn near! [(c (ptr C)) (i i64) (t Type) (limited bool)] (-> void)
+  (cond
+    (or (= (kind c i) k/HOLE) (= (.name (tree/node (.t c) i)) "?")) (gap! c i "it is not said yet by which field its rows are found")
+    (not (ty/known? t)) (do)
+    (or (!= (.tag t) ty/PART) (= (ty/fields-of (reads-of c) t) tree/NONE)) (do (wrong c i "{} has no field that says where it is" (called c t)) (do))
+    limited (do (wrong! c i "one that keeps only the last so many rows cannot find them by where they are") (do))
+    :else
+      (let [ft (field! c i t)]
+        (when (and (ty/known? ft) (not (point? ft))) (wrong c i "rows are found by a point; `{}` is {}" (.name (tree/node (.t c) i)) (called c ft)) 0)
+        (do))))
+(const POINT (: 0x1020 u64)) (const DISTANCE (: 0x1023 u64))
+(defn point? [(t Type)] (-> bool) (and (= (.tag t) ty/PART) (= (.of t) POINT)))
+
+;;; The member number of that field; -1 if its rows are not found so.
+(defn near-field [(r (ptr ty/Reads)) (p (ptr base/Part))] (-> i64)
+  (let [t (.tree p) root (base/root p)]
+    (if (or (!= (tree/kind-of t root) k/COLLECTION) (or (< (tree/kid-count t root) 5) (> (world/limit-of p) 0))) -1
+        (let [row (ty/type-at t (tree/kid t root 0) r) n (tree/node t (tree/kid t root 4))]
+          (if (or (!= (.tag row) ty/PART) (= (ty/fields-of r row) tree/NONE)) -1
+              (let [f (ty/find-field r row (.name n) (if (= (.part n) (.of row)) (.member n) (if (= (.part n) 0) (base/member-meant (field p uses) (.name n) (.of row)) -1)))]
+                (if (= f tree/NONE) -1
+                    (let [tr (.tree (base/find-id (.b r) (.of row)))]
+                      (if (point? (ty/type-at tr (tree/kid tr f 0) r)) (.uid (tree/node tr f)) -1)))))))))
+
+;;; What a pipeline asks of the rows it goes through: to be within `far` of what is at `of`. Those are nodes;
+;;; NONE if it asks nothing of the kind, and all have to be gone through.
+(defstruct Within [(of i64) (far i64)])
+(defn no-within [] (-> Within) (Within :of tree/NONE :far tree/NONE))
+
+;;; That is said by a `where` that comes right after, and which begins with nothing that could do more than
+;;; answer: only then is it all the same whether those that are too far are asked at all.
+(defn within [(r (ptr ty/Reads)) (c (ptr Check)) (t (ptr tree/Tree)) (i i64) (j i64)] (-> Within)
+  (let [from (tree/kid t i j) x (tree/kid t from 0) p (if (= (tree/kind-of t x) k/REF) (base/find-id (.b r) (.part (tree/node t x))) (base/no-part))
+        f (if (base/there? p) (near-field r p) -1)]
+    (if (< f 0) (no-within)
+        (block :found
+          (for [q (range (+ j 1) (tree/kid-count t i))]
+            (let [w (tree/kid t i q)]
+              (if (!= (tree/kind-of t w) k/WHERE) (return-from :found (no-within))
+                  (let [(mut out) (no-within) goes-on (asked r c t (tree/kid t w 0) (.uid (tree/node t from)) f (mut out))]
+                    (when (!= (.of out) tree/NONE) (return-from :found out))
+                    (unless goes-on (return-from :found (no-within)))))))
+          (no-within)))))
+;;; Looks for it in a condition; false if what comes after that may not be looked at either.
+(defn asked [(r (ptr ty/Reads)) (c (ptr Check)) (t (ptr tree/Tree)) (i i64) (b i64) (f i64) (out (ptr Within))] (-> bool)
+  (if (get (.bad c) i) false
+      (let [op (if (= (tree/kind-of t i) k/OP) (.whole (tree/node t i)) -1)]
+        (if (= op ops/AND)
+            (block :all (for [n (range 0 (tree/kid-count t i))] (unless (asked r c t (tree/kid t i n) b f out) (return-from :all false)) (when (!= (.of out) tree/NONE) (return-from :all true))) true)
+            (do
+              (when (= (tree/kid-count t i) 2)
+                (cond (or (= op ops/LESS) (= op ops/AT-MOST)) (near-enough r c t (tree/kid t i 0) (tree/kid t i 1) b f out)
+                      (or (= op ops/MORE) (= op ops/AT-LEAST)) (near-enough r c t (tree/kid t i 1) (tree/kid t i 0) b f out)
+                      :else (do)))
+              (or (!= (.of out) tree/NONE) (only-asks? r c t i -1 0)))))))
+(defn near-enough [(r (ptr ty/Reads)) (c (ptr Check)) (t (ptr tree/Tree)) (d i64) (far i64) (b i64) (f i64) (out (ptr Within))] (-> void)
+  (when (and (= (tree/kind-of t d) k/CALL) (and (= (.part (tree/node t d)) DISTANCE) (= (tree/kid-count t d) 2)))
+    (for [n (range 0 2)]
+      (let [mine (tree/kid t d n) other (tree/kid t d (- 1 n)) of (if (= (tree/kind-of t mine) k/GET) (tree/node t (tree/kid t mine 0)) (tree/node t mine))]
+        (when (and (= (tree/kind-of t mine) k/GET) (and (= (.member (tree/node t mine)) f) (and (= (.kind of) k/REF) (and (= (.part of) 0) (= (.member of) b)))))
+          (when (and (only-asks? r c t other b 0) (only-asks? r c t far b 0)) (set! (.of out) other) (set! (.far out) far))))))
+  (do))
+
+;;; Whether working something out changes nothing, always ends well, and has nothing to do with what is
+;;; called `but` here. `c` is the check of the part it is in, or none where only what its tree says is known.
+(defn only-asks? [(r (ptr ty/Reads)) (c (ptr Check)) (t (ptr tree/Tree)) (i i64) (but i64) (deep i64)] (-> bool)
+  (let [n (tree/node t i) all (block :all (for [q (range 0 (tree/kid-count t i))] (unless (only-asks? r c t (tree/kid t i q) but deep) (return-from :all false))) true) known (!= (cast i64 c) 0)]
+    (and all (and (not (and known (get (.bad c) i)))
+      (case (.kind n)
+        k/NUM true k/INT true k/YES true k/NO true k/GET true k/ROW-OF true k/GIVE true k/MAKE true
+        k/REF (or (!= (.part n) 0) (!= (.member n) but))
+        ; dividing whole numbers can stop a program
+        k/OP (or (and (!= (.whole n) ops/DIVIDE) (!= (.whole n) ops/REST)) (and known (= (.tag (get (.types c) i)) ty/NUMBER)))
+        k/CALL
+          (let [p (base/find-id (.b r) (.part n))]
+            (if (or (> deep 3) (or (not (base/there? p)) (or (.gone p) (!= (base/root-kind p) k/FUNCTION)))) false
+                (do (ty/note! r (.id p) ty/BODY)
+                    (only-asks? r (cast (ptr Check) 0) (.tree p) (tree/kid (.tree p) (base/root p) 2) -1 (+ deep 1)))))
+        false)))))
+
 ;;; The last step of pipeline `i` that takes rows from a collection, and not the pieces of a text.
 (defn last-from [(t (ptr tree/Tree)) (i i64)] (-> i64)
   (let [(mut r) tree/NONE]
@@ -1028,6 +1111,7 @@
               (expr! c x (ty/simple ty/WHOLE))
               (when (and (!= (.kind n) k/HOLE) (or (!= (.kind n) k/INT) (not (world/limit? (.whole n))))) (wrong c x "how many it keeps is a number from 1 to {}" world/MOST-ROWS) 0)))
           (for [j (range 0 (kids-of c (kid c root 3)))] (expr! c (kid c (kid c root 3) j) t))
+          (when (> (kids-of c root) 4) (near! c (kid c root 4) t (> (kids-of c (kid c root 2)) 0)))
           (do))
       k/TEST (let [t (expr! c (kid c root 0) (unknown))]
                (when (and (ty/known? t) (and (!= (.tag t) ty/NOTHING) (!= (.tag t) ty/YES-NO)))

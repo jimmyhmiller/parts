@@ -11,7 +11,7 @@ one() { n=$1; shift; ./limited.sh 200 "$@" > "$t/$n.txt" 2>&1 || { echo "wrong: 
   one kinds "$p" selftest kinds "${1:-1}" 200 &
   one random "$p" selftest random "${1:-1}" &
   one texts "$p" selftest texts "${1:-1}" 500 &
-  for f in kinds gathers joined last words; do one "test-$f" "$p" tests/$f.parts test all & done
+  for f in kinds gathers joined last meeting words; do one "test-$f" "$p" tests/$f.parts test all & done
   (mkdir "$t/h"; "$p" "$t/h" put < examples/nightwatch.parts > /dev/null; one hands "$p" "$t/h" hands "${1:-1}" 400) &
   (./limited.sh 200 ./check-by-hand.sh > "$t/by-hand.txt" 2>&1; grep -v ': ok$' "$t/by-hand.txt" | grep -v '^\([0-9]*\) of \1 ok') &
   wait

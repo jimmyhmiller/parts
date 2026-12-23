@@ -18,6 +18,7 @@
 (import "vl.platform.display" :as d :use [Scene])
 (import "parts.inputs" :as inputs :use [Input Cells])
 (import "parts.made" :as made)
+(import "parts.nearby" :as nearby)
 (import "parts.packed" :as packed :use [Stored Reader])
 (import "parts.times" :as times)
 (import "parts.world" :as world :use [Home])
@@ -43,7 +44,9 @@
 
 (def the-game (var-static i64 0))
 
-(defn call! [(does i64)] (-> void) (let [f (cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) does))] (f)))
+(defn call! [(does i64)] (-> void)
+  (nearby/begin-anew!)
+  (let [f (cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) does))] (f)))
 
 (defn stored [(all (ptr (ArrayList Stored))) (id u64)] (-> (ptr Home))
   (block :found
@@ -83,8 +86,11 @@
           (libc/_exit 3))))
     (println "stopped: {}" (world/stop-text why))
     (libc/_exit 3)))
-(defn emptied :cc (cc/NativeCc::C) [(header (ptr i64)) (generations (ptr u32))] (-> void) (world/empty! header generations))
+(defn emptied :cc (cc/NativeCc::C) [(header (ptr i64)) (generations (ptr u32))] (-> void)
+  (world/empty! header generations)
+  (nearby/emptied! (cast i64 header)))
 (export-c [stopped :as "parts_stopped"] [emptied :as "parts_emptied"])
+(export-c [nearby/near :as "parts_near"] [nearby/moved :as "parts_moved"] [nearby/gone :as "parts_gone"] [nearby/through :as "parts_through"])
 (export-c [made/joined :as "parts_joined"] [made/kept :as "parts_kept"] [made/shown :as "parts_shown"]
           [made/whole-text :as "parts_whole"] [made/number-text :as "parts_number"] [made/precise-text :as "parts_precise"])
 

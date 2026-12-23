@@ -1,0 +1,24 @@
+; ROWS balls on a table that is WIDE across, each frame: all move, and those that touch push each other apart.
+; bench/meet.py puts numbers in for those two, and measures a frame with the balls found near where they are and
+; with all of them gone through.
+(part Ball (shape (field at#1 point) (field speed#2 point) (field met#3 whole 0)))
+(part balls (collection Ball forever (stored columns) (found-near at)))
+(part frames (one whole forever 0))
+(part touches (one whole forever 0))
+(part fill (function (params) nothing
+  (pipe (range i 0 ROWS) (each (add balls (Ball :at (at (between 0 WIDE) (between 0 WIDE)) :speed (at (between -2 2) (between -2 2))))))))
+(part move (function (params (change b Ball)) nothing
+  (do
+    (set (. b at) (+ (. b at) (. b speed)))
+    (if (or (< (. (. b at) x) 0) (> (. (. b at) x) WIDE)) (set (. (. b speed) x) (- 0 (. (. b speed) x))))
+    (if (or (< (. (. b at) y) 0) (> (. (. b at) y) WIDE)) (set (. (. b speed) y) (- 0 (. (. b speed) y)))))))
+(part play (function (params) nothing
+  (do
+    (if (= frames 0) (fill))
+    (set frames (+ frames 1))
+    (pipe (from b balls) (each (move b)))
+    (pipe (from a balls)
+      (each
+        (pipe (from b balls) (where (and (< (distance (. a at) (. b at)) 10) (!= (. a at) (. b at))))
+          (each (let away (- (. b at) (. a at))) (set (. b speed) (+ (. b speed) (* away 0.01))) (set (. a met) (+ (. a met) 1))))))
+    (set touches (pipe (from b balls) (sum (. b met)))))))

@@ -96,7 +96,8 @@
    (cell-at i64) (cell-size i64)
    (limit i64)              ; how many rows a collection keeps at most; 0 if all
    (words i64) (words-size i64)     ; the memory for its texts (parts.made); 0 if it holds none
-   (words-from i64)])       ; where that was when the texts were put there: elsewhere only in what was saved
+   (words-from i64)
+   (near i64)])             ; which leaf says where a row is, its x, and the next its y, if rows are found by that; else -1       ; where that was when the texts were put there: elsewhere only in what was saved
 
 (defstruct Slot [(part u64) (which i64)])
 (derive Eq Hash Slot)
@@ -262,7 +263,7 @@
         cell (= (base/root-kind p) k/CELL)
         (mut at) (ArrayList::new [i64] heap)
         size (offsets! leaves (mut at))
-        h (alloc/box! heap Home (Home :shape shape :schema (cast (ptr i8) 0) :begun 0 :header 0 :generations 0 :spots (ArrayList::new [Spot] heap) :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0 :words 0 :words-size 0 :words-from 0))
+        h (alloc/box! heap Home (Home :shape shape :schema (cast (ptr i8) 0) :begun 0 :header 0 :generations 0 :spots (ArrayList::new [Spot] heap) :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0 :words 0 :words-size 0 :words-from 0 :near -1))
         texts (block :any (for [l leaves] (when (= l ty/TEXT-AT) (return-from :any (texts-size cell)))) 0)
         piece (room! (field w cells-free) (field w cells-end) (if cell (+ 16 size) 64) CELLS-SIZE "cells")
         here (+ (.at w) STATE (.at piece))]

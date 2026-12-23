@@ -175,7 +175,18 @@
       k/DO (lines! c i 0 false)
       k/STORED (stored! c i n)
       k/ROWS (examples! c i)
+      k/FROM (do (pieces! c i) (when (through-all? c (.uid n)) (box/space! b 8.0 0.0) (words! c "goes through all" box/SANS 12.0 DIM)) (do))
       (pieces! c i))))
+
+;;; Whether a step of a pipeline looks at every row of a collection that could find them by where they are,
+;;; though not all are wanted: what is asked is nothing that would let it (parts.check, `within`).
+(defn through-all? [(c (ptr Pen)) (uid i64)] (-> bool)
+  (let [p (.p c) t (.tree p) i (tree/find-uid t uid) up (if (= i tree/NONE) tree/NONE (tree/parent t i)) k (engine/check-of p)]
+    (if (or (= up tree/NONE) (or (!= (tree/kind-of t up) k/PIPE) (or (= (cast i64 k) 0) (let [next (+ (tree/place-in-parent t i) 1)] (or (>= next (tree/kid-count t up)) (!= (tree/kind-of t (tree/kid t up next)) k/WHERE)))))) false
+        (let [(mut r) (ty/reads (.b (e-of c)) (fnptr-of engine/say)) x (tree/kid t i 0) of (if (= (tree/kind-of t x) k/REF) (base/find-id (.b (e-of c)) (.part (tree/node t x))) (base/no-part))
+              all (and (and (base/there? of) (>= (check/near-field (mut r) of) 0)) (= (.of (check/within (mut r) k t up (tree/place-in-parent t i))) tree/NONE))]
+          (free! (mut (.all r)))
+          all))))
 
 ;;; Both ways to store a collection, and whether it keeps all its rows or only the last so many;
 ;;; what is not chosen is there to be pressed.

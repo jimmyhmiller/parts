@@ -119,4 +119,9 @@ by with-else t '(test (do (let g (pipe (from b balls) (first-row))) (let m (with
 by inputs-anew f '(function (params (param n whole) (param base whole)) whole n)' 'type:function f' key:enter 'type:n: whole' key:tab type:whole key:tab type:n key:cmd-w 'type:f' key:enter 'type:n: whole, base: whole' key:escape &
 by fields-anew Dot '(shape (field at#1 point) (field size#2 whole 4))' 'type:shape Dot' key:enter 'type:at: number' key:cmd-w 'type:Dot' key:enter 'type:at: point' key:enter 'type:size: whole = 4' key:escape &
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 66 ok"
+by found balls '(collection Ball forever (stored rows) (rows (Ball :at (at 1 2) :size 3)) (found-near at))' $rows 'type:at=at(1,2),size=3' key:enter key:enter 'type:found near at' key:enter &
+by found-short balls '(collection Ball forever (stored rows) (rows (Ball :at (at 1 2) :size 3)) (found-near at))' $rows 'type:at=at(1,2),size=3' key:enter key:enter 'type:found a' key:enter key:escape &
+# and left out again, with either key
+by found-back balls '(collection Ball forever (stored rows) (rows (Ball :at (at 1 2) :size 3)))' $rows 'type:at=at(1,2),size=3' key:enter key:enter 'type:found near at' key:back key:back key:back key:escape &
+by found-delete balls '(collection Ball forever (stored rows) (rows (Ball :at (at 1 2) :size 3)))' $rows 'type:at=at(1,2),size=3' key:enter key:enter 'type:found near at' key:right key:delete key:escape &
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 70 ok"

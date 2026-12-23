@@ -7,6 +7,7 @@
 (import "parts.ops" :as ops)
 (import "parts.tree" :as tree)
 (import "parts.base" :as base :use [Part])
+(import "parts.check" :as check)
 (import "parts.types" :as ty :use [Type])
 (import "parts.engine" :as engine :use [Engine])
 (import "parts.looks" :as looks)
@@ -44,6 +45,7 @@
               want (type-of p (.uid n)) hole (= (.kind n) k/HOLE)]
           (cond
             (= slot "k:give") (gives! b (tree/node t (.parent n)) w out)
+            (= slot "k:found-near") (points! b t w out)
             (= slot "k:any") (variants! b w out)
             ; only pieces of some kinds go here: those that begin with a word of their own
             (starts-with? slot "k:") (do (when (or hole (> (len w) 0)) (above! t i w out)) (for [q (range 0 (k/kind-count))]
@@ -136,6 +138,7 @@
               (when (and (base/there? q) (= (.tag of) ty/PART)) (members! (.tree q) (base/root q) k/FIELD w "field" out)))
       k/IN (which! b w out)
       k/TELL (told! b w out)
+      k/NEAR (points! b t w out)
       k/STORED (do (offer! out w "rows" "each row together" false 0) (offer! out w "columns" "each field by itself" false 0))
       k/GIVE (gives! b (tree/node t (.parent n)) w out)
       k/CALL (for [q (.parts b)] (when (and (not (.gone q)) (and (= (.made-by q) 0) (base/there? (base/called b q)))) (offer! out w (.name q) (show/known-signature b (base/called b q)) false 0)))
@@ -143,6 +146,13 @@
       (let [to (k/refers (.kind n))]
         (when (> (len to) 0)
           (for [j (range 0 (tree/size t))] (let [x (tree/node t j)] (when (and (k/stands-for? (.kind x) to) (>= (tree/place-in-parent t j) 0)) (offer! out w (.name x) to false 300)))))))))
+;;; The fields of a collection's rows that can say where one is.
+(defn points! [(b (ptr base/Base)) (t (ptr tree/Tree)) (w String) (out (ptr (ArrayList Candidate)))] (-> void)
+  (let [q (base/find-id b (.part (tree/node t (tree/kid t (.root t) 0)))) root (if (base/there? q) (base/root q) 0)]
+    (when (and (base/there? q) (= (base/root-kind q) k/SHAPE))
+      (for [j (range 0 (tree/kid-count (.tree q) root))]
+        (let [f (tree/kid (.tree q) root j) type (tree/node (.tree q) (tree/kid (.tree q) f 0))]
+          (when (= (.part type) check/POINT) (offer! out w (.name (tree/node (.tree q) f)) "where it is" false 0)))))))
 ;;; Everything that something can be told: what each part's kind makes a function of, for
 ;;; something in the part that has a name.
 (defn told! [(b (ptr base/Base)) (w String) (out (ptr (ArrayList Candidate)))] (-> void)

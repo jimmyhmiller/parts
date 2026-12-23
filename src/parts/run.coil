@@ -14,6 +14,7 @@
 (import "coil.atomic" :as atomic)
 (import "coil.var" :use [var-static])
 (import "parts.made" :as made)
+(import "parts.nearby" :as nearby)
 (import "parts.world" :as world :use [World])
 
 (extern fork :cc (cc/NativeCc::C) [] (-> i32))
@@ -166,6 +167,7 @@
 (defn own-state! [(w (ptr World))] (-> void) (own-memory! (+ (.at w) world/STATE) (- world/SIZE world/STATE)))
 
 (defn run-slot! [(w (ptr World)) (slot i64) (how i64)] (-> void)
+  (nearby/begin-anew!)
   (let [f (cast (fnptr (cc/NativeCc::C) [] void) (p/cast (ptr i8) (world/slot-code w slot how)))] (f)))
 
 ;;; What stops a program: compiled code calls this and it does not return.
@@ -184,7 +186,9 @@
     (_exit 3)))
 
 ;;; Empties a collection: every row in use is so no more, and references to it are to nothing.
-(defn emptied :cc (cc/NativeCc::C) [(header (ptr i64)) (generations (ptr u32))] (-> void) (world/empty! header generations))
+(defn emptied :cc (cc/NativeCc::C) [(header (ptr i64)) (generations (ptr u32))] (-> void)
+  (world/empty! header generations)
+  (nearby/emptied! (cast i64 header)))
 
 ;;; ---- tests -----------------------------------------------------------------------------------
 
