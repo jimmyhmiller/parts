@@ -184,14 +184,18 @@
     (push! kids (read! r slot)))
   (unless (failed? r) (close! r)))
 
+;;; One `:field value`.
+(defn give! [(r (ptr Reader)) (kids (ptr (ArrayList i64)))] (-> void)
+  (let [w (word! r)
+        n (named! r k/GIVE (sub w 1 (len w)))
+        e (read! r "e")]
+    (unless (failed? r) (push! kids (tree/add! (.t r) n [e])))))
+
 ;;; `:field value` as often as it comes, and the closing `)`.
 (defn gives! [(r (ptr Reader)) (kids (ptr (ArrayList i64)))] (-> void)
   (while (and (not (failed? r)) (!= (peek! r) #\)))
     (if (= (peek! r) #\:)
-        (let [w (word! r)
-              n (named! r k/GIVE (sub w 1 (len w)))
-              e (read! r "e")]
-          (unless (failed? r) (push! kids (tree/add! (.t r) n [e]))))
+        (give! r kids)
         (if (or (and (.template r) (accepts? r "give")) (= (peek! r) #\?)) (push! kids (read! r "e"))
             (do (fail! r "a field, `:name`, should be here") (do)))))
   (unless (failed? r) (close! r)))
@@ -223,6 +227,11 @@
         what (if (or (= last #\*) (= last #\?)) (sub written 0 (- (len written) 1)) written)
         wanted (if (starts-with? what "k:") (sub what 2 (len what)) "")]
     (cond
+      ; fields, after whatever else the form holds
+      (and (= wanted "give") (= last #\*))
+        (while (and (not (failed? r)) (or (= (peek! r) #\:) (or (= (peek! r) #\?) (accepts? r wanted))))
+          (if (= (peek! r) #\:) (give! r kids) (push! kids (read! r what))))
+      (and (= wanted "give") (= (peek! r) #\:)) (give! r kids)
       (= last #\*) (while (and (not (failed? r)) (!= (peek! r) #\)) (or (= (len wanted) 0) (= wanted "any") (accepts? r wanted)))
                      (push! kids (read! r what)))
       (= last #\?) (when (!= (peek! r) #\)) (push! kids (read! r what)))

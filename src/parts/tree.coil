@@ -209,9 +209,11 @@
 ;;; The children that are in slot `j` of a node with so many.
 (defn kids-from [(slots (ArrayList k/Slot)) (j i64) (count i64)] (-> Range)
   (let [s (get slots j)] (range (if (< j count) j count) (if (.many s) (if (< j count) count j) (if (< j count) (+ j 1) count)))))
+;;; Whether something of this kind can be in such a slot. A field's value, `:name value`, is
+;;; written and read only where there are to be some.
 (defn can-be? [(kind i64) (slot String)] (-> bool)
   (if (starts-with? slot "k:") (k/stands-for? kind (sub slot 2 (len slot)))
-      (or (= kind k/HOLE) (k/built-in? kind))))
+      (or (= kind k/HOLE) (and (k/built-in? kind) (!= kind k/GIVE)))))
 ;;; Whether nothing is said yet in all of a node.
 (defn blank? [(t (ptr Tree)) (i i64)] (-> bool)
   (let [n (node t i)]

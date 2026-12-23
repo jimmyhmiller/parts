@@ -60,4 +60,22 @@ want "a kind that is used" "$(build/parts "$d" remove Curve | sed "s,^[a-z]* ,,"
 want "a form without end" "$(kind 's/:slots "k:knot\*"/:slots "k:curve"/' | grep -c 'without end')" 1
 want "tests when a kind is wrong" "$(ran | sed 's/;.*//')" "6 tests, 0 failed"
 
+# Values with names, after something else in a form; and a form that would leave them no place.
+rm -r "$d"; mkdir "$d"; cat > "$d.parts" <<'P'
+(part Order (kind
+  (holds
+    (form order :slots "k:line*" :looks "0*" :new "(order)" :is "part" :says "what somebody wants")
+    (form line :slots "e k:give*" :looks "0 1," :new "(line ?)" :typed "line" :place "l" :says "one thing of it"))
+  (means (gives call (function (params) number (do (var sum 0.0) (for-each line 0 (set sum (+ sum (the 0)))) sum))))))
+(part lunch (order (line 2.0 :size 3.0 :big yes) (line 4.0)))
+(part lunch-is (test (expect (lunch) 6.0)))
+P
+build/parts "$d" put < "$d.parts"; rm "$d.parts"
+order() { tr -s ' \n' ' ' < "$(ls "$d"/lunch~*.part)" | sed 's/^(part lunch [0-9a-f]* //'; }
+want "named values after something else" "$(ran | sed 's/;.*//')" "1 tests, 0 failed"
+want "how they are written" "$(order)" "(order (line 2.0 :size 3.0 :big yes) (line 4.0))) "
+sed 's/:slots "e k:give\*"/:slots "e e e"/; s/:looks "0 1,"/:looks "0"/' "$d"/Order~*.part > "$d/new"; cmp -s "$d/new" "$d"/Order~*.part && { echo "the order was not edited"; bad=1; }
+want "a form with no place for named values" "$(build/parts "$d" put < "$d/new" 2>&1 | grep -c 'is still what it was')" 1
+want "how they are written then" "$(order)" "(order (line 2.0 :size 3.0 :big yes) (line 4.0))) "
+
 [ $bad = 0 ] && echo "kinds are right"; exit $bad
