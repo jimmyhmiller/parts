@@ -98,7 +98,7 @@
 (defn target! [(c (ptr C)) (i i64)] (-> (ptr base/Part))
   (let [n (tree/live (.t c) i)]
     (when (and (= (.part n) 0) (< (.member n) 0))
-      (let [p (base/find-name (.b c) (.name n))]
+      (let [p (base/find-for (.b c) (.p c) (.name n))]
         (if (base/there? p) (set! (.part n) (.id p)) (unfound! c (.name n)))))
     (let [p (base/find-id (.b c) (.part n))]
       ; one that is taken out may come back
@@ -395,7 +395,7 @@
     ; `Watch.Chasing`, or only `Chasing` where a Watch is wanted
     (when (= (.part n) 0)
       (match dot
-        (Some [d] (let [p (meant! c (base/find-name (.b c) (sub (.name n) 0 d)) "type")]
+        (Some [d] (let [p (meant! c (base/find-for (.b c) (.p c) (sub (.name n) 0 d)) "type")]
                     (when (base/there? p)
                       (let [v (variant-named p (sub (.name n) (+ d 1) (len (.name n))))]
                         (when (>= v 0) (set! (.part n) (.id p)) (set! (.member n) v))))))

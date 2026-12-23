@@ -185,7 +185,7 @@
       (let [n (tree/live t i)]
         (when (and (= (.atom (k/kind (.kind n))) #\r) (= (.part n) 0) (>= (.member n) 0) (= (tree/find-uid t (.member n)) tree/NONE)) (set! (.member n) -1))))
     (tree/resolve-here! t)
-    (let [(mut none) (ArrayList::new [base/Use] (malloc-allocator))] (base/link-tree! (.b e) t (mut none)))
+    (let [(mut none) (ArrayList::new [base/Use] (malloc-allocator))] (base/link-tree! (.b e) t (mut none) false))
     t))
 (defn finish-node! [(e (ptr Edit)) (t (ptr Tree)) (i i64)] (-> i64)
   (let [(mut l) (ArrayList::new [i64] (malloc-allocator))]

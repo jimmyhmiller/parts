@@ -77,13 +77,21 @@
   (match (get (.by-id b) id) (Some [i] (get (.parts b) i)) (None [] (no-part))))
 
 ;;; The part of this name; none if there is none, or several (one's own goes before the library's).
-(defn find-name [(b (ptr Base)) (name String)] (-> (ptr Part))
+(defn find-name [(b (ptr Base)) (name String)] (-> (ptr Part)) (find-among b name false))
+;;; The part that a name means in part `p`. What comes with the language means its own by it, whatever else
+;;; somebody gives the same name.
+(defn find-for [(b (ptr Base)) (p (ptr Part)) (name String)] (-> (ptr Part)) (find-among b name (in-library? b p)))
+;;; Whether a part comes with the language. What a kind makes of a part is where that part is.
+(defn in-library? [(b (ptr Base)) (p (ptr Part))] (-> bool)
+  (if (= (.made-by p) 0) (.library p)
+      (let [of (find-id b (.made-by p))] (and (there? of) (in-library? b of)))))
+(defn find-among [(b (ptr Base)) (name String) (library bool)] (-> (ptr Part))
   (let [(mut found) (no-part)]
     (match (get (.by-name b) (tree/mix-text 1 name))
       (None [] 0)
       (Some [l] (do (for [i l]
         (let [p (get (.parts b) i)]
-          (when (and (not (.gone p)) (= (.name p) name) (or (not (there? found)) (.library found))) (set! found p)))) 0)))
+          (when (and (not (.gone p)) (= (.name p) name) (or (not library) (in-library? b p)) (or (not (there? found)) (.library found))) (set! found p)))) 0)))
     found))
 
 ;;; Notes that the part at place `i` has this name from now on.
@@ -201,9 +209,9 @@
 ;;; first, then by name. Names of members are found when the part is checked, by type.
 (defn link! [(b (ptr Base)) (p (ptr Part))] (-> void)
   (index-again! p)
-  (link-tree! b (.tree p) (field p uses))
+  (link-tree! b (.tree p) (field p uses) (in-library? b p))
   (when (= (.bound p) 0) (note-bound! p)))
-(defn link-tree! [(b (ptr Base)) (t (ptr tree/Tree)) (uses (ptr (ArrayList Use)))] (-> void)
+(defn link-tree! [(b (ptr Base)) (t (ptr tree/Tree)) (uses (ptr (ArrayList Use))) (library bool)] (-> void)
   (do
     (for [i (range 0 (tree/size t))]
       (let [n (tree/live t i)]
@@ -211,7 +219,7 @@
           (block :done
             (let [u (meant uses n)] (when (!= (.part u) 0) (set! (.part n) (.part u)) (set! (.member n) (.member u)) (return-from :done 0)))
             (when (or (= (.kind n) k/REF) (= (.kind n) k/CALL) (= (.kind n) k/MAKE) (= (.kind n) k/ITS))
-              (let [type (built-in (.name n)) other (find-name b (.name n))]
+              (let [type (built-in (.name n)) other (find-among b (.name n) library)]
                 (cond (> type 0) (set! (.part n) type)
                       (there? other) (set! (.part n) (.id other)))
                 ; `(point)` is a new point, all of it as the shape says

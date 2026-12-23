@@ -1295,32 +1295,49 @@
 (defn saw! [(e (ptr E)) (s (ptr Scope)) (x i64)] (-> void)
   (let [(mut v) (values)] (see! e s x (ty/simple ty/NOTHING) 0 (mut v)) (free! (mut v))))
 
+;;; Which row is the `nth` from the oldest, in a collection that keeps the last `most`.
+(defn nth-kept [(e (ptr E)) (oldest u32) (nth u32) (most i64)] (-> u32)
+  (let [r (whole2 e st/OP-ADD oldest nth)] (select e ty/I64 (compare e ty/I64 st/P-SGE 0 r (number e most)) (whole2 e st/OP-SUB r (number e most)) r)))
+;;; Goes through the rows of a collection, a run of them at a time: rows that are all in use. While none is
+;;; free that is every row, and nothing has to be asked of each; else each row in use is a run by itself.
+;;; What is done with a row may set others free. So after each, there have to be as many free as when
+;;; the run began: something the backend knows by itself where nothing is set free.
 (defn rows! [(e (ptr E)) (s (ptr Scope)) (i i64) (j i64) (x i64) (g (ptr Gathered)) (next (ptr Join)) (done (ptr Join))] (-> void)
-  (let [id (.part (tree/node (.t s) (kid s x 0))) h (home! e id) high (header e h 0) at (variable! e ty/I64) most (.limit h)
+  (let [id (.part (tree/node (.t s) (kid s x 0))) h (home! e id) high (header e h 0) at (variable! e ty/I64) end (variable! e ty/I64) most (.limit h)
         ; where the oldest is, in one that keeps the last so many
         oldest (if (= most 0) (no-value) (select e ty/I64 (is e high most) (header e h 2) (number e 0)))
-        (mut head) (join e) (mut body) (join e) (mut gaps) (join e) (mut there) (join e) (mut on) (join e) (mut q) (places)]
+        (mut head) (join e) (mut body) (join e) (mut gaps) (join e) (mut on) (join e) (mut there) (join e) (mut run) (join e) (mut free) (join e) (mut more) (join e) (mut q) (places)]
     (define! e at (number e 0))
     (go-round! e (mut head))
     (land! e (mut head))
-    (let [nth (used e at)]
-      (choose! e (compare e ty/I64 st/P-SLT 0 nth high) (mut body) next)
-      (land! e (mut body))
-    (let [row (if (= most 0) nth
-                  (let [r (whole2 e st/OP-ADD oldest nth)] (select e ty/I64 (compare e ty/I64 st/P-SGE 0 r (number e most)) (whole2 e st/OP-SUB r (number e most)) r)))]
-      ; a row can be free only if there are free ones
-      (choose! e (header e h 1) (mut gaps) (mut there))
+    (choose! e (compare e ty/I64 st/P-SLT 0 (used e at) high) (mut body) next)
+    (land! e (mut body))
+    ; all of them may have gone at once
+    (choose! e (compare e ty/I64 st/P-SLT 0 (used e at) (header e h 0)) (mut there) next)
+    (land! e (mut there))
+    (let [unused (header e h 1)]
+      (define! e end high)
+      (choose! e unused (mut gaps) (mut run))
       (land! e (mut gaps))
-      (choose! e (whole2 e st/OP-AND (half e h (generation-at e h row) 0) (number e 1)) (mut there) (mut on))
-      (land! e (mut there))
-      (home-places! h row (mut q))
-      (bind! e s (.uid (tree/node (.t s) x)) (mut q) row id)
-      (when (!= (.watch e) 0)
-        (let [(mut v) (values)] (push! (mut v) row) (see! e s x (ty/simple ty/WHOLE) 0 (mut v)) (free! (mut v))))
-      (stage! e s i (+ j 1) g (mut on) done)
-      (land! e (mut on))
-      (define! e at (whole2 e st/OP-ADD nth (number e 1)))
-      (go! e (mut head))))
+      (let [nth (used e at)
+            row (if (= most 0) nth (nth-kept e oldest nth most))]
+        (define! e end (whole2 e st/OP-ADD nth (number e 1)))
+        (choose! e (whole2 e st/OP-AND (half e h (generation-at e h row) 0) (number e 1)) (mut run) (mut free)))
+      (land! e (mut free))
+      (define! e at (used e end))
+      (go! e (mut head))
+      (land! e (mut run))
+      (let [nth (used e at) row (if (= most 0) nth (nth-kept e oldest nth most))]
+        (home-places! h row (mut q))
+        (bind! e s (.uid (tree/node (.t s) x)) (mut q) row id)
+        (when (!= (.watch e) 0)
+          (let [(mut v) (values)] (push! (mut v) row) (see! e s x (ty/simple ty/WHOLE) 0 (mut v)) (free! (mut v))))
+        (stage! e s i (+ j 1) g (mut on) done)
+        (land! e (mut on))
+        (define! e at (whole2 e st/OP-ADD nth (number e 1)))
+        (choose! e (compare e ty/I64 st/P-SLT 0 (used e at) (used e end)) (mut more) (mut head))
+        (land! e (mut more))
+        (choose! e (whole2 e st/OP-AND (compare e ty/I64 st/P-EQ 0 (header e h 1) unused) (compare e ty/I64 st/P-SLT 0 (used e at) (header e h 0))) (mut run) (mut head))))
     (set! (.looping e) (- (.looping e) 1))
     (free! (mut q))))
 

@@ -1,0 +1,33 @@
+; The small game of GUIDE.md without its picture, with ROWS drops, each frame done TIMES over.
+; bench/drops.sh puts numbers in for those two, and compares it with bench/drops.c.
+(part score (one whole forever 0))
+(part basket (one number forever 400))
+(part Drop (shape (field at#1 point) (field speed#2 number)))
+(part drops (collection Drop forever (stored rows)))
+(part held-left (one yes-no forever no))
+(part held-right (one yes-no forever yes))
+(part fill (function (params) nothing
+  (pipe (range i 0 ROWS) (each (add drops (Drop :at (at (between 0 640) (between -400 400)) :speed (between 1 5)))))))
+(part caught (function (params (param d Drop)) yes-no
+  (and (> (. (. d at) y) 370) (< (abs (- (. (. d at) x) basket)) 50))))
+(part frame (function (params) nothing
+  (do
+    (if held-left (set basket (- basket 6)))
+    (if held-right (set basket (+ basket 6)))
+    (if (> basket 640) (set basket 0))
+    (pipe (from d drops)
+      (each
+        (set (. (. d at) y) (+ (. (. d at) y) (. d speed)))
+        (if (> (. (. d at) y) 400) (set (. d at) (at (between 0 640) 0)))
+        (if (caught d) (do (set score (+ score 1)) (set (. d at) (at (between 0 640) 0)))))))))
+(part frames (one whole forever 0))
+(part play (function (params) nothing
+  (do
+    (if (= frames 0) (fill))
+    (set frames (+ frames 1))
+    (pipe (range k 0 TIMES) (each (frame)))
+    (set across (pipe (from d drops) (let x (precise-of (. (. d at) x))) (sum x)))
+    (set along (pipe (from d drops) (let y (precise-of (. (. d at) y))) (sum y))))))
+(part across (one precise forever 0.0))
+(part along (one precise forever 0.0))
+(part precise-of (function (params (param x number)) precise (number-of x)))

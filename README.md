@@ -53,4 +53,5 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 `bench/size.sh 100 1000 10000` says how long each key and each frame take in programs of so many parts, how
 long opening does, and how much memory it takes (processor time of the editor, by `parts FOLDER speed STEPS…`).
 
+`bench/drops.py` compares the small game without its picture with the same in C, at 1,000, 10,000 and 100,000 rows.
 `bench/guards.parts` is the stress level, and `bench/guards.c` the same program in C.
