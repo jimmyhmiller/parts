@@ -42,6 +42,12 @@ by expect grows '(test (expect (+ (grow 2) 1) 6))' 'type:function grow' key:ente
 by states Door '(machine (change d Ball) (state Closed#1 (on knock (to Open)) (on push (to Open))) (state Open#2 (after 2 (to Closed))) (state Broken#3))' 'type:shape Ball' key:enter 'type:n: whole' key:enter key:escape 'type:machine Door' key:enter type:d key:tab type:Ball key:tab 'type:Closed on knock Open' key:enter 'type:on push Open' key:enter 'type:Open after 2 Closed' key:enter 'type:state Broken' key:escape &
 by one-line play '(function nothing (do (if (> score 1) (set score 0) (set score 9)) (if (> score 2) (do (set score (- score 1)) (set score (* score 3)))) (set score 3)))' "$counts" $cell type:play key:enter 'type:if score > 1 then score = 0' key:enter 'type:else score = 9' key:enter 'type:if score > 2 then' key:enter 'type:score -= 1' key:enter 'type:score *= 3' key:enter key:enter 'type:score = 3' key:escape &
 by either f '(function (params (param x number)) number (if (> x 1) 2 3))' 'type:function f' key:enter 'type:x: number' key:tab type:number key:tab 'type:if x > 1 then 2' key:enter type:3 key:escape &
+lamp=('type:shape Lamp' key:enter 'type:mode: Light' key:enter key:escape 'type:machine Light' key:enter type:l key:tab type:Lamp key:tab)
+# an event is said where the states are, before or after them
+by event-first Light '(machine (change l Lamp) (events (event press#2)) (state Red#1 (after 2 (to Green))) (state Green#3 (after 3 (to Red)) (on press (to Red))))' "${lamp[@]}" 'type:event press' key:enter 'type:Red after 2 Green' key:enter 'type:Green after 3 Red' key:enter 'type:on press Red' key:escape &
+by event-later Light '(machine (change l Lamp) (events (event press#2) (event hit#3)) (state Red#1 (after 2 (to Green))) (state Blue#4 (after 1 (to Red))))' "${lamp[@]}" 'type:Red after 2 Green' key:enter 'type:event press' key:enter 'type:event hit' key:enter 'type:Blue after 1 Red' key:escape &
+# expecting something that is a yes or no is expecting a yes
+by holds t '(test (do (expect (> 3 2) yes) (expect (> 3 4) no)))' 'type:test t' key:enter 'type:expect 3 > 2' key:enter 'type:expect 3 > 4 to be no' key:escape &
 # a whole small game: catch what falls
 by game play '(function nothing (do (if (. held left) (set basket (- basket 6))) (if (. held right) (set basket (+ basket 6))) (pipe (from d drops) (each (set (. (. d at) y) (+ (. (. d at) y) (. d speed))) (if (and (> (. (. d at) y) 370) (< (abs (- (. (. d at) x) basket)) 50)) (set score (+ score 1))) (if (> (. (. d at) y) 400) (set (. d at) (at (between 0 640) 0))) (draw-disc (. d at) 10 (rgb 0.3 0.6 1)))) (draw-box (at (- basket 50) 380) (at 100 12) (rgb 1 1 1)) (draw-number (at 20 20) 24 score (rgb 1 1 1))))' \
   'type:cell score' key:enter type:number key:tab type:0 key:escape 'type:cell basket' key:enter type:number key:tab type:400 key:escape \
@@ -55,4 +61,4 @@ near() {   # cards that are opened one after another are beside each other, also
   far=$(awk '$1 != "view" {n++; if ($2>3000||$2<-3000||$3>3000||$3<-3000) f++} END{print n+0, f+0}' "$t/near/.canvas")
   if [ "$far" = "3 0" ]; then echo "near: ok"; else echo "near: wrong"; echo "  cards, and how many are far away: $far"; fi; }
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 32 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 35 ok"

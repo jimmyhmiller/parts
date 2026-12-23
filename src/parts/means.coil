@@ -177,6 +177,11 @@
 ;;; Something that a kind has to say of a part of it, at node `at`.
 (defstruct Said [(at i64) (says String) (gap bool)])
 
+;;; That nothing of the form TO has this name, and what can be typed to have one.
+(defn none-here [(to String) (name String)] (-> String)
+  (let [a (malloc-allocator) i (k/kind-named to) typed (if (< i 0) "" (.typed (looks/look-of i)))]
+    (if (= (len typed) 0) (format a "there is no {} `{}` here" to name)
+        (format a "there is no {} `{}` here: `{} {}`, on a line of its own, makes one" to name typed name))))
 ;;; All that is wrong with part `p`, of kind `kind`, by what the kind's `checks` say; and first,
 ;;; names in it that nothing has.
 (defn faults! [(kind (ptr base/Part)) (p (ptr base/Part)) (out (ptr (ArrayList Said))) (faults (ptr (ArrayList Said)))] (-> void)
@@ -186,7 +191,7 @@
       (let [n (tree/node t i) to (k/refers (.kind n))]
         (when (and (> (len to) 0) (< (.member n) 0))
           (push! out (if (= (.name n) "?") (Said :at i :says (format (malloc-allocator) "which {} is still to be said" to) :gap true)
-                         (Said :at i :says (format (malloc-allocator) "there is no {} `{}` here" to (.name n)) :gap false))))))
+                         (Said :at i :says (none-here to (.name n)) :gap false))))))
     (let [(mut x) (X :k (.tree kind) :p t :t (cast (ptr Tree) 0) :id (.id p) :root (base/root p) :note tree/NONE :faults faults :same (ArrayList::new [Same] (malloc-allocator)))
           checks (tree/kid (.tree kind) (base/root kind) 4)]
       (for [i (range 0 (tree/kid-count (.tree kind) checks))] (fault! (mut x) (tree/kid (.tree kind) checks i) (base/root p) out))

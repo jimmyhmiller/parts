@@ -329,10 +329,15 @@
         (if (= (.tag want) ty/NOTHING) want (if (ty/known? a) a b)))))
 
 ;;; The steps of node `i` from child `from` on. The last gives the value.
+;;; What a line comes to that nobody asks for: most likely something else was meant.
+(defn unasked! [(c (ptr C)) (i i64)] (-> void)
+  (gap! c i (if (= (.whole (tree/node (.t c) i)) ops/EQUAL) "this only compares, and nothing asks for it: `a: b` sets a, and `expect a = b` checks it"
+                "nothing asks for what this comes to")))
 (defn do! [(c (ptr C)) (i i64) (from i64) (want Type)] (-> Type)
   (let [n (kids-of c i) (mut last) (nothing)]
     (for [j (range from n)]
-      (set! last (expr! c (kid c i j) (if (= j (- n 1)) want (nothing)))))
+      (set! last (expr! c (kid c i j) (if (= j (- n 1)) want (nothing))))
+      (when (and (= (kind c (kid c i j)) k/OP) (or (< j (- n 1)) (= (.tag want) ty/NOTHING))) (unasked! c (kid c i j))))
     (when (and (>= from n) (and (ty/known? want) (!= (.tag want) ty/NOTHING))) (wrong! c i "there is nothing here to give a value") 0)
     last))
 

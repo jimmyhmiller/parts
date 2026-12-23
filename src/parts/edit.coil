@@ -317,7 +317,7 @@
             (land! e from)))
       (and (= slot "k:any") (or (text/number-word? w) (= (get w 0) #\"))) (let [new (expression! e i w false slot)] (become! e i new) (land! e new))
       (and (= slot "k:give") (or (text/number-word? w) (= (get w 0) #\"))) (in-order! e i w)
-      (and (starts-with? slot "k:") (and (< made 0) (or (further-out! e i w) (into-above! e i w)))) (do)
+      (and (starts-with? slot "k:") (and (< made 0) (or (into-group! e i w) (further-out! e i w) (into-above! e i w)))) (do)
       (and (starts-with? slot "k:") (< made 0)) (fill-inner! e i w (sub slot 2 (len slot)))
       (and (>= made 0) (not scoped))
         (let [new (graft! e (if (and (= (.where (looks/look-of made)) #\p) (!= in k/PIPE)) (format a "(pipe {})" (.fresh (looks/look-of made))) (.fresh (looks/look-of made))))]
@@ -335,6 +335,26 @@
                   (to-first-gap! e new))
               (if (= (kind e new) k/OP) (to-first-gap! e new) (land! e new)))))))
 
+;;; On a line, a word that makes one of a group that what these lines are in has: `event` among the
+;;; states of a machine, or their moves. The line is then none, unless there must be one.
+(defn into-group! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
+  (if (not (line? e i)) false
+      (let [line (up e i) (mut x) line (mut new) tree/NONE]
+        (while (and (= new tree/NONE) (!= x tree/NONE))
+          (for [n (range 0 (kid-count e x))]
+            (let [g (kid e x n) slot (list-slot (kind e g))]
+              (when (and (= new tree/NONE) (and (!= g line) (and (group? (kind e g)) (starts-with? slot "k:"))))
+                (let [made (kind-typed e w slot (kind e g))]
+                  ; a template's own words fit anywhere, so no group is the one they are for
+                  (when (and (>= made 0) (not (k/template? made)))
+                    (set! new (graft! e (.fresh (looks/look-of made))))
+                    (add! e g new))))))
+          (set! x (up e x)))
+        (if (= new tree/NONE) false
+            (do
+              (when (block :others (for [c (range 0 (kid-count e line))] (when (and (!= (kid e line c) i) (= (slot-of e (kid e line c)) (slot-of e i))) (return-from :others true))) false) (take-out! e i))
+              (to-first-gap! e new)
+              true)))))
 ;;; On a new line, what belongs in a list further out goes there, after what these lines are in: a
 ;;; word that makes one there (`state`), or the name of something that is such a one, since
 ;;; something refers to it so (`Open`, after `go Open`). False if there is none.
@@ -538,6 +558,8 @@
       (cond
         (= (len w) 0) (do)
         (= w "-") (when (!= (slot-of e i) "k:any") (before! e ops/NEGATE))
+        ; `event press`, where the name of a state was to come
+        (and (.atom e) (and (and (= (atom-of e i) #\b) (starts-with? (slot-of e i) "k:")) (and (= (.name (node e i)) "?") (into-group! e i w)))) (do)
         (.atom e) (when (or (text/name? w) (or (= (atom-of e i) #\t) (or (= (atom-of e i) #\w) (= w "@")))) (name-it! e i w))
         (!= (kind e i) k/HOLE) (after-word! e i w applied)
         ; `add to dots`, as it reads: what stands before this place is there already
@@ -1103,10 +1125,20 @@
   (let [wrote (and (.writing e) (> (len (word e)) 0))]
     (commit! e false)
     ; a word that brought holes of its own is gone on with in the first of them
+    ; `expect a > b` says all there is to say: that it holds
+    (when wrote (holds! e))
     ; `then` and Enter: its lines begin here
     (cond (and (hole-here? e) (or wrote (and (!= (up e (.cur e)) tree/NONE) (in-line? e (up e (.cur e)))))) (when (= (slot-of e (.cur e)) "s") (clear! (field e lines)))
           (and (or wrote (!= (kind e (.cur e)) k/HOLE)) (end-lines! e)) (do)
           :else (do (clear! (field e lines)) (new-line! e)))))
+;;; In a test, what is expected of something that is a yes or no is yes, if nothing else is said.
+(defn holds! [(e (ptr Edit))] (-> void)
+  (let [(mut x) (if (= (kind e (.cur e)) k/EXPECT) (kid e (.cur e) 0) (.cur e))]
+    (while (and (!= (up e x) tree/NONE) (!= (kind e (up e x)) k/EXPECT)) (set! x (up e x)))
+    (let [p (up e x)]
+      (when (and (!= p tree/NONE) (and (= (place e x) 0) (and (= (kind e (kid e p 1)) k/HOLE) (or (= (kind e x) k/IN) (and (= (kind e x) k/OP) (= (.gives (ops/op (.whole (node e x)))) #\b))))))
+        (let [yes (new! e (tree/blank k/YES))] (put! e (kid e p 1) yes) (land! e yes)))))
+  (do))
 ;;; `if a then b`, Enter: what comes is another line after all of it. With an Enter after `then`, or
 ;;; before it, it has lines of its own, and is gone on with. True if something in it is still to be
 ;;; said, and the cursor there.
@@ -1137,7 +1169,7 @@
       ; something that is a list with nothing in it yet gets its first
       (and (not (.atom e)) (and (= (kid-count e i) 0) (and (!= (kind e i) k/HOLE) (looks/lines-at? (kind e i) LAST)))) (own-line! e)
       ; in no list of lines: a first line of its own, or else on to what is still to be said
-      (= x tree/NONE) (when (not empty) (let [before (kid-count e i)] (own-line! e) (when (= (kid-count e i) before) (next-gap! e (.root (field e d))) (do))))
+      (= x tree/NONE) (when (not empty) (let [before (kid-count e i)] (own-line! e) (when (= (kid-count e i) before) (unless (next-gap! e (.root (field e d))) (line-around! e i)))))
       (and (not empty) (next-gap! e x)) (do)
       (line? e x) (let [slot (slot-of e x) p (up e x) new (blank! e slot)]
                     (insert! e p (+ (place e x) 1) new)
@@ -1149,6 +1181,12 @@
 ;;; When a part is left: a line that was begun with nothing in it is taken out, as Enter does.
 ;;; Whether there was one.
 (defn end-line! [(e (ptr Edit))] (-> bool)
+  (begin! e)
+  (holds! e)
+  (let [said (.dirty e)]
+    (end! e)
+    (or (end-empty! e) said)))
+(defn end-empty! [(e (ptr Edit))] (-> bool)
   (let [t (.tree e) i (tree/find-uid t (.uid (.at e)))]
     (if (or (.atom (.at e)) (or (= i tree/NONE) (or (!= (tree/kind-of t i) k/HOLE) (= i (.root t))))) false
         (do
@@ -1197,6 +1235,12 @@
                     at))))
 ;;; A first line in a list that has none.
 (const LAST 1000)      ; further on than any child that is there: what a list goes on with
+;;; Another line at the end of the list that what `i` is in has: a state, after an event.
+(defn line-around! [(e (ptr Edit)) (i i64)] (-> void)
+  (let [(mut p) (up e i)]
+    (while (and (!= p tree/NONE) (not (and (starts-with? (list-slot (kind e p)) "k:") (looks/lines-at? (kind e p) LAST)))) (set! p (up e p)))
+    (when (!= p tree/NONE) (let [h (hole! e)] (add! e p h) (land! e h))))
+  (do))
 (defn own-line! [(e (ptr Edit))] (-> void)
   (let [i (.cur e) slot (list-slot (kind e i))]
     (when (and (> (len slot) 0) (looks/lines-at? (kind e i) LAST)) (let [h (hole! e)] (add! e i h) (land! e h))))
