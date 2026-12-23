@@ -63,6 +63,7 @@ the file itself has the new text from the next frame on. `tests/shopping.parts` 
 | `./check-kinds.sh` | parts of kinds, changing a kind in use, and that machines do what they always did |
 | `./check-changing-kinds.sh [seed]` | random keys in kinds with all that follows, then undone |
 | `./check-editor.sh [seed]` | types every part again from nothing, and presses random keys |
+| `./check-access.sh [seed]` | a build that stops at any access outside of a list, through all of the kinds of checks here |
 | `./check-by-hand.sh` | makes small things from nothing with the keys someone would press |
 | `./check-guide.py` | types [the guide](GUIDE.md) into an empty codebase, and compares each step with what it says |
 | `./check-hands.sh [seed]` | random keys and mouse in the whole window |

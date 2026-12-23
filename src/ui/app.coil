@@ -188,7 +188,7 @@
       (set! (.old c) true)
       (when (.writing (.ed c)) (edit/key! (.ed c) edit/WORD-ENDS) (changed! w (.focus w)) (learn! w (.focus w)))
       (when (edit/end-line! (.ed c)) (changed! w (.focus w)))))
-  (clear! (field w offers))
+  (no-offers! w)
   (set! (.held w) 0)
   (set! (.focus w) -1))
 (defn focus! [(w (ptr Window)) (i i64)] (-> void)
@@ -290,9 +290,10 @@
         (unless (engine/passed? (engine/outcome-of (.e w) (.id p))) (set! bad (+ bad 1)))))
     (set! (.tests w) n) (set! (.failed w) bad)))
 
+;;; Nothing is offered, and so none of it is chosen.
+(defn no-offers! [(w (ptr Window))] (-> void) (clear! (field w offers)) (set! (.offered w) -1))
 (defn offer! [(w (ptr Window))] (-> void)
-  (clear! (field w offers))
-  (set! (.offered w) -1)
+  (no-offers! w)
   (when (and (>= (.focus w) 0) (not (view? (card-at w (.focus w)))))
     (let [c (card-at w (.focus w))]
       (when (or (.writing (.ed c)) (edit/gap? (.ed c) (.at (.ed c))))

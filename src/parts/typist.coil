@@ -37,11 +37,14 @@
 
 (defn here [(y (ptr Typist))] (-> Spot) (.at (.e y)))
 (defn mine [(y (ptr Typist))] (-> (ptr Tree)) (.tree (.e y)))
+;;; Whether what has this number is a hole. Nothing may have it: then it is none.
+(defn a-hole? [(y (ptr Typist)) (uid i64)] (-> bool)
+  (let [i (tree/find-uid (mine y) uid)] (and (!= i tree/NONE) (= (tree/kind-of (mine y) i) k/HOLE))))
 (defn child [(y (ptr Typist)) (uid i64) (n i64)] (-> i64)
   (let [t (mine y) i (tree/find-uid t uid)]
     (if (or (= i tree/NONE) (>= n (tree/kid-count t i))) -1 (.uid (tree/node t (tree/kid t i n))))))
 (defn hole-here? [(y (ptr Typist)) (uid i64) (n i64)] (-> bool)
-  (let [at (here y)] (and (not (.atom at)) (and (= (.uid at) (child y uid n)) (= (tree/kind-of (mine y) (tree/find-uid (mine y) (.uid at))) k/HOLE)))))
+  (let [at (here y)] (and (not (.atom at)) (and (= (.uid at) (child y uid n)) (a-hole? y (.uid at))))))
 ;;; Whether it is at the name of that child, which is still to be said.
 (defn unnamed-here? [(y (ptr Typist)) (uid i64) (n i64)] (-> bool)
   (let [at (here y)] (and (.atom at) (and (= (.uid at) (child y uid n)) (tree/unsaid? (tree/node (mine y) (tree/find-uid (mine y) (.uid at))))))))
@@ -138,7 +141,7 @@
       (cond
         ; the first can be there already, with nothing said in it
         (unnamed-here? y uid n) (pieces! y (tree/kid t i n) (child y uid n))
-        (and (= n from) (and (>= (child y uid n) 0) (!= (tree/kind-of (mine y) (tree/find-uid (mine y) (child y uid n))) k/HOLE))) (pieces! y (tree/kid t i n) (child y uid n))
+        (and (= n from) (and (>= (child y uid n) 0) (not (a-hole? y (child y uid n))))) (pieces! y (tree/kid t i n) (child y uid n))
         ; or a place for it, further on
         (and (= n from) (>= (child y uid n) 0)) (do (until! y edit/TAB uid n) (fill! y (tree/kid t i n)))
         :else (do (until! y edit/ENTER uid n) (fill! y (tree/kid t i n))))))
@@ -214,7 +217,8 @@
             (= (.what p) looks/ATOM)
               ; a name, and what is in brackets after it
               (let [list (bracketed (.kind n)) whose (if (= list 1) (tree/kid t i 0) i) has (and (>= list 0) (> (tree/kid-count t whose) 0))]
-                (unless (= (tree/kind-of (mine y) (tree/find-uid (mine y) uid)) k/HOLE) (to-atom! y (if (= (.kind n) k/STORED) edit/RIGHT edit/TAB) uid))
+                ; where nothing is yet, what is typed makes it, and there is no name to go to
+                (unless (or (= (tree/find-uid (mine y) uid) tree/NONE) (a-hole? y uid)) (to-atom! y (if (= (.kind n) k/STORED) edit/RIGHT edit/TAB) uid))
                 (write! y (atom-text n))
                 (if has
                     (do (write! y "(") (beside! y whose 0 (around y)) (write! y ")") (set! done 0))
@@ -230,7 +234,7 @@
               (when (> (tree/kid-count t i) (.kid p))
                 (when (and (> (len trigger) 0) (< (child y uid (.kid p)) 0)) (write! y trigger) (write! y " "))
                 ; a place for it that is there already, after something else that was typed
-                (when (and (>= (child y uid (.kid p)) 0) (= (tree/kind-of (mine y) (tree/find-uid (mine y) (child y uid (.kid p)))) k/HOLE)) (until! y edit/TAB uid (.kid p)))
+                (when (and (>= (child y uid (.kid p)) 0) (a-hole? y (child y uid (.kid p)))) (until! y edit/TAB uid (.kid p)))
                 (beside! y i (.kid p) uid))
             :else (do))
           (do)))))
