@@ -14,9 +14,7 @@
 (import "coil.hashmap" :use [HashMap])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
-(import "native.cir" :as cir)
-(import "native.cir-rounds" :as cir-rounds)
-(import "native-backend.jit.code" :as code)
+(import "stogir" :as st)
 (import "parts.kinds" :as k)
 (import "parts.tree" :as tree)
 (import "parts.means" :as means)
@@ -65,7 +63,7 @@
   [(b (ptr Base))
    (w (ptr world/World))
    (q (ptr run/Processes))
-   (maker (ptr code/Maker))
+   (maker (ptr st/Maker))
    (sides (HashMap Side u64))
    (users (HashMap u64 (ptr (ArrayList i64))))  ; who read a part: a part's place * 2, a unit's * 2 + 1
    (units (ArrayList (ptr Unit)))               ; by slot * 2 + how
@@ -89,7 +87,7 @@
 (defn engine [(b (ptr Base))] (-> (ptr Engine))
   (let [w (world/new-world) q (run/processes w)
         e (alloc/box! (malloc-allocator) Engine
-            (Engine :b b :w w :q q :maker (code/maker) :sides (HashMap::new [Side u64] (malloc-allocator))
+            (Engine :b b :w w :q q :maker (st/maker) :sides (HashMap::new [Side u64] (malloc-allocator))
                     :users (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :units (ArrayList::new [(ptr Unit)] (malloc-allocator))
                     :names (HashMap::new [u64 i64] (malloc-allocator)) :todo (ArrayList::new [i64] (malloc-allocator))
                     :unchecked (ArrayList::new [i64] (malloc-allocator)) :spoilt (ArrayList::new [i64] (malloc-allocator))
@@ -425,24 +423,24 @@
 (defn compile! [(e (ptr Engine)) (slot i64) (how i64)] (-> (ptr Unit))
   (let [i (+ (* 2 slot) how)]
     (let [u (unit-for! e slot how) named (get (.named (.w e)) slot) part (base/find-id (.b e) (.part named))
-          (mut f) (cir/Func::new) fp (p/cast (ptr cir/Func) (mut f)) (mut settled) true (mut r) (ty/reads (.b e) (fnptr-of say))
+          fp (st/func) (mut settled) true (mut r) (ty/reads (.b e) (fnptr-of say))
           level (if (= how world/PLAIN) 0 2)]     ; what is only tested or watched is not worth optimizing
       (check! e part (mut settled))
       (set! (.watch u) (if (= how world/PLAIN) (room-for! e part) 0))
       (ty/note! (mut r) (.id part) ty/BODY)
       (when (and (= (.which named) world/BEGIN) (!= (base/root-kind part) k/REGION)) (ty/note! (mut r) (.id part) ty/ADDRESS))
       (let [(mut m) (emitter e fp (cast (ptr ty/Reads) (mut r)) how (.watch u) (cast (ptr emit/Whole) 0))]
-        (when (= level 2) (set! (.rounds m) (code/tests! (.maker e) fp)))
-        (let [t0 (worked) _ (emit-it! (mut m) part (.which named)) _ (rounds! (mut m)) t1 (worked) _ (do (code/mapping! (.maker e) fp level) 0) made (code/compile! (.maker e) fp level)]
+        (when (= level 2) (set! (.rounds m) (st/tests! (.maker e) fp)))
+        (let [t0 (worked) _ (emit-it! (mut m) part (.which named)) _ (rounds! (mut m)) t1 (worked) _ (do (st/mapping! (.maker e) fp level) 0) made (st/compile! (.maker e) fp level)]
           (set! (.emitting e) (+ (.emitting e) (- t1 t0)))
           (set! (.coding e) (+ (.coding e) (- (worked) t1)))
-          (set! (.values e) (+ (.values e) (cast i64 (cir/value-count fp))))
-          (when (> (len (.reloc-at made)) 0) (panic "the code of {} asks for something it was not given" (.name part)))
-          (let [piece (world/put-code! (.w e) (slice (.code made)))]
+          (set! (.values e) (+ (.values e) (cast i64 (st/value-count fp))))
+          (when (> (st/asks made) 0) (panic "the code of {} asks for something it was not given" (.name part)))
+          (let [piece (world/put-code! (.w e) (st/code-of made))]
             (world/set-slot! (.w e) slot how (world/code-at (.w e) piece))
             (world/drop-code! (.w e) (.piece u))
             (set! (.piece u) piece)))
-        (cir/func-free! fp)
+        (st/free-func! fp)
         (free! (mut (.places m))) (free! (mut (.within m)))
         (free! (field u reads)) (free! (field u called))
         (set! (.reads u) (.all r))
@@ -486,15 +484,15 @@
 (defn watched? [(e (ptr Engine)) (p (ptr Part))] (-> bool) (match (get (.rooms e) (.id p)) (Some [_] true) (None [] false)))
 
 ;;; What makes a function's CIR.
-(defn emitter [(e (ptr Engine)) (f (ptr cir/Func)) (reads (ptr ty/Reads)) (how i64) (watch i64) (whole (ptr emit/Whole))] (-> emit/E)
+(defn emitter [(e (ptr Engine)) (f (ptr st/Func)) (reads (ptr ty/Reads)) (how i64) (watch i64) (whole (ptr emit/Whole))] (-> emit/E)
   (emit/E :f f :b (.b e) :w (.w e) :reads reads :how how :dead false :places (ArrayList::new [emit/Place] (malloc-allocator))
           :within (ArrayList::new [u64] (malloc-allocator)) :spent 0 :watch watch
           :stop (cast i64 (p/cast (ptr i8) (fnptr-of run/stopped))) :empty (cast i64 (p/cast (ptr i8) (fnptr-of run/emptied)))
-          :rounds (cast (ptr cir-rounds/Rounds) 0) :looping 0 :whole whole :called (ArrayList::new [i64] (malloc-allocator))))
+          :rounds (cast (ptr st/Rounds) 0) :looping 0 :whole whole :called (ArrayList::new [i64] (malloc-allocator))))
 
 ;;; Has what the loops of a finished function only read be read before them.
 (defn rounds! [(m (ptr emit/E))] (-> i64)
-  (when (!= (cast i64 (.rounds m)) 0) (cir-rounds/lower! (.rounds m)))
+  (when (!= (cast i64 (.rounds m)) 0) (st/lower! (.rounds m)))
   0)
 
 (defn emit-it! [(m (ptr emit/E)) (part (ptr Part)) (which i64)] (-> i64) (emit/emit! m part which) 0)
@@ -668,4 +666,4 @@
   (for [i (range 0 run/MAILBOXES)] (run/end! (.q e) i))
   (run/close! (.q e))
   (run/munmap (cast (ptr i8) (.at (.w e))) (cast u64 world/SIZE))
-  (code/free-maker! (.maker e)))
+  (st/free-maker! (.maker e)))

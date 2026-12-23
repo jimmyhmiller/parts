@@ -24,6 +24,7 @@
 ;;; identities that nothing in the part has; and names in it mean what they mean where the kind
 ;;; is, not where the part is.
 (module parts.means)
+(import "coil.math" :use [max min])
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :use [StringBuilder format])

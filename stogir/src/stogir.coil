@@ -1,0 +1,149 @@
+;;; Stogir as Parts uses it: making a function's CIR, compiling it, and putting what was compiled
+;;; in an object file.
+;;;
+;;; This is a unit: it is compiled once, and Parts is built against what it exports. For that to
+;;; hold, nothing exported may name a type of the backend, or whoever imports this would have to
+;;; load the backend to know it. So a function, a compiler and a file are only pointers here.
+(module stogir)
+(import "coil.alloc" :use [malloc-allocator box! destroy])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.cir-rounds" :as cir-rounds)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.machine" :as machine)
+(import "native-backend.rt.image" :as image)
+(import "native-backend.a64.macho" :as macho)
+(export
+  ; a function's CIR
+  Func func free-func! finish! none value-count constant? constant-of
+  arg! const! iconst! op1! op2! op3! load-mem! store-mem! access! alloca!
+  new-var! def-var! use-var! new-block! set-block! mark-cold!
+  br! condbr! ret! ret0! unreachable! call! call-result
+  ; compiling it
+  Maker maker free-maker! name! gives! gives-half! Rounds tests! loop! lower! mapping!
+  Compiled compile! code-of asks
+  ; an object file
+  File file symbol! add-function! add-data! add-pointer! finish-file
+  ; operations, types and predicates
+  OP-ADD OP-SUB OP-MUL OP-SDIV OP-SREM OP-NEG OP-AND OP-OR OP-XOR OP-SHL OP-LSHR OP-PTRADD
+  OP-FADD OP-FSUB OP-FMUL OP-FDIV OP-FNEG OP-FABS OP-FSQRT OP-FMIN OP-FMAX OP-FRINT
+  OP-FPEXT OP-FPTRUNC OP-FPTOSI OP-SITOFP OP-ICMP OP-FCMP OP-SELECT
+  T-VOID T-I64 T-F32 T-F64
+  P-EQ P-NE P-SLT P-SLE P-SGT P-SGE F-OEQ F-UNE F-OLT F-OLE F-OGT F-OGE)
+
+(defstruct Func [(opaque i64)])
+(defstruct Maker [(opaque i64)])
+(defstruct Rounds [(opaque i64)])
+(defstruct Compiled [(opaque i64)])
+(defstruct File [(opaque i64)])
+
+;;; ---- the numbers of the backend ------------------------------------------------------------
+
+;;; (passed-on MODULE NAME…): the backend's constants, under the same names. They are made by a
+;;; macro because a unit writes what a macro made as its value, and what is written by hand as it
+;;; is written, which would name the backend.
+(defn passed-on [(module Code) & (names Code)] (-> Code)
+  (let [(mut out) (primitive/code-list-new)]
+    (for [name names] (push! (mut out) `(const ~name ~(primitive/datum->syntax module (primitive/code-symbol module "/" name)))))
+    `(do ~@out)))
+(passed-on cop
+  OP-ADD OP-SUB OP-MUL OP-SDIV OP-SREM OP-NEG OP-AND OP-OR OP-XOR OP-SHL OP-LSHR OP-PTRADD
+  OP-FADD OP-FSUB OP-FMUL OP-FDIV OP-FNEG OP-FABS OP-FSQRT OP-FMIN OP-FMAX OP-FRINT
+  OP-FPEXT OP-FPTRUNC OP-FPTOSI OP-SITOFP OP-ICMP OP-FCMP OP-SELECT
+  T-VOID T-I64 T-F32 T-F64)
+(passed-on cir P-EQ P-NE P-SLT P-SLE P-SGT P-SGE F-OEQ F-UNE F-OLT F-OLE F-OGT F-OGE)
+
+;;; ---- a function's CIR ----------------------------------------------------------------------
+
+(defn of [(f (ptr Func))] (-> (ptr cir/Func)) (primitive/cast (ptr cir/Func) f))
+(defn func [] (-> (ptr Func)) (primitive/cast (ptr Func) (box! (malloc-allocator) cir/Func (cir/Func::new))))
+(defn free-func! [(f (ptr Func))] (-> void)
+  (cir/func-free! (of f))
+  (destroy [cir/Func] (malloc-allocator) (of f)))
+(defn finish! [(f (ptr Func))] (-> void) (cir/finish! (of f)))
+(defn none [] (-> u32) (cir/none))
+(defn value-count [(f (ptr Func))] (-> u32) (cir/value-count (of f)))
+(defn constant? [(f (ptr Func)) (v u32)] (-> bool) (= (cast i64 (.op (cir/val (of f) v))) cop/OP-CONST))
+(defn constant-of [(f (ptr Func)) (v u32)] (-> i64) (.imm (cir/val (of f) v)))
+
+(defn arg! [(f (ptr Func)) (type i64)] (-> u32) (cir/arg! (of f) type false))
+(defn const! [(f (ptr Func)) (type i64) (bits u64)] (-> u32) (cir/const! (of f) type bits (: 0 u64)))
+(defn iconst! [(f (ptr Func)) (n i64)] (-> u32) (cir/iconst! (of f) n))
+(defn op1! [(f (ptr Func)) (op i64) (type i64) (a u32) (imm i64)] (-> u32) (cir/op1! (of f) op type a imm 0))
+(defn op2! [(f (ptr Func)) (op i64) (type i64) (a u32) (b u32) (imm i64)] (-> u32) (cir/op2! (of f) op type a b imm 0))
+(defn op3! [(f (ptr Func)) (op i64) (type i64) (a u32) (b u32) (c u32)] (-> u32) (cir/op3! (of f) op type a b c 0 0))
+(defn load-mem! [(f (ptr Func)) (type i64) (p u32) (off i64) (bytes i64)] (-> u32) (cir/load-mem! (of f) type p off bytes false))
+(defn store-mem! [(f (ptr Func)) (p u32) (v u32) (off i64) (bytes i64)] (-> u32) (cir/store-mem! (of f) p v off bytes))
+(defn access! [(f (ptr Func)) (v u32) (domain u32) (group u32) (path u32) (bytes u32) (grants u32)] (-> void) (cir/access! (of f) v domain group path bytes grants))
+(defn alloca! [(f (ptr Func)) (size i64) (align i64)] (-> u32) (cir/alloca! (of f) size align))
+
+(defn new-var! [(f (ptr Func)) (type i64)] (-> u32) (cir/new-var! (of f) type))
+(defn def-var! [(f (ptr Func)) (var u32) (v u32)] (-> void) (cir/def-var! (of f) var v) (do))
+(defn use-var! [(f (ptr Func)) (var u32)] (-> u32) (cir/use-var! (of f) var))
+
+(defn new-block! [(f (ptr Func))] (-> u32) (cir/new-block! (of f)))
+(defn set-block! [(f (ptr Func)) (b u32)] (-> void) (cir/set-block! (of f) b) (do))
+(defn mark-cold! [(f (ptr Func)) (b u32)] (-> void) (cir/mark-cold! (of f) b) (do))
+(defn br! [(f (ptr Func)) (b u32)] (-> void) (cir/br! (of f) b))
+(defn condbr! [(f (ptr Func)) (c u32) (yes u32) (no u32)] (-> void) (cir/condbr! (of f) c yes no))
+(defn ret! [(f (ptr Func)) (values (ptr (ArrayList u32)))] (-> void) (cir/ret! (of f) values))
+(defn ret0! [(f (ptr Func))] (-> void) (cir/ret0! (of f)))
+(defn unreachable! [(f (ptr Func))] (-> void) (cir/unreachable! (of f)))
+(defn call! [(f (ptr Func)) (symbol u32) (address u32) (args (ptr (ArrayList u32))) (flags (ptr (ArrayList u32))) (results (ptr (ArrayList u8)))] (-> u32)
+  (cir/call! (of f) symbol address args flags results false))
+(defn call-result [(f (ptr Func)) (call u32) (i i64)] (-> u32) (cir/call-result (of f) call i))
+
+;;; ---- compiling it --------------------------------------------------------------------------
+
+(defn made-by [(m (ptr Maker))] (-> (ptr code/Maker)) (primitive/cast (ptr code/Maker) m))
+(defn maker [] (-> (ptr Maker)) (primitive/cast (ptr Maker) (code/maker)))
+(defn free-maker! [(m (ptr Maker))] (-> void) (code/free-maker! (made-by m)))
+(defn name! [(m (ptr Maker)) (name String) (address u64)] (-> u32) (code/name! (made-by m) name address))
+(defn gives! [(m (ptr Maker)) (symbol u32)] (-> void) (code/gives! (made-by m) symbol))
+(defn gives-half! [(m (ptr Maker)) (symbol u32) (both u32) (second bool)] (-> void) (code/gives-half! (made-by m) symbol both second))
+
+;;; What makes tests of `f`'s loops before them, to be told of each and then run.
+(defn tests! [(m (ptr Maker)) (f (ptr Func))] (-> (ptr Rounds)) (primitive/cast (ptr Rounds) (code/tests! (made-by m) (of f))))
+(defn loop! [(r (ptr Rounds)) (outer u32) (inner u32) (leave u32)] (-> void)
+  (cir-rounds/loop! (primitive/cast (ptr cir-rounds/Rounds) r) outer inner leave 0) (do))
+(defn lower! [(r (ptr Rounds))] (-> void) (cir-rounds/lower! (primitive/cast (ptr cir-rounds/Rounds) r)))
+
+(defn mapping! [(m (ptr Maker)) (f (ptr Func)) (level i64)] (-> void) (code/mapping! (made-by m) (of f) level) (do))
+;;; `f`, finished and mapped: what there is of it until the next one is compiled.
+(defn compile! [(m (ptr Maker)) (f (ptr Func)) (level i64)] (-> (ptr Compiled))
+  (primitive/cast (ptr Compiled) (code/compile! (made-by m) (of f) level)))
+(defn compiled [(c (ptr Compiled))] (-> (ptr machine/Compiled)) (primitive/cast (ptr machine/Compiled) c))
+(defn code-of [(c (ptr Compiled))] (-> (slice u8)) (slice (.code (compiled c))))
+;;; How many places of the code are still to be filled in with where something is.
+(defn asks [(c (ptr Compiled))] (-> i64) (len (.reloc-at (compiled c))))
+
+;;; ---- an object file ------------------------------------------------------------------------
+
+(defn image-of [(x (ptr File))] (-> (ptr image/Image)) (primitive/cast (ptr image/Image) x))
+(defn file [] (-> (ptr File)) (primitive/cast (ptr File) (box! (malloc-allocator) image/Image (image/create (malloc-allocator)))))
+(defn symbol! [(x (ptr File)) (name String)] (-> i64) (image/symbol! (image-of x) name))
+;;; Puts a compiled function in it. What it asks for by number, `names` has the names of.
+(defn add-function! [(x (ptr File)) (name String) (c (ptr Compiled)) (names (slice String))] (-> void)
+  (let [heap (malloc-allocator) made (compiled c) self (symbol! x name)
+        (mut symbols) (ArrayList::new [i64] heap) (mut ops) (ArrayList::new [i64] heap)]
+    (for [i (range 0 (len (.reloc-at made)))]
+      (let [s (get (.reloc-symbol made) i)]
+        (push! (mut symbols)
+          (cond (>= s machine/RUNTIME) (symbol! x (machine/routine-name (- s machine/RUNTIME)))
+                (= s 0) self
+                :else (symbol! x (get names s))))
+        (push! (mut ops) (code/patched-by (get (.reloc-kind made) i)))))
+    (image/add-function! (image-of x) self (slice (.code made)) (slice (.reloc-at made)) (slice symbols) (slice ops) (if (.by-line made) 64 16))
+    (free! (mut symbols)) (free! (mut ops)))
+  (do))
+(defn add-data! [(x (ptr File)) (name String) (bytes (slice u8))] (-> i64) (image/add-data! (image-of x) (symbol! x name) bytes 8))
+(defn add-pointer! [(x (ptr File)) (at i64) (name String)] (-> void) (image/add-pointer! (image-of x) at (symbol! x name)))
+;;; What is in the file. Of what it defines, only `shown` is for others.
+(defn finish-file [(x (ptr File)) (shown String) (min-os i64)] (-> (ArrayList u8))
+  (let [heap (malloc-allocator) im (image-of x) (mut bindings) (ArrayList::new [i64] heap) (mut info) (zeroed image/Metadata)]
+    (for [i (range 0 (len (.names im)))] (push! (mut bindings) (if (or (< (get (.defined im) i) 0) (= (get (.names im) i) shown)) 0 1)))
+    (set! (.bindings info) (slice bindings))
+    (set! (.min-os info) min-os)
+    (macho/write-with (load im) info heap)))

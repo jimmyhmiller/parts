@@ -13,13 +13,10 @@ check tables '^fast 150 tests, 0 failed' ./check-tables.py "${1:-1}"
 check choices '^11 tests, 1 failed' build/parts tests/choices.parts test fast          # one is meant to
 check export 'exports are right' ./check-export.sh
 check kinds 'kinds are right' ./check-kinds.sh
-wait
 check ends 'middle of tests' ./check-ends.sh
 check retype 'all of it can be typed' ./retype.sh
 check editor 'seed 4: .* 0 went wrong' ./check-editor.sh
-wait
 check changing 'kinds can change' ./check-changing-kinds.sh "${1:-1}"
-wait
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
 check hands "^hand $((${1:-1} + 4)): .* 0 wrong" ./check-hands.sh "$((${1:-1} + 1))" 500 examples/nightwatch.parts

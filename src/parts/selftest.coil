@@ -6,6 +6,7 @@
 ;;; read into a new engine from its text, which checks, compiles and runs everything, and
 ;;; each problem and each test's outcome must be the same.
 (module parts.selftest)
+(import "coil.math" :use [min])
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :use [StringBuilder format format!])

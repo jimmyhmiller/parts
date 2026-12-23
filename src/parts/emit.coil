@@ -14,10 +14,7 @@
 (import "coil.string" :use [format])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
-(import "native.cir" :as cir)
-(import "native.cir-ops" :as cop)
-(import "native.cir-rounds" :as cir-rounds)
-(import "native-backend.jit.code" :as code)
+(import "stogir" :as st)
 (import "parts.kinds" :as k)
 (import "parts.ops" :as ops)
 (import "parts.tree" :as tree)
@@ -45,8 +42,8 @@
   (let [c (outside e (libm-name f leaf) (libm-at f leaf))]
     (unless (or (.dead e) (alone? e))
       (let [w (.whole e)]
-        (if (> f 1) (code/gives! (.maker w) (.symbol c))
-            (code/gives-half! (.maker w) (.symbol c) (symbol! w (if (= leaf ty/F32) "__sincosf_stret" "__sincos_stret")) (= f 1)))))
+        (if (> f 1) (st/gives! (.maker w) (.symbol c))
+            (st/gives-half! (.maker w) (.symbol c) (symbol! w (if (= leaf ty/F32) "__sincosf_stret" "__sincos_stret")) (= f 1)))))
     c))
 (def LIBM ["sin" "cos" "atan2" "pow"]) (def LIBM-F ["sinf" "cosf" "atan2f" "powf"])
 (defn libm-name [(f i64) (leaf i64)] (-> String) (if (= leaf ty/F32) (get LIBM-F f) (get LIBM f)))
@@ -65,7 +62,7 @@
 (defstruct Scope [(part (ptr base/Part)) (t (ptr tree/Tree)) (c (ptr check/Check)) (bound (ArrayList Bound)) (deep i64)])
 
 (defstruct E
-  [(f (ptr cir/Func))
+  [(f (ptr st/Func))
    (b (ptr base/Base))
    (w (ptr world/World))
    (reads (ptr ty/Reads))
@@ -77,7 +74,7 @@
    (watch i64)                  ; where values seen go, 0 if none are wanted
    (stop i64)                   ; the address of what stops the program
    (empty i64)                  ; and of what empties a collection
-   (rounds (ptr cir-rounds/Rounds)) ; its loops, for what they only read to be read once; 0 for none
+   (rounds (ptr st/Rounds)) ; its loops, for what they only read to be read once; 0 for none
    (looping i64)                ; in how many loops this is
    (whole (ptr Whole))          ; the program it is a part of, if that is exported; else 0
    (called (ArrayList i64))])   ; the slots it calls through
@@ -86,7 +83,7 @@
 ;;; what is outside by name. Everywhere else calls go through slots, which can be exchanged.
 (defstruct Stopping [(why i64) (part u64) (node i64)])
 (defstruct Whole
-  [(maker (ptr code/Maker))
+  [(maker (ptr st/Maker))
    (symbols (HashMap String u32))
    (names (ArrayList String))        ; of each of the maker's symbols
    (stops (ArrayList Stopping))])    ; where it can stop
@@ -94,14 +91,14 @@
 (defn whole [] (-> (ptr Whole))
   (let [heap (malloc-allocator) (mut names) (ArrayList::new [String] heap)]
     (push! (mut names) "")               ; the maker's own first one, for what is being compiled
-    (box! heap Whole (Whole :maker (code/maker) :symbols (HashMap::new [String u32] heap) :names names :stops (ArrayList::new [Stopping] heap)))))
+    (box! heap Whole (Whole :maker (st/maker) :symbols (HashMap::new [String u32] heap) :names names :stops (ArrayList::new [Stopping] heap)))))
 (defn alone? [(e (ptr E))] (-> bool) (= (cast i64 (.whole e)) 0))
 
 ;;; The symbol of this name, which the program's file has once.
 (defn symbol! [(w (ptr Whole)) (name String)] (-> u32)
   (match (get (.symbols w) name)
     (Some [i] i)
-    (None [] (let [own (String::copy (malloc-allocator) (cast (slice u8) name)) i (code/name! (.maker w) own (: 0 u64))]
+    (None [] (let [own (String::copy (malloc-allocator) (cast (slice u8) name)) i (st/name! (.maker w) own (: 0 u64))]
                (push! (field w names) own)
                (when (!= (cast i64 i) (- (len (.names w)) 1)) (panic "the symbols of a program are not numbered as they are named"))
                (set! (field w symbols) own i)
@@ -118,34 +115,34 @@
 
 ;;; ---- CIR, which is not made where control does not come -----------------------------------
 
-(defn no-value [] (-> u32) (cir/none))
+(defn no-value [] (-> u32) (st/none))
 ;;; (leaf-of v j): one leaf of a value. After a stop there are fewer than there should be, and what
 ;;; is made of them is never run; anywhere else CIR refuses one that is not there.
 (defn leaf-of [(v Code) (j Code)] (-> Code) `(let [at ~j] (if (< at (len ~v)) (get ~v at) (no-value))))
-(defn cir-type [(leaf i64)] (-> i64) (case leaf ty/F32 cop/T-F32 ty/F64 cop/T-F64 cop/T-I64))
-(defn number [(e (ptr E)) (n i64)] (-> u32) (if (.dead e) (no-value) (cir/iconst! (.f e) n)))
-(defn one [(e (ptr E)) (op i64) (type i64) (a u32) (imm i64)] (-> u32) (if (.dead e) (no-value) (cir/op1! (.f e) op type a imm 0)))
-(defn two [(e (ptr E)) (op i64) (type i64) (a u32) (b u32)] (-> u32) (if (.dead e) (no-value) (cir/op2! (.f e) op type a b 0 0)))
+(defn cir-type [(leaf i64)] (-> i64) (case leaf ty/F32 st/T-F32 ty/F64 st/T-F64 st/T-I64))
+(defn number [(e (ptr E)) (n i64)] (-> u32) (if (.dead e) (no-value) (st/iconst! (.f e) n)))
+(defn one [(e (ptr E)) (op i64) (type i64) (a u32) (imm i64)] (-> u32) (if (.dead e) (no-value) (st/op1! (.f e) op type a imm)))
+(defn two [(e (ptr E)) (op i64) (type i64) (a u32) (b u32)] (-> u32) (if (.dead e) (no-value) (st/op2! (.f e) op type a b 0)))
 (defn compare [(e (ptr E)) (leaf i64) (whole i64) (float i64) (a u32) (b u32)] (-> u32)
   (cond (.dead e) (no-value)
-        (float? leaf) (cir/op2! (.f e) cop/OP-FCMP cop/T-I64 a b float 0)
-        :else (cir/op2! (.f e) cop/OP-ICMP cop/T-I64 a b whole 0)))
-(defn select [(e (ptr E)) (leaf i64) (c u32) (a u32) (b u32)] (-> u32) (if (.dead e) (no-value) (cir/op3! (.f e) cop/OP-SELECT (cir-type leaf) c a b 0 0)))
+        (float? leaf) (st/op2! (.f e) st/OP-FCMP st/T-I64 a b float)
+        :else (st/op2! (.f e) st/OP-ICMP st/T-I64 a b whole)))
+(defn select [(e (ptr E)) (leaf i64) (c u32) (a u32) (b u32)] (-> u32) (if (.dead e) (no-value) (st/op3! (.f e) st/OP-SELECT (cir-type leaf) c a b)))
 (defn float? [(leaf i64)] (-> bool) (or (= leaf ty/F32) (= leaf ty/F64)))
-(defn whole2 [(e (ptr E)) (op i64) (a u32) (b u32)] (-> u32) (two e op cop/T-I64 a b))
-(defn is [(e (ptr E)) (a u32) (n i64)] (-> u32) (compare e ty/I64 cir/P-EQ 0 a (number e n)))
+(defn whole2 [(e (ptr E)) (op i64) (a u32) (b u32)] (-> u32) (two e op st/T-I64 a b))
+(defn is [(e (ptr E)) (a u32) (n i64)] (-> u32) (compare e ty/I64 st/P-EQ 0 a (number e n)))
 
 (defn float-bits [(leaf i64) (x f64)] (-> u64)
   (if (= leaf ty/F64) (tree/bits-of x) (let [(mut y) (cast f32 x)] (cast u64 (load (cast (ptr u32) (mut y)))))))
 (defn constant [(e (ptr E)) (leaf i64) (x f64)] (-> u32)
   (cond (.dead e) (no-value)
-        (float? leaf) (cir/const! (.f e) (cir-type leaf) (float-bits leaf x) 0)
-        :else (cir/iconst! (.f e) (cast i64 x))))
+        (float? leaf) (st/const! (.f e) (cir-type leaf) (float-bits leaf x))
+        :else (st/iconst! (.f e) (cast i64 x))))
 
 (defn get-at [(e (ptr E)) (leaf i64) (address u32) (off i64)] (-> u32)
-  (if (.dead e) (no-value) (cir/load-mem! (.f e) (cir-type leaf) address off (ty/leaf-size leaf) false)))
+  (if (.dead e) (no-value) (st/load-mem! (.f e) (cir-type leaf) address off (ty/leaf-size leaf))))
 (defn put-at! [(e (ptr E)) (leaf i64) (address u32) (off i64) (v u32)] (-> void)
-  (unless (.dead e) (cir/store-mem! (.f e) address v off (ty/leaf-size leaf)))
+  (unless (.dead e) (st/store-mem! (.f e) address v off (ty/leaf-size leaf)))
   (do))
 
 ;;; The same in the program's state: `base` is where the leaf has its first value, for a cell the
@@ -153,54 +150,54 @@
 ;;; row, and the backend is told so: what is written to one is not looked for in another.
 (defn get-from [(e (ptr E)) (leaf i64) (address u32) (base i64)] (-> u32) (apart! e (get-at e leaf address 0) (ty/leaf-size leaf) base MAY-READ))
 (defn put-to! [(e (ptr E)) (leaf i64) (address u32) (base i64) (v u32)] (-> void)
-  (unless (.dead e) (apart! e (cir/store-mem! (.f e) address v 0 (ty/leaf-size leaf)) (ty/leaf-size leaf) base 2))
+  (unless (.dead e) (apart! e (st/store-mem! (.f e) address v 0 (ty/leaf-size leaf)) (ty/leaf-size leaf) base 2))
   (do))
 ; what is written nowhere else is read there, and all of the state is there to be read
 (const MAY-READ (| 1 8))
 (defn apart! [(e (ptr E)) (access u32) (bytes i64) (base i64) (may i64)] (-> u32)
   (let [group (world/leaf-number (.w e) base)]
-    (unless (or (.dead e) (= group 0)) (cir/access! (.f e) access (: 1 u32) (cast u32 group) (: 0 u32) (cast u32 bytes) (cast u32 may)))
+    (unless (or (.dead e) (= group 0)) (st/access! (.f e) access (: 1 u32) (cast u32 group) (: 0 u32) (cast u32 bytes) (cast u32 may)))
     access))
 
-(defn variable! [(e (ptr E)) (leaf i64)] (-> u32) (cir/new-var! (.f e) (cir-type leaf)))
-(defn define! [(e (ptr E)) (v u32) (x u32)] (-> void) (unless (.dead e) (cir/def-var! (.f e) v x)) (do))
-(defn used [(e (ptr E)) (v u32)] (-> u32) (if (.dead e) (no-value) (cir/use-var! (.f e) v)))
+(defn variable! [(e (ptr E)) (leaf i64)] (-> u32) (st/new-var! (.f e) (cir-type leaf)))
+(defn define! [(e (ptr E)) (v u32) (x u32)] (-> void) (unless (.dead e) (st/def-var! (.f e) v x)) (do))
+(defn used [(e (ptr E)) (v u32)] (-> u32) (if (.dead e) (no-value) (st/use-var! (.f e) v)))
 
 ;;; Where control comes together: nothing is there if nothing goes to it.
 (defstruct Join [(block u32) (reached bool)])
-(defn join [(e (ptr E))] (-> Join) (Join :block (cir/new-block! (.f e)) :reached false))
+(defn join [(e (ptr E))] (-> Join) (Join :block (st/new-block! (.f e)) :reached false))
 (defn go! [(e (ptr E)) (j (ptr Join))] (-> void)
   (unless (.dead e)
     (set! (.reached j) true)
-    (cir/br! (.f e) (.block j))
+    (st/br! (.f e) (.block j))
     (set! (.dead e) true)))
 (defn choose! [(e (ptr E)) (c u32) (yes (ptr Join)) (no (ptr Join))] (-> void)
   (unless (.dead e)
     (set! (.reached yes) true)
     (set! (.reached no) true)
-    (cir/condbr! (.f e) c (.block yes) (.block no))
+    (st/condbr! (.f e) c (.block yes) (.block no))
     (set! (.dead e) true)))
 ;;; Goes to where a loop begins its rounds. The outermost ones are told of: what each only reads
 ;;; is read before it. For that there is a block of its own before them, with another way out
 ;;; that nobody ever takes. At its end `looping` goes down again.
 (defn go-round! [(e (ptr E)) (j (ptr Join))] (-> void)
   (if (or (.dead e) (= (cast i64 (.rounds e)) 0) (> (.looping e) 0)) (go! e j)
-      (let [f (.f e) outer (cir/new-block! f) never (cir/new-block! f)]
-        (cir/br! f outer)
-        (cir/set-block! f outer)
-        (cir/condbr! f (cir/iconst! f 1) (.block j) never)
-        (cir/mark-cold! f never)
-        (cir/set-block! f never)
-        (cir/unreachable! f)
-        (cir-rounds/loop! (.rounds e) outer (.block j) never 0)
+      (let [f (.f e) outer (st/new-block! f) never (st/new-block! f)]
+        (st/br! f outer)
+        (st/set-block! f outer)
+        (st/condbr! f (st/iconst! f 1) (.block j) never)
+        (st/mark-cold! f never)
+        (st/set-block! f never)
+        (st/unreachable! f)
+        (st/loop! (.rounds e) outer (.block j) never)
         (set! (.reached j) true)
         (set! (.dead e) true)))
   (set! (.looping e) (+ (.looping e) 1)))
 
 (defn land! [(e (ptr E)) (j (ptr Join))] (-> void)
-  (cir/set-block! (.f e) (.block j))
+  (st/set-block! (.f e) (.block j))
   (if (.reached j) (set! (.dead e) false)
-      (do (cir/unreachable! (.f e)) (set! (.dead e) true))))
+      (do (st/unreachable! (.f e)) (set! (.dead e) true))))
 
 ;;; Who is called: a symbol, or else an address.
 (defstruct Callee [(symbol u32) (address u32)])
@@ -214,14 +211,14 @@
   (if (.dead e) (no-value)
       (let [(mut flags) (ArrayList::new [u32] (malloc-allocator))]
         (for [_ (range 0 (len args))] (push! (mut flags) (: 0 u32)))
-        (let [r (cir/call! (.f e) (.symbol callee) (.address callee) args (mut flags) results false)]
+        (let [r (st/call! (.f e) (.symbol callee) (.address callee) args (mut flags) results)]
           (free! (mut flags))
           r))))
 
 (defn call-out! [(e (ptr E)) (callee Callee) (args (slice u32)) (result i64)] (-> u32)
   (let [(mut a) (ArrayList::new [u32] (malloc-allocator)) (mut r) (ArrayList::new [u8] (malloc-allocator))]
     (for [x args] (push! (mut a) x))
-    (when (!= result cop/T-VOID) (push! (mut r) (cast u8 result)))
+    (when (!= result st/T-VOID) (push! (mut r) (cast u8 result)))
     (let [v (call-at! e callee (mut a) (mut r))]
       (free! (mut a)) (free! (mut r))
       v)))
@@ -230,8 +227,8 @@
 (defn stop! [(e (ptr E)) (s (ptr Scope)) (i i64) (why i64)] (-> void)
   (unless (.dead e)
     (unless (alone? e) (push! (mut (.stops (.whole e))) (Stopping :why why :part (.id (.part s)) :node i)))
-    (call-out! e (outside e "parts_stopped" (.stop e)) [(number e why) (number e (cast i64 (.id (.part s)))) (number e i)] cop/T-VOID)
-    (cir/unreachable! (.f e))
+    (call-out! e (outside e "parts_stopped" (.stop e)) [(number e why) (number e (cast i64 (.id (.part s)))) (number e i)] st/T-VOID)
+    (st/unreachable! (.f e))
     (set! (.dead e) true)))
 
 ;;; ---- values and places ---------------------------------------------------------------------
@@ -258,7 +255,7 @@
     SEEN (used e (.value x))
     (get-from e (.type x) (if (= (.stride x) 0) (number e (.base x)) (row-address e x)) (.base x))))
 (defn row-address [(e (ptr E)) (x Place)] (-> u32)
-  (if (.dead e) (no-value) (cir/op2! (.f e) cop/OP-PTRADD cop/T-I64 (number e (.base x)) (.index x) (.stride x) 0)))
+  (if (.dead e) (no-value) (st/op2! (.f e) st/OP-PTRADD st/T-I64 (number e (.base x)) (.index x) (.stride x))))
 (defn write-place! [(e (ptr E)) (x Place) (v u32)] (-> void)
   (case (.how x)
     VALUE (panic "a value is written to, which the checker should have refused")
@@ -402,7 +399,7 @@
 (defn see! [(e (ptr E)) (s (ptr Scope)) (i i64) (t Type) (before i64) (out (ptr (ArrayList u32)))] (-> void)
   (when (and (!= (.watch e) 0) (= (.deep s) 0) (not (.dead e)))
     (let [at (number e (+ (.watch e) (* i (* 8 world/WATCHED)))) (mut l) (leaves e t)]
-      (put-at! e ty/I64 at 0 (whole2 e cop/OP-ADD (get-at e ty/I64 at 0) (number e 1)))
+      (put-at! e ty/I64 at 0 (whole2 e st/OP-ADD (get-at e ty/I64 at 0) (number e 1)))
       (for [j (range 0 (len l))]
         (when (and (< j (- world/WATCHED 1)) (< (+ before j) (len out))) (put-at! e (if (= (get l j) ty/BOOL) ty/I64 (get l j)) at (* 8 (+ j 1)) (get out (+ before j)))))
       (free! (mut l))))
@@ -702,11 +699,10 @@
 
 ;;; Whether two leaves are the same. What is yes is itself whether it is yes.
 (defn alike [(e (ptr E)) (leaf i64) (a u32) (b u32)] (-> u32)
-  (if (or (.dead e) (!= leaf ty/BOOL)) (compare e leaf cir/P-EQ cir/F-OEQ a b)
-      (let [x (cir/val (.f e) b)]
-        (cond (!= (cast i64 (.op x)) cop/OP-CONST) (compare e leaf cir/P-EQ cir/F-OEQ a b)
-              (= (.imm x) 1) a
-              :else (whole2 e cop/OP-XOR a (number e 1))))))
+  (if (or (.dead e) (!= leaf ty/BOOL)) (compare e leaf st/P-EQ st/F-OEQ a b)
+      (cond (not (st/constant? (.f e) b)) (compare e leaf st/P-EQ st/F-OEQ a b)
+            (= (st/constant-of (.f e) b) 1) a
+            :else (whole2 e st/OP-XOR a (number e 1)))))
 
 ;;; Whether all leaves of two values are the same; if `about`, as good as the same, which is
 ;;; what a test asks of numbers with a point.
@@ -715,15 +711,15 @@
     (for [i (range 0 (if (.dead e) 0 (len l)))]
       (let [leaf (get l i)
             c (if (and about (float? leaf)) (about-same e leaf (leaf-of a i) (leaf-of b i)) (alike e leaf (leaf-of a i) (leaf-of b i)))]
-        (set! all (if (= i 0) c (whole2 e cop/OP-AND all c)))))
+        (set! all (if (= i 0) c (whole2 e st/OP-AND all c)))))
     (if (or (.dead e) (= (len l) 0)) (number e 1) all)))
 
 (defn about-same [(e (ptr E)) (leaf i64) (a u32) (b u32)] (-> u32)
   (let [t (cir-type leaf)
-        size (two e cop/OP-FMAX t (constant e leaf 1.0) (two e cop/OP-FMAX t (one e cop/OP-FABS t a 0) (one e cop/OP-FABS t b 0)))
-        off (one e cop/OP-FABS t (two e cop/OP-FSUB t a b) 0)
-        near (compare e leaf 0 cir/F-OLE off (two e cop/OP-FMUL t size (constant e leaf (if (= leaf ty/F32) 0.00001 0.000000000001))))]
-    (whole2 e cop/OP-OR near (compare e leaf 0 cir/F-OEQ a b))))
+        size (two e st/OP-FMAX t (constant e leaf 1.0) (two e st/OP-FMAX t (one e st/OP-FABS t a 0) (one e st/OP-FABS t b 0)))
+        off (one e st/OP-FABS t (two e st/OP-FSUB t a b) 0)
+        near (compare e leaf 0 st/F-OLE off (two e st/OP-FMUL t size (constant e leaf (if (= leaf ty/F32) 0.00001 0.000000000001))))]
+    (whole2 e st/OP-OR near (compare e leaf 0 st/F-OEQ a b))))
 
 (defn expect! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> void)
   (let [(mut a) (values) (mut b) (values) (mut l) (leaves e (type-of s (kid s i 0))) (mut yes) (join e) (mut no) (join e)]
@@ -779,32 +775,32 @@
       (One [whole float] (for [j (range 0 (len a))] (push! out (one e (if (float? (get l j)) float whole) (cir-type (get l j)) (leaf-of a j) 0))))
       (Libm [f] (push! out (libm e f leaf [x])))
       (_ (case which
-           ops/NOT (push! out (whole2 e cop/OP-XOR x (number e 1)))
-           ops/ABS (push! out (if (float? leaf) (one e cop/OP-FABS t x 0)
-                                  (select e leaf (compare e leaf cir/P-SLT 0 x (number e 0)) (one e cop/OP-NEG t x 0) x)))
-           ops/FLOOR (push! out (one e cop/OP-FRINT t x 2))
-           ops/ROUND (push! out (one e cop/OP-FRINT t x 4))
-           ops/TO-WHOLE (push! out (one e cop/OP-FPTOSI cop/T-I64 x 64))
+           ops/NOT (push! out (whole2 e st/OP-XOR x (number e 1)))
+           ops/ABS (push! out (if (float? leaf) (one e st/OP-FABS t x 0)
+                                  (select e leaf (compare e leaf st/P-SLT 0 x (number e 0)) (one e st/OP-NEG t x 0) x)))
+           ops/FLOOR (push! out (one e st/OP-FRINT t x 2))
+           ops/ROUND (push! out (one e st/OP-FRINT t x 4))
+           ops/TO-WHOLE (push! out (one e st/OP-FPTOSI st/T-I64 x 64))
            ops/TO-NUMBER
              (let [to (if (= (.tag (type-of s i)) ty/PRECISE) ty/F64 ty/F32)]
                (push! out (cond
                             (= leaf to) x
-                            (= leaf ty/I64) (one e cop/OP-SITOFP (cir-type to) x 0)
-                            (= leaf ty/F32) (one e cop/OP-FPEXT cop/T-F64 x 0)
-                            :else (one e cop/OP-FPTRUNC cop/T-F32 x 0))))
-           ops/LENGTH (push! out (one e cop/OP-FSQRT cop/T-F32 (dot e a a) 0))
+                            (= leaf ty/I64) (one e st/OP-SITOFP (cir-type to) x 0)
+                            (= leaf ty/F32) (one e st/OP-FPEXT st/T-F64 x 0)
+                            :else (one e st/OP-FPTRUNC st/T-F32 x 0))))
+           ops/LENGTH (push! out (one e st/OP-FSQRT st/T-F32 (dot e a a) 0))
            (panic "`{}` has no translation" (.name (ops/op which))))))))
 
 (defn dot [(e (ptr E)) (a (ptr (ArrayList u32))) (b (ptr (ArrayList u32)))] (-> u32)
   (let [(mut sum) (no-value)]
     (for [j (range 0 (len a))]
-      (let [x (two e cop/OP-FMUL cop/T-F32 (leaf-of a j) (leaf-of b j))] (set! sum (if (= j 0) x (two e cop/OP-FADD cop/T-F32 sum x)))))
+      (let [x (two e st/OP-FMUL st/T-F32 (leaf-of a j) (leaf-of b j))] (set! sum (if (= j 0) x (two e st/OP-FADD st/T-F32 sum x)))))
     sum))
 
 ;;; C's functions of numbers give the same for the same, and nobody here asks for errno.
 (defn libm [(e (ptr E)) (f i64) (leaf i64) (args (slice u32))] (-> u32)
   (let [r (call-out! e (number-function e f leaf) args (cir-type leaf))]
-    (unless (.dead e) (cir/access! (.f e) r (: 1 u32) (cast u32 NOWHERE) (: 0 u32) (: 0 u32) (: 2 u32)))
+    (unless (.dead e) (st/access! (.f e) r (: 1 u32) (cast u32 NOWHERE) (: 0 u32) (: 0 u32) (: 2 u32)))
     r))
 ; what such a call writes, among the leaves of the state (world/leaf-number): none of them
 (const NOWHERE 0x40000000)
@@ -816,26 +812,26 @@
       (Two [whole float] (each-leaf! e l a b n out whole float))
       (Compare [whole float]
         (cond (= which ops/EQUAL) (push! out (same e la a b false))
-              (= which ops/DIFFERS) (push! out (whole2 e cop/OP-XOR (same e la a b false) (number e 1)))
+              (= which ops/DIFFERS) (push! out (whole2 e st/OP-XOR (same e la a b false) (number e 1)))
               :else (push! out (compare e leaf whole float (leaf-of a 0) (leaf-of b 0)))))
       (Libm [f] (push! out (libm e f leaf [(leaf-of a 0) (leaf-of b 0)])))
       (_ (case which
            ops/DIVIDE (if (float? leaf)
-                          (each-leaf! e l a b n out 0 cop/OP-FDIV)
-                          (do (by-zero! e s i (leaf-of b 0)) (push! out (whole2 e cop/OP-SDIV (leaf-of a 0) (leaf-of b 0)))))
+                          (each-leaf! e l a b n out 0 st/OP-FDIV)
+                          (do (by-zero! e s i (leaf-of b 0)) (push! out (whole2 e st/OP-SDIV (leaf-of a 0) (leaf-of b 0)))))
            ops/REST (if (float? leaf)
                         (let [t (cir-type leaf) x (leaf-of a 0) y (leaf-of b 0)]
-                          (push! out (two e cop/OP-FSUB t x (two e cop/OP-FMUL t y (one e cop/OP-FRINT t (two e cop/OP-FDIV t x y) 2)))))
-                        (let [x (leaf-of a 0) y (leaf-of b 0) r (whole2 e cop/OP-SREM x y)
+                          (push! out (two e st/OP-FSUB t x (two e st/OP-FMUL t y (one e st/OP-FRINT t (two e st/OP-FDIV t x y) 2)))))
+                        (let [x (leaf-of a 0) y (leaf-of b 0) r (whole2 e st/OP-SREM x y)
                               ; the rest has the sign of what is divided by, as with a point
-                              off (whole2 e cop/OP-AND (compare e leaf cir/P-NE 0 r (number e 0))
-                                          (compare e leaf cir/P-SLT 0 (whole2 e cop/OP-XOR r y) (number e 0)))]
+                              off (whole2 e st/OP-AND (compare e leaf st/P-NE 0 r (number e 0))
+                                          (compare e leaf st/P-SLT 0 (whole2 e st/OP-XOR r y) (number e 0)))]
                           (by-zero! e s i y)
-                          (push! out (select e leaf off (whole2 e cop/OP-ADD r y) r))))
-           ops/SMALLER (push! out (if (float? leaf) (two e cop/OP-FMIN (cir-type leaf) (leaf-of a 0) (leaf-of b 0))
-                                      (select e leaf (compare e leaf cir/P-SLT 0 (leaf-of a 0) (leaf-of b 0)) (leaf-of a 0) (leaf-of b 0))))
-           ops/LARGER (push! out (if (float? leaf) (two e cop/OP-FMAX (cir-type leaf) (leaf-of a 0) (leaf-of b 0))
-                                     (select e leaf (compare e leaf cir/P-SGT 0 (leaf-of a 0) (leaf-of b 0)) (leaf-of a 0) (leaf-of b 0))))
+                          (push! out (select e leaf off (whole2 e st/OP-ADD r y) r))))
+           ops/SMALLER (push! out (if (float? leaf) (two e st/OP-FMIN (cir-type leaf) (leaf-of a 0) (leaf-of b 0))
+                                      (select e leaf (compare e leaf st/P-SLT 0 (leaf-of a 0) (leaf-of b 0)) (leaf-of a 0) (leaf-of b 0))))
+           ops/LARGER (push! out (if (float? leaf) (two e st/OP-FMAX (cir-type leaf) (leaf-of a 0) (leaf-of b 0))
+                                     (select e leaf (compare e leaf st/P-SGT 0 (leaf-of a 0) (leaf-of b 0)) (leaf-of a 0) (leaf-of b 0))))
            ops/DOT (push! out (dot e a b))
            (panic "`{}` has no translation" (.name (ops/op which))))))))
 
@@ -1041,12 +1037,12 @@
 (defn call-shape! [(e (ptr E)) (callee Callee) (x (ptr Shape)) (in (ptr (ArrayList u32))) (r (ptr (ArrayList u32)))] (-> void)
   (unless (.dead e)
     (let [(mut args) (values) (mut types) (ArrayList::new [u8] (malloc-allocator))
-          room (if (.through x) (cir/alloca! (.f e) (* 8 (len (.out x))) 8) (no-value))]
+          room (if (.through x) (st/alloca! (.f e) (* 8 (len (.out x))) 8) (no-value))]
       (for [v in] (push! (mut args) v))
       (if (.through x) (push! (mut args) room) (for [l (.out x)] (push! (mut types) (cast u8 (cir-type l)))))
       (let [v (call-at! e callee (mut args) (mut types))]
         (for [j (range 0 (len (.out x)))]
-          (push! r (if (.through x) (get-at e (through-type (get (.out x) j)) room (* 8 j)) (cir/call-result (.f e) v j)))))
+          (push! r (if (.through x) (get-at e (through-type (get (.out x) j)) room (* 8 j)) (st/call-result (.f e) v j)))))
       (free! (mut args)) (free! (mut types)))))
 (defn through-type [(l i64)] (-> i64) (if (= l ty/BOOL) ty/I64 l))
 
@@ -1054,8 +1050,8 @@
 (defn give-back! [(e (ptr E)) (x (ptr Shape)) (room u32) (r (ptr (ArrayList u32)))] (-> void)
   (unless (.dead e)
     (if (.through x)
-        (do (for [j (range 0 (len r))] (put-at! e (through-type (get (.out x) j)) room (* 8 j) (leaf-of r j))) (cir/ret0! (.f e)))
-        (if (= (len r) 0) (cir/ret0! (.f e)) (cir/ret! (.f e) r)))
+        (do (for [j (range 0 (len r))] (put-at! e (through-type (get (.out x) j)) room (* 8 j) (leaf-of r j))) (st/ret0! (.f e)))
+        (if (= (len r) 0) (st/ret0! (.f e)) (st/ret! (.f e) r)))
     (set! (.dead e) true)))
 
 ;;; ---- collections ----------------------------------------------------------------------------
@@ -1065,16 +1061,16 @@
 (defn header [(e (ptr E)) (h (ptr world/Home)) (n i64)] (-> u32) (let [at (+ (.header h) (* 8 n))] (get-from e ty/I64 (number e at) at)))
 (defn set-header! [(e (ptr E)) (h (ptr world/Home)) (n i64) (v u32)] (-> void) (let [at (+ (.header h) (* 8 n))] (put-to! e ty/I64 (number e at) at v)))
 (defn generation-at [(e (ptr E)) (h (ptr world/Home)) (row u32)] (-> u32)
-  (if (.dead e) (no-value) (cir/op2! (.f e) cop/OP-PTRADD cop/T-I64 (number e (.generations h)) row 8 0)))
+  (if (.dead e) (no-value) (st/op2! (.f e) st/OP-PTRADD st/T-I64 (number e (.generations h)) row 8)))
 ;;; A half of what is kept of a row: its generation, or if `off` is 4 the next free row.
 (defn half [(e (ptr E)) (h (ptr world/Home)) (at u32) (off i64)] (-> u32)
-  (if (.dead e) (no-value) (apart! e (cir/load-mem! (.f e) cop/T-I64 at off 4 false) 4 (+ (.generations h) off) MAY-READ)))
+  (if (.dead e) (no-value) (apart! e (st/load-mem! (.f e) st/T-I64 at off 4) 4 (+ (.generations h) off) MAY-READ)))
 (defn set-half! [(e (ptr E)) (h (ptr world/Home)) (at u32) (off i64) (v u32)] (-> void)
-  (unless (.dead e) (apart! e (cir/store-mem! (.f e) at v off 4) 4 (+ (.generations h) off) 2))
+  (unless (.dead e) (apart! e (st/store-mem! (.f e) at v off 4) 4 (+ (.generations h) off) 2))
   (do))
 
 (defn reference [(e (ptr E)) (h (ptr world/Home)) (row u32)] (-> u32)
-  (whole2 e cop/OP-OR row (whole2 e cop/OP-SHL (half e h (generation-at e h row) 0) (number e 32))))
+  (whole2 e st/OP-OR row (whole2 e st/OP-SHL (half e h (generation-at e h row) 0) (number e 32))))
 
 ;;; Whether it is said yet of what type a cell is, or a collection's rows are.
 (defn typed? [(e (ptr E)) (p (ptr base/Part))] (-> bool) (ty/known? (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 0) (.reads e))))
@@ -1091,28 +1087,28 @@
   (let [row (variable! e ty/I64) (mut again) (join e) (mut fresh) (join e) (mut full) (join e) (mut fits) (join e) (mut on) (join e) free (header e h 2)]
     (choose! e free (mut again) (mut fresh))
     (land! e (mut again))
-    (let [r (whole2 e cop/OP-SUB free (number e 1))]
+    (let [r (whole2 e st/OP-SUB free (number e 1))]
       (define! e row r)
       (set-header! e h 2 (half e h (generation-at e h r) 4))
-      (set-header! e h 1 (whole2 e cop/OP-SUB (header e h 1) (number e 1)))
+      (set-header! e h 1 (whole2 e st/OP-SUB (header e h 1) (number e 1)))
       (go! e (mut on)))
     (land! e (mut fresh))
     (let [r (header e h 0)]
-      (choose! e (compare e ty/I64 cir/P-SGE 0 r (number e world/MOST-ROWS)) (mut full) (mut fits))
+      (choose! e (compare e ty/I64 st/P-SGE 0 r (number e world/MOST-ROWS)) (mut full) (mut fits))
       (land! e (mut full))
       (stop! e s i world/FULL)
       (land! e (mut fits))
       (define! e row r)
-      (set-header! e h 0 (whole2 e cop/OP-ADD r (number e 1)))
+      (set-header! e h 0 (whole2 e st/OP-ADD r (number e 1)))
       (go! e (mut on)))
     (land! e (mut on))
-    (let [r (used e row) g (generation-at e h r) (mut x) (places) now (whole2 e cop/OP-ADD (half e h g 0) (number e 1))]
+    (let [r (used e row) g (generation-at e h r) (mut x) (places) now (whole2 e st/OP-ADD (half e h g 0) (number e 1))]
       (set-half! e h g 0 now)
       (home-places! h r (mut x))
       (as-many e s i (len (load v)) (len x))
       (for [j (range 0 (len x))] (write-place! e (get x j) (leaf-of v j)))
       (free! (mut x))
-      (whole2 e cop/OP-OR r (whole2 e cop/OP-SHL now (number e 32))))))
+      (whole2 e st/OP-OR r (whole2 e st/OP-SHL now (number e 32))))))
 
 ;;; Takes a row away, if it is still there.
 (defn remove! [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> void)
@@ -1120,16 +1116,16 @@
         b (if by-name (bound-to s (.member (tree/node (.t s) x))) (zeroed Bound))
         v (if by-name (.row b) (single! e s x))
         h (home! e (if by-name (.of b) (.of t)))
-        row (if by-name v (whole2 e cop/OP-AND v (number e 0xffffffff)))
+        row (if by-name v (whole2 e st/OP-AND v (number e 0xffffffff)))
         g (generation-at e h row) there (half e h g 0)
-        odd (whole2 e cop/OP-AND there (number e 1))
+        odd (whole2 e st/OP-AND there (number e 1))
         (mut go) (join e) (mut on) (join e)]
-    (choose! e (if by-name odd (whole2 e cop/OP-AND odd (compare e ty/I64 cir/P-EQ 0 there (whole2 e cop/OP-LSHR v (number e 32))))) (mut go) (mut on))
+    (choose! e (if by-name odd (whole2 e st/OP-AND odd (compare e ty/I64 st/P-EQ 0 there (whole2 e st/OP-LSHR v (number e 32))))) (mut go) (mut on))
     (land! e (mut go))
-    (set-half! e h g 0 (whole2 e cop/OP-ADD there (number e 1)))
+    (set-half! e h g 0 (whole2 e st/OP-ADD there (number e 1)))
     (set-half! e h g 4 (header e h 2))
-    (set-header! e h 2 (whole2 e cop/OP-ADD row (number e 1)))
-    (set-header! e h 1 (whole2 e cop/OP-ADD (header e h 1) (number e 1)))
+    (set-header! e h 2 (whole2 e st/OP-ADD row (number e 1)))
+    (set-header! e h 1 (whole2 e st/OP-ADD (header e h 1) (number e 1)))
     (go! e (mut on))
     (land! e (mut on))))
 
@@ -1143,7 +1139,7 @@
       (ty/note! (.reads e) (.id p) ty/FORM)
       (ty/note! (.reads e) (.id p) ty/ADDRESS)
       (let [h (world/home-of p)]
-        (when (= (base/root-kind p) k/COLLECTION) (call-out! e (outside e "parts_emptied" (.empty e)) [(number e (.header h)) (number e (.generations h))] cop/T-VOID) 0)
+        (when (= (base/root-kind p) k/COLLECTION) (call-out! e (outside e "parts_emptied" (.empty e)) [(number e (.header h)) (number e (.generations h))] st/T-VOID) 0)
         (put-at! e ty/BOOL (number e (.begun h)) 0 (number e 0)))))
   (for [p (.parts (.b e))]
     (when (in-region? (.reads e) p region)
@@ -1161,8 +1157,8 @@
 
 (defn with! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
   (let [t (type-of s (kid s i 0)) v (single! e s (kid s i 0)) h (home! e (.of t))
-        row (whole2 e cop/OP-AND v (number e 0xffffffff)) there (half e h (generation-at e h row) 0)
-        ok (whole2 e cop/OP-AND (whole2 e cop/OP-AND there (number e 1)) (compare e ty/I64 cir/P-EQ 0 there (whole2 e cop/OP-LSHR v (number e 32))))
+        row (whole2 e st/OP-AND v (number e 0xffffffff)) there (half e h (generation-at e h row) 0)
+        ok (whole2 e st/OP-AND (whole2 e st/OP-AND there (number e 1)) (compare e ty/I64 st/P-EQ 0 there (whole2 e st/OP-LSHR v (number e 32))))
         (mut yes) (join e) (mut no) (join e) (mut on) (join e) (mut r) (results! e (type-of s i)) (mut x) (places)]
     (choose! e ok (mut yes) (mut no))
     (land! e (mut yes))
@@ -1209,14 +1205,14 @@
               (go-round! e (mut head))
               (land! e (mut head))
               (let [n (used e at) (mut v) (values)]
-                (choose! e (compare e ty/I64 cir/P-SLT 0 n b) (mut body) next)
+                (choose! e (compare e ty/I64 st/P-SLT 0 n b) (mut body) next)
                 (land! e (mut body))
                 (push! (mut v) n)
                 (bind-values! e s uid (ty/simple ty/WHOLE) (mut v))
                 (see! e s x (ty/simple ty/WHOLE) 0 (mut v))
                 (stage! e s i (+ j 1) g (mut on) done)
                 (land! e (mut on))
-                (define! e at (whole2 e cop/OP-ADD n (number e 1)))
+                (define! e at (whole2 e st/OP-ADD n (number e 1)))
                 (go! e (mut head))
                 (set! (.looping e) (- (.looping e) 1))
                 (free! (mut v))))
@@ -1227,13 +1223,13 @@
               (saw! e s x)
               (stage! e s i (+ j 1) g next done))
           k/LET (do (step! e s x) (stage! e s i (+ j 1) g next done))
-          k/COUNT (do (saw! e s x) (define! e (get (.vars g) 0) (whole2 e cop/OP-ADD (used e (get (.vars g) 0)) (number e 1))) (go! e next))
+          k/COUNT (do (saw! e s x) (define! e (get (.vars g) 0) (whole2 e st/OP-ADD (used e (get (.vars g) 0)) (number e 1))) (go! e next))
           k/SUM (let [(mut v) (values)]
                   (saw! e s x)
                   (value! e s (kid s x 0) (mut v))
                   (for [q (range 0 (len (.vars g)))]
                     (let [l (get (.types g) q)]
-                      (define! e (get (.vars g) q) (two e (if (float? l) cop/OP-FADD cop/OP-ADD) (cir-type l) (used e (get (.vars g) q)) (leaf-of v q)))))
+                      (define! e (get (.vars g) q) (two e (if (float? l) st/OP-FADD st/OP-ADD) (cir-type l) (used e (get (.vars g) q)) (leaf-of v q)))))
                   (free! (mut v))
                   (go! e next))
           k/SOME (do (saw! e s x) (define! e (get (.vars g) 0) (number e 1)) (go! e done))
@@ -1251,12 +1247,12 @@
     (go-round! e (mut head))
     (land! e (mut head))
     (let [row (used e at)]
-      (choose! e (compare e ty/I64 cir/P-SLT 0 row high) (mut body) next)
+      (choose! e (compare e ty/I64 st/P-SLT 0 row high) (mut body) next)
       (land! e (mut body))
       ; a row can be free only if there are free ones
       (choose! e (header e h 1) (mut gaps) (mut there))
       (land! e (mut gaps))
-      (choose! e (whole2 e cop/OP-AND (half e h (generation-at e h row) 0) (number e 1)) (mut there) (mut on))
+      (choose! e (whole2 e st/OP-AND (half e h (generation-at e h row) 0) (number e 1)) (mut there) (mut on))
       (land! e (mut there))
       (home-places! h row (mut q))
       (bind! e s (.uid (tree/node (.t s) x)) (mut q) row id)
@@ -1264,7 +1260,7 @@
         (let [(mut v) (values)] (push! (mut v) row) (see! e s x (ty/simple ty/WHOLE) 0 (mut v)) (free! (mut v))))
       (stage! e s i (+ j 1) g (mut on) done)
       (land! e (mut on))
-      (define! e at (whole2 e cop/OP-ADD row (number e 1)))
+      (define! e at (whole2 e st/OP-ADD row (number e 1)))
       (go! e (mut head)))
     (set! (.looping e) (- (.looping e) 1))
     (free! (mut q))))
@@ -1276,7 +1272,7 @@
       (let [leaf (get (.types g) 0) var (get (.vars g) 0) (mut take) (join e) least (= (kind s x) k/LEAST)
             from (block :last (for [back (range 1 (+ 1 (kids s i)))] (let [q (kid s i (- (kids s i) back))] (when (= (kind s q) k/FROM) (return-from :last q)))) tree/NONE)
             b (bound-to s (.uid (tree/node (.t s) from)))]
-        (choose! e (whole2 e cop/OP-OR (is e (used e (.row g)) 0) (compare e leaf (if least cir/P-SLT cir/P-SGT) (if least cir/F-OLT cir/F-OGT) v (used e var))) (mut take) next)
+        (choose! e (whole2 e st/OP-OR (is e (used e (.row g)) 0) (compare e leaf (if least st/P-SLT st/P-SGT) (if least st/F-OLT st/F-OGT) v (used e var))) (mut take) next)
         (land! e (mut take))
         (define! e var v)
         (define! e (.row g) (reference e (home! e (.of b)) (.row b)))
@@ -1296,16 +1292,16 @@
 ;;; Makes function `which` of a part in `e`'s Func.
 (defn emit! [(e (ptr E)) (part (ptr base/Part)) (which i64)] (-> void)
   (let [f (.f e) (mut s) (scope part 0) sp (cast (ptr Scope) (mut s)) t (.tree part) root (base/root part) c (.c s)]
-    (cir/set-block! f (cir/new-block! f))
+    (st/set-block! f (st/new-block! f))
     (set! (.dead e) false)
     (push! (field e within) (.id part))
     (cond
-      (= which world/BEGIN) (if (= (base/root-kind part) k/REGION) (do (clear-region! e (.id part)) (cir/ret0! f)) (begin! e sp))
+      (= which world/BEGIN) (if (= (base/root-kind part) k/REGION) (do (clear-region! e (.id part)) (st/ret0! f)) (begin! e sp))
       (= which world/FRESH)
         (let [(mut v) (values) t (ty/type-at t (kid sp root 0) (.reads e)) (mut l) (leaves e t)]
           (fresh! e t (mut v))
           (for [j (range 0 (len l))] (put-at! e (through-type (get l j)) (number e (+ (.at (.w e)) world/RESULTS)) (* 8 j) (leaf-of v j)))
-          (unless (.dead e) (cir/ret0! f) (set! (.dead e) true))
+          (unless (.dead e) (st/ret0! f) (set! (.dead e) true))
           (free! (mut v)) (free! (mut l)))
       (= (base/root-kind part) k/TEST)
         (let [(mut v) (values) b (kid sp root 0)]
@@ -1317,7 +1313,7 @@
               (land! e (mut no))
               (stop! e sp b world/FAILED)
               (land! e (mut yes))))
-          (unless (.dead e) (cir/ret0! f) (set! (.dead e) true))
+          (unless (.dead e) (st/ret0! f) (set! (.dead e) true))
           (free! (mut v)))
       (= (base/root-kind part) k/FUNCTION)
         (let [(mut x) (shape-of e t (kid sp root 0) (ty/type-at t (kid sp root 1) (.reads e)) c)
@@ -1338,7 +1334,7 @@
           (free-shape! (mut x)) (free! (mut in)) (free! (mut mine)) (free! (mut r)))
       :else (panic "{} is a {}, which is no function" (.name part) (k/kind-name (base/root-kind part))))
     (free! (mut (.bound s)))
-    (cir/finish! f)))
+    (st/finish! f)))
 
 ;;; What a value of type `t` is where nobody says: what its shape's fields say, the first of a
 ;;; choice, and nothing at all for the rest.
@@ -1367,8 +1363,8 @@
   (do))
 
 (defn take-in! [(e (ptr E)) (x (ptr Shape)) (in (ptr (ArrayList u32)))] (-> u32)
-  (for [l (.in x)] (push! in (cir/arg! (.f e) (cir-type l) false)))
-  (if (.through x) (cir/arg! (.f e) cop/T-I64 false) (no-value)))
+  (for [l (.in x)] (push! in (st/arg! (.f e) (cir-type l))))
+  (if (.through x) (st/arg! (.f e) st/T-I64) (no-value)))
 
 ;;; How a cell or a collection gets its first value.
 (defn begin! [(e (ptr E)) (s (ptr Scope))] (-> void)
@@ -1400,5 +1396,5 @@
               (unless (.dead e) (new-row! e s (kid s rows j) h (mut v)) 0)
               (free! (mut v))))))
     (put-at! e ty/BOOL flag 0 (number e 2))
-    (unless (.dead e) (cir/ret0! (.f e)) (set! (.dead e) true))
+    (unless (.dead e) (st/ret0! (.f e)) (set! (.dead e) true))
     (free! (mut x))))

@@ -286,7 +286,7 @@ go in Stogir-style declarative files, not long `cond` chains.
 |---|---|
 | Window, Metal drawing, text, camera, scripted input | `vl.platform` from visual-lang |
 | Layout and declarative dragging | `vl.scene`, `vl.drag`, adapted to our database |
-| Compile and patch | Stogir, from a worktree of its own off `jit-support` |
+| Compile and patch | Stogir, from a worktree of its own, as the prebuilt package `stogir/`: Coil compiles it once and links it from then on. Nothing it exports names a type of the backend, or Parts would have to load the backend to be built |
 | Database, checker, translation, runtime, edit engine | new |
 
 **Found on the way:** visual-lang does not compile with the current Coil, because `coil.str`

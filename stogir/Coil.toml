@@ -1,0 +1,9 @@
+# Stogir, as Parts uses it: a package of its own, so that Coil compiles it once and links it from
+# then on (`prebuilt = true` in ../Coil.toml). Nothing of the backend is loaded when Parts is built.
+[package]
+name = "stogir"
+entry = "src/stogir.coil"
+source-roots = ["src"]
+
+[dependencies]
+native-backend = { path = "../../coil-stogir-declarative/.worktrees/parts" }

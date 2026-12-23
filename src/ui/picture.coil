@@ -1,5 +1,6 @@
 ;;; A program's picture: the marks that are in `drawing`.
 (module ui.picture)
+(import "coil.math" :use [max])
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.cc" :as cc)
