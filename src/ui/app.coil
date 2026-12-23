@@ -45,7 +45,9 @@
 (const SAVE-AFTER 0.4)
 
 ;;; A part on the canvas; the program's own picture has part 0.
-(defstruct Card [(part (ptr Part)) (x f32) (y f32) (ed (ptr Edit)) (tree (ptr tree/Tree)) (boxes Boxes) (w f32) (h f32) (old bool)])
+(defstruct Card [(part (ptr Part)) (x f32) (y f32) (ed (ptr Edit)) (tree (ptr tree/Tree)) (boxes Boxes) (w f32) (h f32)
+   (to-come f32)      ; how much wider it may get by values, as of when a place was last looked for (values-to-come)
+   (old bool)])
 
 ;;; What is done to a part as a whole, to be undone: it got another name, or was deleted (`new` is "").
 ;;; What is done in a part its card knows (parts.edit); `at` is how much of that there was then.
@@ -96,7 +98,7 @@
     (if (>= at 0) (on-top! w at)
         (let [there (base/there? p) t (if there (tree/same-tree (.tree p)) (tree/new-tree))]
           (push! (field w cards)
-            (Card :part p :x x :y y :ed (if there (edit/edit (.b (.e w)) t) (cast (ptr Edit) 0)) :tree t :boxes (box/boxes (.t w)) :w VIEW-W :h (+ VIEW-H VIEW-HEAD) :old true))
+            (Card :part p :x x :y y :ed (if there (edit/edit (.b (.e w)) t) (cast (ptr Edit) 0)) :tree t :boxes (box/boxes (.t w)) :w VIEW-W :h (+ VIEW-H VIEW-HEAD) :to-come (: 0.0 f32) :old true))
           (when there (engine/watch! (.e w) p true))
           (set! (.unsaved w) true)
           (- (len (.cards w)) 1)))))
@@ -118,28 +120,31 @@
 ;;; Where a new card has room, near the middle of what is seen: also for what will be typed in it,
 ;;; and beside it in those that are there.
 (const GROWS-W 420.0) (const GROWS-H 200.0) (const BESIDE-W 300.0)
-;;; How much wider a card gets by the values beside its lines, once the program runs.
+;;; How much wider a card gets by the values beside its lines, once it is come to: by the program, or by a test that
+;;; may only be written later.
 (const VALUES-W 130.0)
 (defn values-to-come [(w (ptr Window)) (p (ptr Part))] (-> f32)
-  (if (and (base/there? p) (and (= (.at (.g w)) 0) (or (= (base/root-kind p) k/FUNCTION) (= (base/root-kind p) k/TEST)))) VALUES-W 0.0))
+  (if (and (base/there? p) (and (= (program/times (.e w) p) 0) (or (= (base/root-kind p) k/FUNCTION) (= (base/root-kind p) k/TEST)))) VALUES-W 0.0))
 (defn free-place [(w (ptr Window)) (p (ptr Part)) (is-wide f32) (is-high f32)] (-> d/Point)
   (let [from (camera/screen-to-world (.cam w) 40.0 (+ TOP 34.0)) (mut best) from (mut most) (: 0.0 f32) to-come (values-to-come w p)]
+    (for [i (range 0 (len (.cards w)))] (let [c (card-at w i)] (set! (.to-come c) (values-to-come w (.part c)))))
     (block :found
       ; where it is all in sight, with room for what will be typed, or else for the values that come,
-      ; or else as it is; if that is nowhere, where the least has to be given up to see it
+      ; or else as it is; if that is nowhere, where the least has to be given up to see it. The values that will come
+      ; in others cover nothing in any case
       (for [room [2 1 0]]
         (let [width (case room 2 (box/larger (+ is-wide to-come) GROWS-W) 1 (+ is-wide to-come) is-wide) height (if (= room 2) (box/larger is-high GROWS-H) is-high)]
           (for [row (range 0 80)]
             (for [column (range 0 128)]
               (let [x (+ (.x from) (* 20.0 (cast f32 column))) y (+ (.y from) (* 20.0 (cast f32 row))) z (share w (+ x width) (+ y height))]
-                (when (and (> z most) (clear-at? w x y width height (case room 2 BESIDE-W 1 1.0 0.0)))
+                (when (and (> z most) (clear-at? w x y width height (if (= room 2) BESIDE-W 1.0)))
                   (set! best (d/Point :x x :y y)) (set! most z)
                   (when (>= z 1.0) (return-from :found 0))))))))
       ; and below what is there if it would be too small to read
       (when (< (* most (.zoom (.cam w))) FURTHEST)
         (for [row (range 0 200)]
           (let [y (+ (.y from) (* 20.0 (cast f32 row)))]
-            (when (clear-at? w (.x from) y is-wide is-high 0.0) (set! best (d/Point :x (.x from) :y y)) (return-from :found 0)))))
+            (when (clear-at? w (.x from) y is-wide is-high 1.0) (set! best (d/Point :x (.x from) :y y)) (return-from :found 0)))))
       0)
     best))
 ;;; How much smaller all has to be for this corner to be in sight; 1 if it is.
@@ -149,7 +154,7 @@
 (defn clear-at? [(w (ptr Window)) (x f32) (y f32) (width f32) (height f32) (beside f32)] (-> bool)
   (block :no
     (for [c (.cards w)]
-      (when (and (< x (+ (.x c) (if (> beside 0.0) (box/larger (+ (.w c) (values-to-come w (.part c))) beside) (.w c)) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
+      (when (and (< x (+ (.x c) (if (> beside 0.0) (box/larger (+ (.w c) (.to-come c)) beside) (.w c)) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
     true))
 
 (defn open-part! [(w (ptr Window)) (p (ptr Part))] (-> void)
