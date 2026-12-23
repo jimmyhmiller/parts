@@ -17,6 +17,7 @@
 (import "stogir" :as st)
 (import "parts.kinds" :as k)
 (import "parts.tree" :as tree)
+(import "parts.made" :as made)
 (import "parts.means" :as means)
 (import "parts.base" :as base :use [Base Part])
 (import "parts.types" :as ty)
@@ -556,6 +557,9 @@
   (emit/E :f f :b (.b e) :w (.w e) :reads reads :how how :dead false :places (ArrayList::new [emit/Place] (malloc-allocator))
           :within (ArrayList::new [u64] (malloc-allocator)) :spent 0 :watch watch
           :stop (cast i64 (p/cast (ptr i8) (fnptr-of run/stopped))) :empty (cast i64 (p/cast (ptr i8) (fnptr-of run/emptied)))
+          :texts (emit/Texts :joined (cast i64 (p/cast (ptr i8) (fnptr-of made/joined))) :kept (cast i64 (p/cast (ptr i8) (fnptr-of made/kept))) :shown (cast i64 (p/cast (ptr i8) (fnptr-of made/shown)))
+                             :whole (cast i64 (p/cast (ptr i8) (fnptr-of made/whole-text))) :number (cast i64 (p/cast (ptr i8) (fnptr-of made/number-text)))
+                             :precise (cast i64 (p/cast (ptr i8) (fnptr-of made/precise-text))))
           :rounds (cast (ptr st/Rounds) 0) :looping 0 :whole whole :called (ArrayList::new [i64] (malloc-allocator))))
 
 ;;; Has what the loops of a finished function only read be read before them.

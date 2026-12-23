@@ -1,0 +1,175 @@
+;;; Texts that a program makes, and where they live.
+;;;
+;;; What `+` makes of texts lives as long as the frame: each process has memory for that, which
+;;; is begun anew with each frame. Everybody can read it, so that the editor can show what is in it.
+;;;
+;;; What outlives the frame is in a region. A cell or a collection that holds texts has memory for
+;;; them, and a text that is put there is copied into it; so it is there as long as what holds it, is
+;;; saved and brought back with it, and nobody else ever refers to it. What was written over, or was in
+;;; a row that is gone, stays until the next frame at least, for somebody may still be reading it. Before
+;;; a frame, memory that has filled is closed up.
+;;;
+;;; A text never changes. The texts that are in the program itself, and in files, are not copied.
+(module parts.made)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.math" :use [max min])
+(import "coil.primitive" :as primitive)
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.var" :use [var-static])
+(import "parts.state" :as state)
+(import "parts.types" :as ty)
+(import "parts.world" :as world :use [Home])
+
+(defn word [(at i64) (n i64)] (-> (ptr i64)) (cast (ptr i64) (+ at (* 8 n))))
+(defn bytes! [(to i64) (from i64) (n i64)] (-> void) (libc/memcpy (cast (ptr i8) to) (cast (ptr i8) from) n) (do))
+(defn end-it! [(at i64)] (-> void) (store! (cast (ptr u8) at) (: 0 u8)))
+
+;;; ---- for a frame -------------------------------------------------------------------------
+
+; Before the texts: how far it is used, and those that may grow. Whatever goes on being added to is given
+; more room than it needs, and what comes next goes there: so adding to it a thousand times does not
+; copy it as often. Of each: where it begins, where it ends, and where its room does.
+(const END 0) (const TURN 1) (const GROWING 2) (const MOST-GROWING 8)
+(const HEAD 256)
+
+(def the-memory (var-static i64 0))      ; of this process
+(def its-state (var-static i64 0))       ; where the state begins, if this process has one of its own; else 0
+
+;;; Says which memory this process has, and whether the state is its own: then nobody else sees what is in that,
+;;; and it is over with what the process was told to do; so texts are not copied there.
+(defn mine! [(at i64) (own-state i64)] (-> void) (set the-memory at) (set its-state own-state))
+
+(defn memory [] (-> i64) (get the-memory))
+(defn begin-anew! [(at i64)] (-> void) (go-back! at HEAD))
+;;; Forgets what was made since it was used up to `end`.
+(defn go-back! [(at i64) (end i64)] (-> void)
+  (store! (word at END) end)
+  (for [i (range 0 (* 3 MOST-GROWING))] (store! (word at (+ GROWING i)) 0)))
+(defn used-up-to [(at i64)] (-> i64) (max HEAD (load (word at END))))
+;;; Begins anew if there is not much left: what was made last can still be read by the editor.
+(defn go-round! [(at i64)] (-> void) (if (> (used-up-to at) (/ world/MADE-EACH 2)) (begin-anew! at) (go-back! at (used-up-to at))))
+
+;;; Room for a text; 0 if there is none.
+(defn room! [(n i64)] (-> i64)
+  (let [at (get the-memory) end (used-up-to at)]
+    (if (or (< n 0) (>= n (- world/MADE-EACH end 8))) 0
+        (do (store! (word at END) (+ end n 1)) (+ at end)))))
+
+;;; The two after each other; 0 if there is no room.
+(defn joined :cc (cc/NativeCc::C) [(a i64) (long-a i64) (b i64) (long-b i64)] (-> i64)
+  (let [at (get the-memory) long (+ long-a long-b)]
+    (block :done
+      (when (= long-b 0) (return-from :done a))
+      (when (= long-a 0) (return-from :done b))
+      (for [i (range 0 MOST-GROWING)]
+        (let [g (word at (+ GROWING (* 3 i)))]
+          (when (and (= (load g) a) (and (= (load (index g 1)) (+ a long-a)) (< (+ a long) (load (index g 2)))))
+            (bytes! (+ a long-a) b long-b)
+            (end-it! (+ a long))
+            (store! (index g 1) (+ a long))
+            (return-from :done a))))
+      (let [most (if (> long 64) (* 2 long) long) wide (room! most) room (if (= wide 0) long most) to (if (= wide 0) (room! long) wide)]
+        (when (!= to 0)
+          (bytes! to a long-a)
+          (bytes! (+ to long-a) b long-b)
+          (end-it! (+ to long))
+          (when (> room long)
+            (let [turn (load (word at TURN)) g (word at (+ GROWING (* 3 (& turn (- MOST-GROWING 1)))))]
+              (store! (word at TURN) (+ turn 1))
+              (store! g to) (store! (index g 1) (+ to long)) (store! (index g 2) (+ to room)))))
+        to))))
+
+;;; Numbers as text, with a 0 behind; 0 if there is no room.
+(defn whole-text :cc (cc/NativeCc::C) [(x i64)] (-> i64)
+  (let [to (room! 20) (mut at) (+ to 20) (mut left) (if (< x 0) (primitive/isub 0 (cast u64 x)) (cast u64 x))]
+    (if (= to 0) 0
+        (do
+          (end-it! at)
+          (loop
+            (set! at (- at 1))
+            (store! (cast (ptr u8) at) (cast u8 (+ 48 (cast i64 (primitive/urem left (: 10 u64))))))
+            (set! left (primitive/udiv left (: 10 u64)))
+            (when (= left (: 0 u64)) (break)))
+          (when (< x 0) (set! at (- at 1)) (store! (cast (ptr u8) at) #\-))
+          at))))
+(defn number-text :cc (cc/NativeCc::C) [(x f32)] (-> i64) (let [(mut b) (StringBuilder::new (malloc-allocator))] (format! (mut b) "{:?}" x) (plain! (mut b)) (put-down! (mut b))))
+(defn precise-text :cc (cc/NativeCc::C) [(x f64)] (-> i64) (let [(mut b) (StringBuilder::new (malloc-allocator))] (format! (mut b) "{:?}" x) (plain! (mut b)) (put-down! (mut b))))
+(defn put-down! [(b (ptr StringBuilder))] (-> i64)
+  (let [s (as-str (load b)) n (len s) to (room! n)]
+    (when (!= to 0) (for [i (range 0 n)] (store! (cast (ptr u8) (+ to i)) (get s i))) (end-it! (+ to n)))
+    (free! b)
+    to))
+;;; From the shortest digits that say a number, `1.25e-7`, to what one would write: `0.000000125`. No
+;;; point where nothing is behind it, and no `-` before nothing.
+(defn plain! [(b (ptr StringBuilder))] (-> void)
+  (let [a (malloc-allocator) s (as-str (load b)) (mut digits) (StringBuilder::new a) (mut out) (StringBuilder::new a) minus (= (get s 0) #\-) (mut before) 0 (mut point) false (mut i) (if minus 1 0) (mut ten) 0]
+    (when (digit? (get s i))
+      (while (and (< i (len s)) (!= (get s i) #\e))
+        (let [c (get s i)] (if (= c #\.) (set! point true) (do (push! (mut digits) c) (unless point (set! before (+ before 1))))))
+        (set! i (+ i 1)))
+      (when (< i (len s)) (set! ten (match (parse-int (sub s (+ i 1) (len s))) (Some [n] n) (None [] (panic "`{}` is no number" s)))))
+      (let [d (as-str digits) (mut n) (len d) at (+ before ten)]
+        (while (and (> n 0) (and (> n at) (= (get d (- n 1)) #\0))) (set! n (- n 1)))
+        (when (and minus (block :some (for [c (bytes d)] (when (!= c #\0) (return-from :some true))) false)) (push! (mut out) #\-))
+        (when (<= at 0) (push! (mut out) #\0))
+        (for [j (range 0 (max at 0))] (push! (mut out) (if (< j (len d)) (get d j) #\0)))
+        (when (> n at)
+          (push! (mut out) #\.)
+          (for [_ (range at 0)] (push! (mut out) #\0))
+          (for [j (range (max at 0) n)] (push! (mut out) (get d j)))))
+      (clear! b)
+      (push-str! b (as-str out)))
+    (free! (mut digits)) (free! (mut out))))
+(defn digit? [(c u8)] (-> bool) (and (>= c #\0) (<= c #\9)))
+
+;;; A text that is about to be shown by another process, which does not see this one's state: the beginning of it.
+(const SHOWN 512)
+(defn shown :cc (cc/NativeCc::C) [(at i64) (long i64)] (-> i64)
+  (if (or (= (get its-state) 0) (< at (get its-state))) at
+      (let [n (min long SHOWN) to (room! n)] (if (= to 0) at (do (bytes! to at n) (end-it! (+ to n)) to)))))
+
+;;; ---- for as long as what holds it --------------------------------------------------------------------
+
+; The memory of a holder begins with how far it is used, and from where on it is closed up before a frame.
+(const KEPT 0) (const FULL 1) (const KEPT-HEAD 16)
+(const FEW 4096)
+
+(defn end-of [(words i64)] (-> i64) (max KEPT-HEAD (load (word words KEPT))))
+;;; Copies a text into the memory at `words`, of so many bytes; 0 if there is no room.
+(defn put-in! :cc (cc/NativeCc::C) [(words i64) (size i64) (at i64) (long i64)] (-> i64)
+  (let [end (end-of words)]
+    (if (>= long (- size end 1)) 0
+        (let [to (+ words end)]
+          (bytes! to at long) (end-it! (+ to long))
+          (store! (word words KEPT) (+ end long 1))
+          to))))
+;;; What compiled code calls to have a text outlive the frame.
+(defn kept :cc (cc/NativeCc::C) [(words i64) (size i64) (at i64) (long i64)] (-> i64)
+  (cond (= (get its-state) 0) (put-in! words size at long)
+        (< at (get its-state)) at
+        :else (let [to (room! long)] (when (!= to 0) (bytes! to at long) (end-it! (+ to long))) to)))
+
+;;; Before a frame: closes up what filled since the last time, if it is much.
+(defn close-up! [(h (ptr Home))] (-> void)
+  (when (and (!= (.words h) 0) (> (end-of (.words h)) (max FEW (load (word (.words h) FULL)))))
+    (let [size (end-of (.words h)) words (.words h) all (state/memory size) (mut to) KEPT-HEAD (mut l) (state/text-leaves h)]
+      (when (state/begun? h)
+        (for [row (range 0 (state/rows-in h))]
+          (when (state/alive? h row)
+            (for [i (range 0 (/ (len l) 2))]
+              (let [a (state/leaf-place h (get l (* 2 i)) row) at (load a) long (load (state/leaf-place h (get l (+ 1 (* 2 i))) row))]
+                (when (and (>= at words) (< at (+ words size)))
+                  (when (> (+ to long 1) size) (panic "the texts of a cell or a collection are more than were put there"))
+                  (bytes! (+ (cast i64 all) to) at long)
+                  (end-it! (+ (cast i64 all) to long))
+                  (store! a (+ words to))
+                  (set! to (+ to long 1))))))))
+      (bytes! (+ words KEPT-HEAD) (+ (cast i64 all) KEPT-HEAD) (- to KEPT-HEAD))
+      (store! (word words KEPT) to)
+      (store! (word words FULL) (* 2 to))
+      (state/let-go all)
+      (free! (mut l))))
+  (do))

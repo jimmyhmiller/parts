@@ -95,6 +95,13 @@ undone() {   # deleting a part and naming it anew are undone like anything else,
 undone &
 by hidden-word f '(function (params (param from point)) (row balls) (pipe (from b balls) (least (distance (. b at) from))))' $rows 'type:at=at(1,2),n=1' key:enter key:enter key:escape 'type:function f' key:enter 'type:from: point' key:tab 'type:row balls' key:tab 'type:for b in balls' key:enter 'type:least distance(b.at, from)' key:escape &
 by same-shape gems '(collection Gem forever (stored rows) (rows (Gem :at (at 10 20) :worth 5)))' 'type:shape Gem' key:enter 'type:at: point' key:enter 'type:worth: whole = 1' key:enter key:escape 'type:rows gems' key:enter 'type:at = at(10, 20), worth = 5' key:enter key:enter key:escape &
+table() { n=$1 want=$2 gives=$3; shift 3; by "$n" f "$want" 'type:choice Mood' key:enter type:calm key:enter type:angry key:enter key:escape 'type:cell c' key:enter type:whole key:tab type:0 key:escape \
+  'type:function f' key:enter 'type:m: Mood' key:tab "type:$gives" key:tab 'type:table m' key:tab type:calm key:tab "$@" key:escape; }
+table table-gives '(function (params (param m Mood)) number (table (when m) (case (cells (is calm)) 1) (case (cells (is angry)) 3)))' number type:1 key:enter type:angry key:tab type:3 &
+table table-does '(function (params (param m Mood)) nothing (table (when m) (case (cells (is calm)) (do (set c 1) (set c (+ c 2)))) (case (cells (is angry)) (set c 0))))' nothing 'type:c = 1' key:enter 'type:c += 2' key:enter key:enter type:angry key:tab 'type:c = 0' &
+by after-count t '(test (do (let n (pipe (from b balls) (count))) (expect n 1)))' $rows 'type:at=at(1,2),n=1' key:enter key:enter key:escape 'type:test t' key:enter 'type:let n = from b in balls' key:enter type:count key:enter 'type:expect n = 1' key:escape &
+by just-count f '(function whole (pipe (from b balls) (count)))' $rows 'type:at=at(1,2),n=1' key:enter key:enter key:escape 'type:function f' key:enter type:whole key:tab 'type:from b in balls' key:enter type:count key:enter key:escape &
+by joined label '(function (params (param n whole)) text (+ (+ "score " n) "!"))' 'type:function label' key:enter 'type:n: whole' key:tab type:text key:tab 'type:"score " + n + "!"' key:escape &
 by own-names g '(function whole (pipe (from l lines) (sum list)))' 'type:cell list' key:enter type:whole key:tab type:1 key:escape 'type:lines' key:down key:down key:down key:enter 'type:n = 1' key:enter key:enter key:escape 'type:function g' key:enter type:whole key:tab 'type:from l in lines' key:enter 'type:sum list' key:escape &
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 49 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 54 ok"

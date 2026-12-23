@@ -23,6 +23,7 @@
 (import "parts.inputs" :as inputs :use [Input Cells])
 (import "parts.state" :as state :use [Saved Kept Schema])
 (import "parts.engine" :as engine :use [Engine])
+(import "parts.made" :as made)
 (import "parts.means" :as means)
 
 (defstruct Stop [(any bool) (why i64) (part u64) (node i64) (signal i64) (leaves (ArrayList i64))])
@@ -108,7 +109,7 @@
   (let [(mut fresh) (ArrayList::new [u64] (malloc-allocator)) stop (.stop p)]
     (fresh! p q (mut fresh))
     (set! (.stop p) stop)
-    (state/move! old s (world/home-of q) (schema-of (world/home-of q)) (mut fresh))
+    (state/move! old s (world/home-of q) (schema-of (world/home-of q)) (mut fresh) (.at (.w (.e p))) (fnptr-of made/put-in!))
     (when (state/begun? (world/home-of q)) (set! (.carried p) (+ (.carried p) (if (= (.header (world/home-of q)) 0) 1 (- (state/header (world/home-of q) 0) (state/header (world/home-of q) 1))))))
     (free! (mut fresh))))
 
@@ -183,8 +184,11 @@
         (mark! p (- (.at p) 1))))
     (not (.any (.stop p)))))
 
+(defn made-for [(e (ptr Engine)) (box i64)] (-> i64) (world/made-at (.w e) box))
 (defn play! [(p (ptr Program)) (input Input)] (-> void)
   (let [e (.e p) play (base/find-name (.b e) "play")]
+    (made/begin-anew! (made-for e run/PROGRAM))
+    (for [q (.parts (.b e))] (when (and (held? q) (!= (world/home-of q) (world/no-home))) (made/close-up! (world/home-of q))))
     (when (run-part! p inputs/FRAME world/BEGIN world/FAST)
       (inputs/give! (cells p) input)
       (when (and (base/there? play) (= (base/root-kind play) k/FUNCTION) (= (tree/kid-count (.tree play) (tree/kid (.tree play) (base/root play) 0)) 0))

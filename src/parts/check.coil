@@ -282,6 +282,7 @@
                      :else (pair! c i want))]
           (cond
             (not (ty/known? took)) (if (= (.gives o) #\b) yes (unknown))
+            (and (= first #\a) (and (= (.tag took) ty/WORDS) (= (.whole (tree/node (.t c) i)) ops/ADD))) took
             (and (= first #\a) (not (addable? c took))) (wrong c i "{} cannot be added up" (called c took))
             (and (= first #\m) (not (addable? c took))) (wrong c i "{} cannot be multiplied" (called c took))
             (and (= first #\s) (not (ty/number? took))) (wrong c i "{} is no number" (called c took))
@@ -313,16 +314,28 @@
             base/NO-TEXT (wrong c x "{} is no text, or it cannot be read" name)
             (wrong c x "{} is longer than the {} MB that a file can be here" name (/ base/LONGEST-FILE 1048576)))))))
 
+;;; `"score " + n`: a text and what is added to it, each as it is written.
+(defn joined! [(c (ptr C)) (i i64)] (-> Type)
+  (for [j (range 0 (kids-of c i))]
+    (let [x (kid c i j) known (get (.types (.out c)) x)
+          ; what was asked already is not asked again: sums are long, and inside each other
+          t (if (and (ty/known? known) (not (literal? c x))) known (expr! c x (cond (not (literal? c x)) (unknown) (pointed? c x) (ty/simple ty/NUMBER) :else (ty/simple ty/WHOLE))))]
+      (unless (or (not (ty/known? t)) (or (= (.tag t) ty/WORDS) (or (= (.tag t) ty/YES-NO) (ty/number? t))))
+        (wrong c x "{} cannot be added to a text" (called c t))
+        (do))))
+  (ty/simple ty/WORDS))
 (defn many! [(c (ptr C)) (i i64) (want Type)] (-> Type)
   (let [bool-op (= (get (.takes (ops/op (.whole (tree/node (.t c) i)))) 0) #\b)
         (mut t) (if bool-op (ty/simple ty/YES-NO) (if (addable-wanted? c want) want (unknown)))]
     (unless (ty/known? t)
       (for [j (range 0 (kids-of c i))] (when (and (not (ty/known? t)) (not (literal? c (kid c i j)))) (set! t (expr! c (kid c i j) (unknown))))))
+    ; `"a" + n + "b"`: what is added to a text
+    (when (and (= (.whole (tree/node (.t c) i)) ops/ADD) (or (= (.tag t) ty/WORDS) (and (literal? c (kid c i 0)) (= (.tag (expr! c (kid c i 1) (unknown))) ty/WORDS)))) (set! t (ty/simple ty/WORDS)))
     ; all of them take what is wanted
     (when (and (not (ty/known? t)) (literal? c i))
       (set! t (ty/simple (if (block :any (for [j (range 0 (kids-of c i))] (when (pointed? c (kid c i j)) (return-from :any true))) false) ty/NUMBER ty/WHOLE))))
-    (for [j (range 0 (kids-of c i))] (expr! c (kid c i j) t))
-    t))
+    (if (and (= (.tag t) ty/WORDS) (= (.whole (tree/node (.t c) i)) ops/ADD)) (joined! c i)
+        (do (for [j (range 0 (kids-of c i))] (expr! c (kid c i j) t)) t))))
 (defn addable-wanted? [(c (ptr C)) (t Type)] (-> bool) (and (ty/known? t) (and (!= (.tag t) ty/NOTHING) (addable? c t))))
 
 ;;; Two operands of one type. A literal takes the other's; for `*` and `/` one may be a shape
@@ -340,6 +353,7 @@
         (let [t (if (ty/known? hint) hint
                     (if (or (pointed? c a) (pointed? c b)) number (ty/simple ty/WHOLE)))]
           (expr! c a t) (expr! c b t) t)
+      (and (= (.whole (tree/node (.t c) i)) ops/ADD) (or (= (.tag a-type) ty/WORDS) (= (.tag b-type) ty/WORDS))) (joined! c i)
       (literal? c a) (cond (not (ty/known? b-type)) (do (expr! c a (unknown)) (unknown))
                            (and mixed (= (.tag b-type) ty/PART)) (do (expr! c a number) b-type)
                            :else (do (expr! c a b-type) b-type))

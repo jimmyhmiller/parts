@@ -144,6 +144,18 @@
 (defn write-leaf! [(type i64) (at i64) (v u64)] (-> void)
   (case (ty/leaf-size type) 1 (store! (cast (ptr u8) at) (cast u8 v)) 4 (store! (cast (ptr u32) at) (cast u32 (& v 0xffffffff))) (store! (cast (ptr u64) at) v)))
 
+;;; The leaves of a home that are texts, each as two: where it begins, how long it is.
+(defn text-leaves [(h (ptr Home))] (-> (ArrayList i64))
+  (let [(mut types) (numbers) (mut l) (numbers)]
+    (for [s (.spots h)] (push! (mut types) (.type s)))
+    (for [i (range 0 (len types))] (when (= (get types i) ty/TEXT-AT) (push! (mut l) i) (push! (mut l) (ty/length-place (mut types) i))))
+    (free! (mut types))
+    l))
+(defn leaf-place [(h (ptr Home)) (leaf i64) (row i64)] (-> (ptr i64)) (let [s (get (.spots h) leaf)] (cast (ptr i64) (+ (.base s) (* row (.stride s))))))
+;;; Where a text is now that was at `at` when it was put into `h`.
+(defn text-now [(h (ptr Home)) (at i64)] (-> i64)
+  (if (and (!= (.words h) 0) (and (>= at (.words-from h)) (< at (+ (.words-from h) (.words-size h))))) (+ (.words h) (- at (.words-from h))) at))
+
 (defn header [(h (ptr Home)) (n i64)] (-> i64) (if (= (.header h) 0) 0 (load (cast (ptr i64) (+ (.header h) (* 8 n))))))
 (defn rows-in [(h (ptr Home))] (-> i64) (if (= (.header h) 0) 1 (header h 0)))
 (defn generation [(h (ptr Home)) (row i64)] (-> i64) (cast i64 (load (cast (ptr u32) (+ (.generations h) (* row 8))))))
@@ -178,11 +190,15 @@
     (store! (index h 1) (- all n))
     (store! (index h 2) (cond (> limit 0) (if (= n limit) 0 n) (< n all) (+ n 1) :else 0))))
 
-;;; Moves all that is at `old` to `new`, a place of another form; `fresh` is what a new row is.
-(defn move! [(old (ptr Home)) (a (ptr Schema)) (new (ptr Home)) (b (ptr Schema)) (fresh (ptr (ArrayList u64)))] (-> void)
+;;; Moves all that is at `old` to `new`, a place of another form; `fresh` is what a new row is. `put-text!` copies
+;;; a text into the memory of the new one (parts.made); one is
+;;; there for ever if it begins in what comes after `lasting`.
+(defn move! [(old (ptr Home)) (a (ptr Schema)) (new (ptr Home)) (b (ptr Schema)) (fresh (ptr (ArrayList u64)))
+             (lasting i64) (put-text! (fnptr (cc/NativeCc::C) [i64 i64 i64 i64] i64))] (-> void)
   (when (begun? old)
     (let [(mut v) (ArrayList::new [u64] (malloc-allocator)) (mut w) (ArrayList::new [u64] (malloc-allocator)) n (rows-in old)
-          both (and (!= (.header old) 0) (!= (.header new) 0)) other (and both (!= (.limit old) (.limit new))) (mut from) (if other (last-rows old (.limit new)) (numbers))]
+          both (and (!= (.header old) 0) (!= (.header new) 0)) other (and both (!= (.limit old) (.limit new))) (mut from) (if other (last-rows old (.limit new)) (numbers)) (mut texts) (text-leaves new)]
+      (world/no-words! new)
       ; what `new` had, if it had something, was never there
       (when both (world/never-were! new 0 (rows-in new)))
       (when other (as-first! old new (mut from)))
@@ -194,9 +210,16 @@
         (clear! (mut w))
         (for [x fresh] (push! (mut w) x))
         (carry! a (.root a) (mut v) b (.root b) (mut w))
+        (when (alive? new row)
+          (for [i (range 0 (/ (len texts) 2))]
+            (let [leaf (get texts (* 2 i)) at (text-now old (cast i64 (get w leaf))) long (cast i64 (get w (get texts (+ 1 (* 2 i)))))]
+              (unless (or (= long 0) (and (>= at lasting) (< at (+ lasting world/MADE))))
+                (let [to (put-text! (.words new) (.words-size new) at long)]
+                  (when (= to 0) (panic "there is no room for the texts of what got another form"))
+                  (set! (mut w) leaf (cast u64 to)))))))
         (write-row! new row (mut w)))
       (store! (cast (ptr u8) (.begun new)) (: 2 u8))
-      (free! (mut v)) (free! (mut w)) (free! (mut from)))))
+      (free! (mut v)) (free! (mut w)) (free! (mut from)) (free! (mut texts)))))
 
 ;;; ---- saving it all -------------------------------------------------------------------------
 
@@ -205,10 +228,29 @@
 (defstruct Saved [(all (ArrayList (ptr Kept))) (own i64)])     ; `own`: how many bytes were not shared
 
 ;;; The pieces of memory a cell or a collection is in, one after another.
-(defn pieces! [(h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void) (pieces-for! h (header h 0) out))
+(defn pieces! [(h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void)
+  (pieces-for! h (header h 0) out)
+  (when (!= (.words h) 0) (push! out (world/Piece :at (.words h) :size (max 16 (load (cast (ptr i64) (.words h))))))))
+;;; Has the texts that were kept be where those of `h` are, if that is a new place of the same form.
+(defn as-in! [(q (ptr Kept)) (h (ptr Home))] (-> void)
+  (when (!= (.words (.home q)) (.words h))
+    (let [(mut old) (as-home q) (mut l) (text-leaves h)]
+      (when (!= (.words old) 0)
+        (for [row (range 0 (rows-in (mut old)))]
+          (for [i (range 0 (/ (len l) 2))]
+            (let [a (leaf-place (mut old) (get l (* 2 i)) row) now (text-now (mut old) (load a))]
+              (when (!= now (load a)) (store! a (+ (.words h) (- now (.words old)))))))))
+      (free! (mut l)) (free! (mut (.spots old)))
+      (set! (.words (.home q)) (.words h))
+      (set! (.words-from (.home q)) (.words h))))
+  (do))
 ;;; Where at `h`, a place of the same form, what was kept goes, which had as many rows as its own header says.
 (defn kept-pieces! [(q (ptr Kept)) (h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void)
-  (pieces-for! h (if (= (.header (.home q)) 0) 0 (load (cast (ptr i64) (index (.at q) 8)))) out))
+  (as-in! q h)
+  (pieces-for! h (if (= (.header (.home q)) 0) 0 (load (cast (ptr i64) (index (.at q) 8)))) out)
+  ; the rest is its texts
+  (let [n (- (.size q) (size-of out))] (when (> n 0) (push! out (world/Piece :at (.words h) :size n)))))
+(defn size-of [(l (ptr (ArrayList world/Piece)))] (-> i64) (let [(mut n) 0] (for [x l] (set! n (+ n (.size x)))) n))
 (defn pieces-for! [(h (ptr Home)) (rows i64) (out (ptr (ArrayList world/Piece)))] (-> void)
   (if (= (.header h) 0)
       (push! out (world/Piece :at (.begun h) :size (.cell-size h)))
@@ -266,9 +308,7 @@
 ;;; Puts back what was kept, where it is now of the same form.
 (defn put-back! [(q (ptr Kept)) (h (ptr Home))] (-> void)
   (let [(mut p) (ArrayList::new [world/Piece] (malloc-allocator)) (mut at) 0 high (header h 0)]
-    ; the header comes first and says how many rows there are
-    (when (!= (.header h) 0) (libc/memcpy (cast (ptr i8) (.begun h)) (.at q) 32))
-    (pieces! h (mut p))
+    (kept-pieces! q h (mut p))
     (for [x p] (libc/memcpy (cast (ptr i8) (.at x)) (index (.at q) at) (.size x)) (set! at (+ at (.size x))))
     ; rows it did not have yet have never been
     (world/never-were! h (header h 0) high)
@@ -278,6 +318,13 @@
 (defn as-home [(q (ptr Kept))] (-> Home)
   (let [(mut h) (.home q) at (cast i64 (.at q)) (mut spots) (ArrayList::new [world/Spot] (malloc-allocator)) old (.home q)]
     (set! (.begun h) at)
+    ; its texts come last
+    (when (!= (.words old) 0)
+      (let [(mut p) (ArrayList::new [world/Piece] (malloc-allocator))]
+        (pieces-for! (mut h) (if (= (.header old) 0) 0 (load (cast (ptr i64) (+ at 8)))) (mut p))
+        (set! (.words-size h) (- (.size q) (size-of (mut p))))
+        (set! (.words h) (if (= (.words-size h) 0) 0 (+ at (size-of (mut p)))))
+        (free! (mut p))))
     (if (= (.header old) 0)
         (for [s (.spots old)] (push! (mut spots) (world/Spot :base (+ at (- (.base s) (.begun old))) :stride 0 :type (.type s))))
         (let [n (load (cast (ptr i64) (+ at 8))) (mut from) (+ at 32 (* 8 n))

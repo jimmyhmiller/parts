@@ -111,6 +111,14 @@
 ; texts are the same has to look at what is there
 (const TEXT-AT 4) (const TEXT-LONG 5)
 
+;;; Which leaf says how long the text is that begins at leaf `i`: as many of the one come before as of the other.
+(defn length-place [(l (ptr (ArrayList i64))) (i i64)] (-> i64)
+  (let [(mut nth) 0]
+    (for [j (range 0 i)] (when (= (get l j) TEXT-AT) (set! nth (+ nth 1))))
+    (block :found
+      (for [j (range 0 (len l))] (when (= (get l j) TEXT-LONG) (if (= nth 0) (return-from :found j) (set! nth (- nth 1)))))
+      (panic "a text has no length"))))
+
 ;;; The language's type of a leaf that memory has as `p`: not of rows and words, which are several.
 (defn of-leaf [(p i64)] (-> i64) (case p F32 NUMBER F64 PRECISE I64 WHOLE BOOL YES-NO (panic "no leaf is a {}" p)))
 (defn leaf-size [(p i64)] (-> i64) (case p F32 4 BOOL 1 8))

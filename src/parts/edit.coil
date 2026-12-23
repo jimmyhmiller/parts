@@ -977,6 +977,9 @@
           (cond (= what k/EACH) (return-from :done true)
                 (= what k/DO) (do)
                 (= what k/IF) (when (= (place e x) 0) (return-from :done false))
+                ; what a row of a table does, if the table is there for that
+                (= what k/CASE) (when (!= (slot-of e x) "s") (return-from :done false))
+                (= what k/TABLE) (when (!= (kind e x) k/CASE) (return-from :done false))
                 (= what k/WHILE) (if (= (place e x) 0) (return-from :done false) (return-from :done true))
                 ; in what a kind has done, line by line
                 (and (not (k/built-in? what)) (and (listed? e x) (= (slot-of e x) "s"))) (return-from :done true)
@@ -1239,6 +1242,28 @@
 (defn in-its-line! [(e (ptr Edit))] (-> void)
   (when (= (slot-of e (.cur e)) "s") (push! (field e lines) (.uid (node e (up e (.cur e)))))))
 (defn in-line? [(e (ptr Edit)) (i i64)] (-> bool) (block :yes (for [u (.lines e)] (when (= u (.uid (node e i))) (return-from :yes true))) false))
+;;; Whether node `x` is what a row of a table comes to, and there is nothing to do before that value.
+(defn row-said? [(e (ptr Edit)) (x i64)] (-> bool)
+  (and (!= x tree/NONE)
+    (and (!= (up e x) tree/NONE)
+      (and (= (kind e (up e x)) k/CASE)
+        (and (= (slot-of e x) "s") (and (not (done? e (up e (up e x)))) (a-value? e x)))))))
+;;; Whether node `x` is the step that says what a pipeline comes to.
+(defn ends-pipe? [(e (ptr Edit)) (x i64)] (-> bool)
+  (and (!= x tree/NONE)
+    (and (!= (up e x) tree/NONE)
+      (and (= (kind e (up e x)) k/PIPE)
+        (case (kind e x) k/COUNT true k/SUM true k/LEAST true k/GREATEST true k/SOME true k/CALL true false)))))
+(defn gap-below? [(e (ptr Edit)) (x i64)] (-> bool)
+  (or (= (kind e x) k/HOLE) (block :any (for [c (range 0 (kid-count e x))] (when (gap-below? e (kid e x c)) (return-from :any true))) false)))
+;;; Whether a node is there for what it comes to, and not for what it does.
+(defn a-value? [(e (ptr Edit)) (x i64)] (-> bool)
+  (let [n (node e x) q (base/find-id (.b e) (.part n))]
+    (case (.kind n)
+      k/NUM true k/INT true k/TEXT true k/YES true k/NO true k/REF true k/OP true k/GET true k/ITS true k/MAKE true k/IN true
+      k/CALL (and (base/there? q) (let [f (base/called (.b e) q)]
+               (and (base/there? f) (let [t (.tree f) gives (tree/node t (tree/kid t (base/root f) 1))] (!= (.part gives) (base/built-in "nothing"))))))
+      false)))
 (defn new-line! [(e (ptr Edit))] (-> void)
   ; a cell that Tab or `,` added, with nothing said in it, does not stay
   (let [i (.cur e) p (up e i)]
@@ -1249,6 +1274,11 @@
     ; nothing comes after what each row does: with its lines, the pipeline ends too
     (when (and empty (and (!= x tree/NONE) (and (= (kind e x) k/EACH) (and (!= (up e x) tree/NONE) (= (kind e (up e x)) k/PIPE)))))
       (set! x (line-of e (up e x))))
+    ; what a row of a table comes to is said in one line, if that is a value: the next is another row
+    (when (and (not empty) (row-said? e x)) (set! x (up e x)))
+    ; nor does anything come after what a pipeline comes to
+    (when (and (not empty) (and (ends-pipe? e x) (not (gap-below? e x))))
+      (let [pipe (up e x) line (line-of e pipe)] (set! x (if (= line tree/NONE) pipe line))))
     (cond
       ; something that is a list with nothing in it yet gets its first
       (and (not (.atom e)) (and (= (kid-count e i) 0) (and (!= (kind e i) k/HOLE) (looks/lines-at? (kind e i) LAST)))) (own-line! e)

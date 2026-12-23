@@ -13,11 +13,11 @@
 (import "coil.string" :use [StringBuilder])
 (import "parts.state" :as state)
 (import "parts.tree" :as tree)
+(import "parts.types" :as ty)
 (import "parts.world" :as world :use [Home Spot])
 
 (const MAGIC (: 0x5041525453000001 u64))
 ;;; The type of a leaf that says where a text is; how long it is follows. In memory it is a word.
-(const TEXT-AT 100)
 
 (defstruct Stored [(part u64) (home (ptr Home))])
 
@@ -39,6 +39,7 @@
   (let [h (.home x)]
     (put! w (cast i64 (.part x)))
     (put! w (.begun h)) (put! w (.header h)) (put! w (.generations h))
+    (put! w (.words h)) (put! w (.words-size h))
     (put! w (len (.spots h)))
     (for [s (.spots h)] (put! w (.base s)) (put! w (.stride s)) (put! w (.type s)))))
 
@@ -49,7 +50,7 @@
 (defn take-home! [(r (ptr Reader)) (h (ptr Home))] (-> u64)
   (let [part (take! r)]
     (store! h (Home :shape 0 :schema (cast (ptr i8) 0) :begun (take! r) :header (take! r) :generations (take! r) :spots (ArrayList::new [Spot] (malloc-allocator))
-                    :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0))
+                    :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0 :words (take! r) :words-size (take! r) :words-from 0))
     (for [_ (range 0 (take! r))]
       (let [base (take! r) stride (take! r) type (take! r)] (push! (field h spots) (Spot :base base :stride stride :type type))))
     (cast u64 part)))
@@ -61,20 +62,21 @@
 (defn digest [(all (ptr (ArrayList Stored)))] (-> u64)
   (let [(mut x) (: 17 u64)]
     (for [s all] (when (!= (.part s) inputs/STATE-COUNTS)      ; laid out for pictures, no program did it
-      (let [h (.home s)]
+      (let [h (.home s) (mut types) (ArrayList::new [i64] (malloc-allocator))]
+        (for [q (.spots h)] (push! (mut types) (.type q)))
         (set! x (tree/mix x (cast u64 (len (.spots h)))))   ; its identity may be new each time a file is read
         (for [row (range 0 (state/rows-in h))]
           (when (state/alive? h row)
             (set! x (tree/mix x (cast u64 row)))
             (when (!= (.header h) 0) (set! x (tree/mix x (cast u64 (state/generation h row)))))
-            (let [(mut at) 0]
-              (while (< at (len (.spots h)))
-                (let [v (leaf h at row)]
-                  (if (= (.type (get (.spots h) at)) TEXT-AT)
-                      (let [n (cast i64 (leaf h (+ at 1) row))]
-                        (set! x (tree/mix x (cast u64 n)))
-                        (for [i (range 0 n)] (set! x (tree/mix x (cast u64 (load (index (cast (ptr u8) v) i))))))
-                        (set! at (+ at 2)))
-                      (do (set! x (tree/mix x v)) (set! at (+ at 1))))))))))))
+            (for [at (range 0 (len (.spots h)))]
+              (case (.type (get (.spots h) at))
+                ; where it lies is no matter, only what is there
+                ty/TEXT-AT (let [n (cast i64 (leaf h (ty/length-place (mut types) at) row))]
+                             (set! x (tree/mix x (cast u64 n)))
+                             (for [i (range 0 n)] (set! x (tree/mix x (cast u64 (load (index (cast (ptr u8) (leaf h at row)) i)))))))
+                ty/TEXT-LONG (do)
+                (set! x (tree/mix x (leaf h at row)))))))
+        (free! (mut types)))))
     x))
 (defn leaf [(h (ptr Home)) (i i64) (row i64)] (-> u64) (let [s (get (.spots h) i)] (state/read-leaf (.type s) (+ (.base s) (* row (.stride s))))))

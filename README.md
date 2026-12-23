@@ -39,8 +39,13 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 A text is never changed; a piece of one is only where it begins and how long it is, so taking one apart copies
 nothing. Places are counted in bytes from 0.
 
+`"score " + n + "!"` makes a new one, of texts, numbers and yes or no. It lives until the frame ends. Put in a cell
+or a row it is copied to where that is, so it lives in the same region, and is gone when the region is cleared. Adding to
+a variable again and again is no worse than once: `all += name + "\n"` a thousand times copies `all` about ten times.
+
 | | |
 |---|---|
+| `a + b`, `"n = " + n` | one after the other. Of `1 + 2 + "a"` the numbers are added first, for they come first: `3a` |
 | `length(t)`, `byte-at(t, 0)`, `cut(t, 2, 5)`, `=` | a place the text does not have, or one inside a character, stops the program there |
 | `from line in lines(t)`, `from w in pieces(line, ",")` | goes through them; a line ends with its line break, `\n` or `\r\n` |
 | `file("notes.txt")` | what the file says, from the folder of the codebase. It belongs to the program: an exported one carries it. When it changes, that is an edit, and only the tests that read it run again. At most 16 MB |
@@ -65,6 +70,7 @@ the file itself has the new text from the next frame on. `tests/shopping.parts` 
 | `check-killed.py SEED TIMES` | kills the editor at random, half of the time while it writes a file: at most the line being typed is lost |
 | `./check-files.sh` | a file that a program names: what happens when it changes, is missing, or is no text |
 | `./check-words.py [SEED]` | random texts taken apart, against Python |
+| `selftest texts SEED` | texts that a running program makes and stores, while shapes, storage and regions change and time goes back |
 | `./check-names.py` | that a part of your own can have any name that the library has |
 | `./check-export.sh`, `./check-ends.sh`, `./seeds.sh` | exported programs, how things end, random edits |
 

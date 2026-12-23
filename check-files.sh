@@ -9,14 +9,14 @@ mkdir "$t/c"; "$p" "$t/c" put < tests/shopping.parts; echo '(part other (test (e
 is missing "$("$p" "$t/c" check | head -1)" "list: there is no file shopping.txt in $t/c"
 cp tests/shopping.txt "$t/c/"
 is there "$("$p" "$t/c" check)" ''
-is first "$(ran)" '2 tests, 0 failed; 2 had to run'
-is again "$(ran)" '2 tests, 0 failed; 0 had to run'
+is first "$(ran)" '3 tests, 0 failed; 3 had to run'
+is again "$(ran)" '3 tests, 0 failed; 0 had to run'
 touch "$t/c/shopping.txt"
-is touched "$(ran)" '2 tests, 0 failed; 0 had to run'
+is touched "$(ran)" '3 tests, 0 failed; 0 had to run'
 echo 'apples 1' >> "$t/c/shopping.txt"
-is changed "$(ran)" '2 tests, 1 failed; 1 had to run'
+is changed "$(ran)" '3 tests, 2 failed; 2 had to run'
 cp tests/shopping.txt "$t/c/"
-is back "$(ran)" '2 tests, 0 failed; 1 had to run'
+is back "$(ran)" '3 tests, 0 failed; 2 had to run'
 printf 'apples \377\n' > "$t/c/shopping.txt"
 is no-text "$("$p" "$t/c" check | head -1)" 'list: shopping.txt is no text, or it cannot be read'
 is while-open "$("$p" selftest file "$t")" 'a file that changes is an edit: ok'

@@ -36,25 +36,13 @@
 (defn kept? [(e (ptr Engine)) (q (ptr Part))] (-> bool)
   (and (program/held? q) (or (program/used? (.b e) q) (= (len (.problems (engine/check-of q))) 0))))
 
-;;; Where all of it is, with the leaves marked that say where a text is.
+;;; Where all of it is.
 (defn stored [(e (ptr Engine))] (-> (ArrayList Stored))
   (let [(mut all) (ArrayList::new [Stored] (malloc-allocator))]
     (for [q (.parts (.b e))]
       (when (and (kept? e q) (!= (world/home-of q) (world/no-home)))
-        (let [h (world/home-of q) copy (p/cast (ptr world/Home) (box-home h))]
-          (for [f (.forms (program/schema-of h))]
-            (when (and (= (.kind f) state/PLAIN-LEAF) (and (= (.type f) ty/WORDS) (= (len (.leaves f)) 2)))
-              (let [i (get (.leaves f) 0) (mut s) (get (.spots h) i)]
-                (set! (.type s) packed/TEXT-AT)
-                (set! (field copy spots) i s))))
-          (push! (mut all) (Stored :part (.id q) :home copy)))))
+        (push! (mut all) (Stored :part (.id q) :home (world/home-of q)))))
     all))
-(import "coil.alloc" :as alloc)
-(defn box-home [(h (ptr world/Home))] (-> (ptr world/Home))
-  (let [(mut spots) (ArrayList::new [world/Spot] (malloc-allocator)) (mut new) (load h)]
-    (for [s (.spots h)] (push! (mut spots) s))
-    (set! (.spots new) spots)
-    (alloc/box! (malloc-allocator) world/Home new)))
 
 ;;; ---- the functions ---------------------------------------------------------------------
 

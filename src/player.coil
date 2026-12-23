@@ -17,6 +17,7 @@
 (import "vl.platform.app" :as app :use [App Event Frame])
 (import "vl.platform.display" :as d :use [Scene])
 (import "parts.inputs" :as inputs :use [Input Cells])
+(import "parts.made" :as made)
 (import "parts.packed" :as packed :use [Stored Reader])
 (import "parts.times" :as times)
 (import "parts.world" :as world :use [Home])
@@ -53,7 +54,7 @@
 (defn open! [] (-> (ptr Game))
   (let [(mut r) (Reader :at (table)) heap (malloc-allocator) (mut begins) (ArrayList::new [Begin] heap) (mut stops) (ArrayList::new [Stop] heap) (mut all) (ArrayList::new [Stored] heap)]
     (when (!= (cast u64 (packed/take! (mut r))) packed/MAGIC) (panic "this program and its player are not of one version"))
-    (let [memory (world/map! false true) texts (packed/take! (mut r)) size (packed/take! (mut r)) words (packed/take! (mut r)) play (packed/take! (mut r)) frame (packed/take! (mut r))]
+    (let [memory (let [m (world/map! false true)] (made/mine! (+ m world/MADE) 0) m) texts (packed/take! (mut r)) size (packed/take! (mut r)) words (packed/take! (mut r)) play (packed/take! (mut r)) frame (packed/take! (mut r))]
       (libc/memcpy (cast (ptr i8) (+ memory world/TEXTS)) (cast (ptr i8) texts) size)
       (for [_ (range 0 (packed/take! (mut r)))]
         (let [does (packed/take! (mut r)) begun (packed/take! (mut r))] (push! (mut begins) (Begin :does does :begun (cast (ptr u8) begun)))))
@@ -84,11 +85,15 @@
     (libc/_exit 3)))
 (defn emptied :cc (cc/NativeCc::C) [(header (ptr i64)) (generations (ptr u32))] (-> void) (world/empty! header generations))
 (export-c [stopped :as "parts_stopped"] [emptied :as "parts_emptied"])
+(export-c [made/joined :as "parts_joined"] [made/kept :as "parts_kept"] [made/shown :as "parts_shown"]
+          [made/whole-text :as "parts_whole"] [made/number-text :as "parts_number"] [made/precise-text :as "parts_precise"])
 
 ;;; ---- playing ---------------------------------------------------------------------------
 
 (defn frame! [(g (ptr Game)) (passed f64)] (-> void)
   (let [now (+ (inputs/now (.cells g)) passed)]
+    (made/begin-anew! (made/memory))
+    (for [s (.all g)] (made/close-up! (.home s)))
     (call! (.frame g))
     (inputs/give! (.cells g) (Input :held (.held g) :pressed (.pressed g) :x (.x g) :y (.y g) :passed passed :now now))
     (set! (.pressed g) 0)

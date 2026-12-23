@@ -687,3 +687,64 @@
   (let [(mut i) 0]
     (while (and (< i (min (len a) (len b))) (= (get a i) (get b i))) (set! i (+ i 1)))
     (format (malloc-allocator) "  was:  {}\n  now:  {}" (sub a (max 0 (- i 200)) (min (len a) (+ i 200))) (sub b (max 0 (- i 200)) (min (len b) (+ i 200))))))
+
+;;; Texts that a running program makes and stores, while its shapes, its storage and its regions change, it goes
+;;; back in time and does frames again: whatever happens, each says what it is of.
+(defn texts! [(seed i64) (steps i64)] (-> i64)
+  (let [b (base/new-base "") e (engine/engine b) p (program/program e) (mut x) (+ 1 (* 7919 (cast u64 seed))) (mut wrong) 0 (mut backs) 0 (mut changes) 0
+        a (malloc-allocator) shapes ["(shape (field who#1 text) (field n#2 whole))" "(shape (field n#2 whole) (field also#3 text \"new\") (field who#1 text))" "(shape (field n#2 whole) (field size#4 number 1.0) (field who#1 text))"]]
+    (library/load! b)
+    (engine/arrived! e 0)
+    (put! e "hall" "(region forever)")
+    (put! e "Note" (get shapes 0))
+    (put! e "count" "(one whole forever 0)")
+    (put! e "title" "(one text hall \"\")")
+    (put! e "notes" "(collection Note hall (stored rows))")
+    (put! e "said" "(function (params (param n whole)) text (+ \"number \" n))")
+    (put! e "play" "(function (params) nothing (do (set count (+ count 1)) (if (= (mod count 5) 0) (set title (said count))) (pipe (range i 0 60) (each (add notes (Note :who (said (+ (* 100 count) i)) :n (+ (* 100 count) i))))) (pipe (from r notes) (where (< (. r n) (* 100 (- count 9)))) (each (remove r))) (pipe (from r notes) (where (= (mod (+ (. r n) count) 4) 0)) (each (set (. r n) (+ (. r n) 1)) (set (. r who) (said (. r n))))) (if (= (mod count 97) 0) (clear hall))))")
+    (engine/watch! e (base/find-name b "said") true)
+    (for [step (range 0 steps)]
+      (when (= wrong 0)
+        (let [r (dice! (mut x) 100)]
+          (cond
+            (< r 4) (do (put! e "Note" (get shapes (dice! (mut x) 3))) (set! changes (+ changes 1)))
+            (< r 8) (do (put! e "notes" (get ["(collection Note hall (stored rows))" "(collection Note hall (stored columns))" "(collection Note forever (stored rows 500))"] (dice! (mut x) 3))) (set! changes (+ changes 1)))
+            (< r 10) (do (put! e "title" (get ["(one text hall \"\")" "(one text forever \"\")"] (dice! (mut x) 2))) (set! changes (+ changes 1)))
+            ; what takes the places that others left: they come back to other ones
+            (< r 13) (put! e "spare" (get ["(collection Note forever (stored rows))" "(collection Note forever (stored columns))" "(one text forever \"\")" "(one whole forever 0)"] (dice! (mut x) 4)))
+            (< r 14) (engine/rest! e)
+            (and (< r 25) (> (.at p) 1)) (let [n (- (.at p) (+ 1 (dice! (mut x) (min (if (= r 14) 40 4) (.at p)))))] (program/go-to! p (- n (dice! (mut x) (+ 1 (min n 3)))) n) (set! backs (+ backs 1)))
+            (< r 30) (when (> (.at p) 0) (program/watch! p) (set! wrong (+ wrong (watched-text e p step))))
+            :else (frames! p 1))
+          (program/follow! p)
+          (when (.any (.stop p)) (println "step {}: it stopped: {}" step (show/stop e (.stop p))) (set! wrong (+ wrong 1)))
+          (set! wrong (+ wrong (texts-differ e step))))))
+    (println "texts {}: {} frames, {} changes, {} times back, {} wrong" seed (program/frame-number p) changes backs wrong)
+    (engine/close! e)
+    wrong))
+(defn text-of [(h (ptr world/Home)) (leaf i64) (long i64) (row i64)] (-> String)
+  (cast String (slice::new (cast (ptr u8) (load (state/leaf-place h leaf row))) (load (state/leaf-place h long row)))))
+(defn texts-differ [(e (ptr Engine)) (step i64)] (-> i64)
+  (let [b (.b e) title (world/home-of (base/find-name b "title")) notes (base/find-name b "notes") h (world/home-of notes) a (malloc-allocator) (mut wrong) 0
+        s (text-of title 0 1 0) count (cast i64 (leaf e "count" 0 0))
+        shape (.tree (base/find-name b "Note")) (mut n) 0 (mut who) 0 (mut at) 0 (mut also) -1]
+    (when (and (> (len s) 0) (!= s (format a "number {}" (- count (% count 5))))) (println "step {}: the title says {} in frame {}" step s count) (set! wrong 1))
+    ; where the fields are among the leaves now
+    (for [k (range 0 (tree/kid-count shape (.root shape)))]
+      (let [name (.name (tree/node shape (tree/kid shape (.root shape) k)))]
+        (cond (= name "n") (set! n at) (= name "who") (set! who at) (= name "also") (set! also at) :else (do))
+        (set! at (+ at (if (or (= name "who") (= name "also")) 2 1)))))
+    (when (state/begun? h)
+      (for [row (range 0 (state/rows-in h))]
+        (when (and (state/alive? h row) (= wrong 0))
+          (let [says (text-of h who (+ who 1) row) wanted (format a "number {}" (load (state/leaf-place h n row)))]
+            (when (!= says wanted) (println "step {}: row {} says {}, not {}" step row says wanted) (set! wrong 1))
+            (when (and (>= also 0) (!= (text-of h also (+ also 1) row) "new")) (println "step {}: row {} has something else for `also`" step row) (set! wrong 1))))))
+    wrong))
+;;; What the process that watches made can be read here.
+(defn watched-text [(e (ptr Engine)) (p (ptr program/Program)) (step i64)] (-> i64)
+  (let [q (base/find-name (.b e) "said") body (tree/kid (.tree q) (base/root q) 2) times (program/seen e q body 0)]
+    (if (= times 0) 0
+        (let [at (program/seen e q body 1) long (program/seen e q body 2) s (cast String (slice::new (cast (ptr u8) at) long))
+              n (program/seen e q (tree/kid (.tree q) body 1) 1)]
+          (if (= s (format (malloc-allocator) "number {}" n)) 0 (do (println "step {}: `said` was seen to give {} for {}" step s n) 1))))))

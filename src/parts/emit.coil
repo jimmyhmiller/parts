@@ -61,6 +61,7 @@
 ;;; A part whose tree is being worked on: the one being compiled, or one put in place of a call.
 (defstruct Scope [(part (ptr base/Part)) (t (ptr tree/Tree)) (c (ptr check/Check)) (bound (ArrayList Bound)) (deep i64)])
 
+(defstruct Texts [(joined i64) (kept i64) (shown i64) (whole i64) (number i64) (precise i64)])      ; (parts.made)
 (defstruct E
   [(f (ptr st/Func))
    (b (ptr base/Base))
@@ -74,6 +75,7 @@
    (watch i64)                  ; where values seen go, 0 if none are wanted
    (stop i64)                   ; the address of what stops the program
    (empty i64)                  ; and of what empties a collection
+   (texts Texts)                ; and of what makes and keeps texts
    (rounds (ptr st/Rounds)) ; its loops, for what they only read to be read once; 0 for none
    (looping i64)                ; in how many loops this is
    (whole (ptr Whole))          ; the program it is a part of, if that is exported; else 0
@@ -405,7 +407,10 @@
     (let [at (number e (+ (.watch e) (* i (* 8 world/WATCHED)))) (mut l) (leaves e t)]
       (put-at! e ty/I64 at 0 (whole2 e st/OP-ADD (get-at e ty/I64 at 0) (number e 1)))
       (for [j (range 0 (len l))]
-        (when (and (< j (- world/WATCHED 1)) (< (+ before j) (len out))) (put-at! e (if (= (get l j) ty/BOOL) ty/I64 (get l j)) at (* 8 (+ j 1)) (get out (+ before j)))))
+        (when (and (< j (- world/WATCHED 1)) (< (+ before j) (len out)))
+          (put-at! e (if (= (get l j) ty/BOOL) ty/I64 (get l j)) at (* 8 (+ j 1))
+            (if (or (!= (get l j) ty/TEXT-AT) (> (+ before (len l)) (len out))) (get out (+ before j))
+                (let [(mut v) (values)] (for [q (range before (len out))] (push! (mut v) (get out q))) (let [r (shown! e (mut l) (mut v) j)] (free! (mut v)) r))))))
       (free! (mut l))))
   (do))
 
@@ -499,6 +504,7 @@
     (unless (or (place! e s (kid s i 0) (mut x)) (.dead e)) (panic "something that is no place is set, which the checker should have refused"))
     (unless (.dead e)
       (as-many e s i (len v) (len x))
+      (keep-texts! e s i (mut x) (mut v))
       (for [j (range 0 (len x))] (write-place! e (get x j) (leaf-of v j))))
     (free! (mut v)) (free! (mut x))))
 
@@ -715,14 +721,6 @@
     (if (= at 0) (stop! e s i world/NO-ROOM)
         (do (push! out (number e at)) (push! out (number e (len says)))))))
 
-;;; Which leaf says how long the text is that begins at leaf `i`: as many of the one come before as of the other.
-(defn length-place [(l (ptr (ArrayList i64))) (i i64)] (-> i64)
-  (let [(mut nth) 0]
-    (for [j (range 0 i)] (when (= (get l j) ty/TEXT-AT) (set! nth (+ nth 1))))
-    (block :found
-      (for [j (range 0 (len l))] (when (= (get l j) ty/TEXT-LONG) (if (= nth 0) (return-from :found j) (set! nth (- nth 1)))))
-      (panic "a text has no length"))))
-
 ; C's functions of memory: no text ever changes, so they too give the same for the same
 (extern memcmp :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i64] (-> i32))
 (extern memchr :cc (cc/NativeCc::C) [(ptr i8) i32 i64] (-> (ptr i8)))
@@ -735,6 +733,67 @@
         off (gives-same! e (outside e "memcmp" (cast i64 (p/cast (ptr i8) (fnptr-of memcmp)))) [a b (select e ty/I64 even long-a (number e 0))] st/T-I64)]
     ; it gives an i32: nothing is said of the upper half
     (whole2 e st/OP-AND even (is e (whole2 e st/OP-AND off (number e 0xffffffff)) 0))))
+
+;;; A text that is made: goes on with where it is, unless there is no room for it.
+(defn made! [(e (ptr E)) (s (ptr Scope)) (i i64) (at u32)] (-> u32)
+  (unless (.dead e)
+    (let [(mut full) (join e) (mut on) (join e)]
+      (choose! e (is e at 0) (mut full) (mut on))
+      (land! e (mut full))
+      (stop! e s i world/NO-ROOM)
+      (land! e (mut on))))
+  at)
+(extern strlen :cc (cc/NativeCc::C) [(ptr i8)] (-> i64))
+;;; What a number, a yes or no, or a text is as text.
+(defn as-text! [(e (ptr E)) (s (ptr Scope)) (i i64) (x i64) (out (ptr (ArrayList u32)))] (-> void)
+  (if (= (.tag (type-of s x)) ty/WORDS) (value! e s x out)
+      (let [v (single! e s x) t (.texts e)]
+        (if (= (.tag (type-of s x)) ty/YES-NO)
+            (let [(mut yes) (values) (mut no) (values)]
+              (text! e s i "yes" (mut yes)) (text! e s i "no" (mut no))
+              (for [j (range 0 2)] (push! out (select e ty/I64 v (leaf-of yes j) (leaf-of no j))))
+              (free! (mut yes)) (free! (mut no)))
+            (let [callee (case (.tag (type-of s x)) ty/WHOLE (outside e "parts_whole" (.whole t)) ty/NUMBER (outside e "parts_number" (.number t)) (outside e "parts_precise" (.precise t)))
+                  at (made! e s i (call-out! e callee [v] st/T-I64))]
+              (push! out at)
+              ; it ends with a 0, and is made only now: nothing else is known of what is there
+              (push! out (call-out! e (outside e "strlen" (cast i64 (p/cast (ptr i8) (fnptr-of strlen)))) [at] st/T-I64)))))))
+;;; `a + b + c`, of which one is a text: one after the other.
+(defn join! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
+  (let [(mut a) (values)]
+    (as-text! e s i (kid s i 0) (mut a))
+    (for [j (range 1 (kids s i))]
+      (let [(mut b) (values)]
+        (as-text! e s i (kid s i j) (mut b))
+        (let [at (made! e s i (call-out! e (outside e "parts_joined" (.joined (.texts e))) [(leaf-of a 0) (leaf-of a 1) (leaf-of b 0) (leaf-of b 1)] st/T-I64))
+              long (whole2 e st/OP-ADD (leaf-of a 1) (leaf-of b 1))]
+          (clear! (mut a)) (push! (mut a) at) (push! (mut a) long))
+        (free! (mut b))))
+    (push! out (leaf-of a 0)) (push! out (leaf-of a 1))
+    (free! (mut a))))
+
+;;; Texts that are put where they outlive the frame are copied to what holds them: `v` goes to the places
+;;; `x`. What is in the program itself is there for ever.
+(defn keep-texts! [(e (ptr E)) (s (ptr Scope)) (i i64) (x (ptr (ArrayList Place))) (v (ptr (ArrayList u32)))] (-> void)
+  (for [j (range 0 (min (len x) (len v)))]
+    (let [p (in-memory e (get x j))]
+      (when (and (not (.dead e)) (and (= (.type p) ty/TEXT-AT) (= (.how p) MEMORY)))
+        (let [h (world/holder-at (.w e) (.base p)) (mut types) (numbers) (mut yes) (join e) (mut on) (join e) at (variable! e ty/I64)]
+          (for [q x] (push! (mut types) (.type q)))
+          (define! e at (get v j))
+          (choose! e (compare e ty/I64 st/P-ULE 0 (number e (world/made-at (.w e) 0)) (get v j)) (mut yes) (mut on))
+          (land! e (mut yes))
+          (define! e at (made! e s i (call-out! e (outside e "parts_kept" (.kept (.texts e))) [(number e (.words h)) (number e (.words-size h)) (get v j) (get v (ty/length-place (mut types) j))] st/T-I64)))
+          (go! e (mut on))
+          (land! e (mut on))
+          (set! v j (used e at))
+          (free! (mut types)))))))
+;;; Where what is written to a place goes in the end.
+(defn in-memory [(e (ptr E)) (x Place)] (-> Place) (if (= (.how x) SEEN) (in-memory e (get (.places e) (.base x))) x))
+;;; What another process is shown of a text: this one's state it cannot see.
+(defn shown! [(e (ptr E)) (l (ptr (ArrayList i64))) (v (ptr (ArrayList u32))) (j i64)] (-> u32)
+  (if (!= (get l j) ty/TEXT-AT) (leaf-of v j)
+      (call-out! e (outside e "parts_shown" (.shown (.texts e))) [(leaf-of v j) (leaf-of v (ty/length-place l j))] st/T-I64)))
 
 ;;; Goes on only if this holds.
 (defn has-place! [(e (ptr E)) (s (ptr Scope)) (i i64) (ok u32)] (-> void)
@@ -775,7 +834,7 @@
     (for [i (range 0 (if (.dead e) 0 (len l)))]
       (let [leaf (get l i)
             c (cond (and about (float? leaf)) (about-same e leaf (leaf-of a i) (leaf-of b i))
-                    (= leaf ty/TEXT-AT) (let [n (length-place l i)] (same-text e (leaf-of a i) (leaf-of a n) (leaf-of b i) (leaf-of b n)))
+                    (= leaf ty/TEXT-AT) (let [n (ty/length-place l i)] (same-text e (leaf-of a i) (leaf-of a n) (leaf-of b i) (leaf-of b n)))
                     :else (alike e leaf (leaf-of a i) (leaf-of b i)))]
         (set! all (if (= i 0) c (whole2 e st/OP-AND all c)))))
     (if (or (.dead e) (= (len l) 0)) (number e 1) all)))
@@ -797,8 +856,8 @@
       (put-at! e ty/I64 (number e (+ (.at (.w e)) (* 8 world/STOP-LEAVES))) 0 (number e n))
       (for [j (range 0 n)]
         (let [leaf (if (= (get l j) ty/BOOL) ty/I64 (get l j))]
-          (put-at! e leaf at (* 8 j) (leaf-of a j))
-          (put-at! e leaf at (* 8 (+ n j)) (leaf-of b j)))))
+          (put-at! e leaf at (* 8 j) (shown! e (mut l) (mut a) j))
+          (put-at! e leaf at (* 8 (+ n j)) (shown! e (mut l) (mut b) j)))))
     (stop! e s i world/UNEQUAL)
     (land! e (mut yes))
     (free! (mut a)) (free! (mut b)) (free! (mut l))))
@@ -807,7 +866,8 @@
 
 (defn operator! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
   (let [which (.whole (tree/node (.t s) i))]
-    (cond (or (= which ops/AND) (= which ops/OR)) (push! out (short! e s i (= which ops/AND)))
+    (cond (and (= which ops/ADD) (= (.tag (type-of s i)) ty/WORDS)) (join! e s i out)
+          (or (= which ops/AND) (= which ops/OR)) (push! out (short! e s i (= which ops/AND)))
           (or (= which ops/BYTE-AT) (or (= which ops/CUT) (= which ops/FILE))) (text-operator! e s i which out)
         :else (let [(mut a) (values) (mut la) (leaves e (type-of s (kid s i 0)))]
           (value! e s (kid s i 0) (mut a))
@@ -1015,10 +1075,10 @@
     (ty/note! (.reads e) (.id p) ty/SIGN)
     (stop-unsaid! e p)
     (unless (.dead e) (arguments! e s i 0 t params c (mut in) (mut back)))
-    (go-into! e s p (mut in) (mut back) out)
+    (go-into! e s i p (mut in) (mut back) out)
     (free! (mut in)) (free! (mut back))))
 ;;; Calls function `p` with the values `in`; what it changes of them goes to `back`.
-(defn go-into! [(e (ptr E)) (s (ptr Scope)) (p (ptr base/Part)) (in (ptr (ArrayList u32))) (back (ptr (ArrayList Place))) (out (ptr (ArrayList u32)))] (-> void)
+(defn go-into! [(e (ptr E)) (s (ptr Scope)) (i i64) (p (ptr base/Part)) (in (ptr (ArrayList u32))) (back (ptr (ArrayList Place))) (out (ptr (ArrayList u32)))] (-> void)
   (let [t (.tree p) params (tree/kid t (base/root p) 0) c (cast (ptr check/Check) (.check p))]
     (unless (.dead e)
       (if (put-in-place? e s p)
@@ -1029,7 +1089,11 @@
             (let [(mut inner) (scope p (+ (.deep s) 1)) (mut mine) (places)]
               (inputs! e (mut inner) params in (mut mine))
               (body! e (mut inner) out)
-              (for [j (range 0 (len back))] (write-place! e (get back j) (read-place e (get mine j))))
+              (let [(mut v) (values)]
+                (for [j (range 0 (len back))] (push! (mut v) (read-place e (get mine j))))
+                (keep-texts! e s i back (mut v))
+                (for [j (range 0 (len back))] (write-place! e (get back j) (leaf-of v j)))
+                (free! (mut v)))
               (free! (mut (.bound inner))) (free! (mut mine)))
             (pop! (field e within)))
           (let [(mut x) (shape-of e t params (ty/type-at t (tree/kid t (base/root p) 1) (.reads e)) c) (mut r) (values)]
@@ -1037,7 +1101,11 @@
             (unless (.dead e)
               (let [own (- (len r) (len back))]
                 (for [j (range 0 own)] (push! out (leaf-of r j)))
-                (for [j (range 0 (len back))] (write-place! e (get back j) (leaf-of r (+ own j))))))
+                (let [(mut v) (values)]
+                  (for [j (range own (len r))] (push! (mut v) (leaf-of r j)))
+                  (keep-texts! e s i back (mut v))
+                  (for [j (range 0 (len back))] (write-place! e (get back j) (leaf-of v j)))
+                  (free! (mut v)))))
             (free-shape! (mut x)) (free! (mut r)))))
     (do)))
 
@@ -1157,7 +1225,9 @@
     (free! (mut v))))
 
 (defn new-row! [(e (ptr E)) (s (ptr Scope)) (i i64) (h (ptr world/Home)) (v (ptr (ArrayList u32)))] (-> u32)
-  (if (> (.limit h) 0) (next-row! e s i h v) (free-row! e s i h v)))
+  ; first, for they may find no room: a row that is there is whole
+  (let [(mut x) (places)] (home-places! h (no-value) (mut x)) (keep-texts! e s i (mut x) v) (free! (mut x)))
+  (if (.dead e) (no-value) (if (> (.limit h) 0) (next-row! e s i h v) (free-row! e s i h v))))
 ;;; In one that keeps only the last so many: the row whose turn it is, whatever is in it.
 (defn next-row! [(e (ptr E)) (s (ptr Scope)) (i i64) (h (ptr world/Home)) (v (ptr (ArrayList u32)))] (-> u32)
   (let [r (header e h 2) g (generation-at e h r) was (half e h g 0) used (whole2 e st/OP-AND was (number e 1)) now (whole2 e st/OP-ADD (whole2 e st/OP-ADD was used) (number e 1))
@@ -1280,7 +1350,7 @@
     (when gathers (begin-with! e t (mut g)))
     (stage! e s i 0 (mut g) (mut done) (mut done))
     (land! e (mut done))
-    (cond best (push! out (used e (.row g))) gathers (gathered! e s by (mut g) out) :else (for [v (.vars g)] (push! out (used e v))))
+    (cond best (push! out (used e (.row g))) gathers (gathered! e s end by (mut g) out) :else (for [v (.vars g)] (push! out (used e v))))
     (free! (mut (.vars g))) (free! (mut (.types g)))))
 
 ;;; Stage `j` of pipeline `i` and all after it, for one row. It goes to `next` for another
@@ -1349,14 +1419,14 @@
     (for [q (range 0 (len (.vars g)))]
       (when (check/leaf-in? (get (.changes c) 0) q) (push! (mut back) (Place :how VAR :type (get (.types g) q) :value (get (.vars g) q) :base 0 :index 0 :stride 0))))
     (unless (.dead e) (arguments! e s x 1 t params c (mut in) (mut back)))
-    (go-into! e s p (mut in) (mut back) (mut nothing))
+    (go-into! e s x p (mut in) (mut back) (mut nothing))
     (free! (mut in)) (free! (mut back)) (free! (mut nothing))))
 ;;; What comes of all rows.
-(defn gathered! [(e (ptr E)) (s (ptr Scope)) (by (ptr base/Part)) (g (ptr Gathered)) (out (ptr (ArrayList u32)))] (-> void)
+(defn gathered! [(e (ptr E)) (s (ptr Scope)) (i i64) (by (ptr base/Part)) (g (ptr Gathered)) (out (ptr (ArrayList u32)))] (-> void)
   (let [p (base/made (.b e) (.id by) "result") (mut in) (known e g) (mut back) (places)]
     (ty/note! (.reads e) (.id p) ty/SIGN)
     (stop-unsaid! e p)
-    (go-into! e s p (mut in) (mut back) out)
+    (go-into! e s i p (mut in) (mut back) out)
     (free! (mut in)) (free! (mut back))))
 
 ;;; Notes that a row came as far as node `x`.
@@ -1568,6 +1638,7 @@
         (let [(mut v) (values)]
           (value! e s (kid s root 2) (mut v))
           (home-places! h (no-value) (mut x))
+          (keep-texts! e s (kid s root 2) (mut x) (mut v))
           (unless (.dead e) (for [j (range 0 (len x))] (write-place! e (get x j) (leaf-of v j))))
           (free! (mut v)))
       :else

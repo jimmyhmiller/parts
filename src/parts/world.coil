@@ -13,6 +13,7 @@
 ;;;   code      the functions
 ;;;   watch     the values of what is being watched
 ;;;   saved     a copy of the state, for a process that has its own
+;;;   made      the texts that are made in a frame, for each process its own (parts.made)
 ;;;   state     the cells, and the columns of the collections
 (module parts.world)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
@@ -40,11 +41,13 @@
 (const CODE-SIZE (* 1024 MB))
 (const WATCH (* 1536 MB))
 (const SAVED (* 2048 MB))    ; what the state was, for those who begin with it
-(const STATE (* 4096 MB))
+(const MADE (* 4096 MB))     ; a text from here on is not there for ever
+(const MADE-EACH (* 256 MB)) (const MADE-FOR 9)
+(const STATE (+ MADE (* MADE-FOR MADE-EACH)))
 (const CELLS-SIZE (* 256 MB))
 (const CHUNKS (+ STATE CELLS-SIZE))
 (const CHUNK (* 32 MB))
-(const SIZE (* 262144 MB))    ; addresses, not memory: enough for some 2,700 collections. Four times as many cost a third more for each run of tests
+(const SIZE (* 264448 MB))    ; addresses, not memory: enough for some 2,700 collections. Four times as many cost a third more for each run of tests
 (const MOST-ROWS 4194304)
 (const CHUNK-COUNT (/ (- SIZE CHUNKS) CHUNK))
 
@@ -91,7 +94,9 @@
    (spots (ArrayList Spot))
    (chunks i64) (count i64) ; the chunks it has
    (cell-at i64) (cell-size i64)
-   (limit i64)])            ; how many rows a collection keeps at most; 0 if all
+   (limit i64)              ; how many rows a collection keeps at most; 0 if all
+   (words i64) (words-size i64)     ; the memory for its texts (parts.made); 0 if it holds none
+   (words-from i64)])       ; where that was when the texts were put there: elsewhere only in what was saved
 
 (defstruct Slot [(part u64) (which i64)])
 (derive Eq Hash Slot)
@@ -101,6 +106,7 @@
    (slots (HashMap Slot i64))
    (named (ArrayList Slot))
    (texts (HashMap String i64)) (texts-end i64)
+   (holders (HashMap i64 (ptr Home)))   ; what holds texts, by where its leaves begin
    (code-end i64) (code-free (ArrayList Piece))
    (watch-end i64)
    (cells-end i64) (cells-free (ArrayList Piece))
@@ -122,11 +128,12 @@
         at (map! true false)
         w (alloc/box! heap World
             (World :at at :slots (HashMap::new [Slot i64] heap) :named (ArrayList::new [Slot] heap)
-                   :texts (HashMap::new [String i64] heap) :texts-end 0 :code-end 0 :code-free (ArrayList::new [Piece] heap)
+                   :texts (HashMap::new [String i64] heap) :texts-end 0 :holders (HashMap::new [i64 (ptr Home)] heap) :code-end 0 :code-free (ArrayList::new [Piece] heap)
                    :watch-end 0 :cells-end 0 :cells-free (ArrayList::new [Piece] heap) :used (ArrayList::new [bool] heap)))]
     (for [_ (range 0 CHUNK-COUNT)] (push! (field w used) false))
     w))
 
+(defn made-at [(w (ptr World)) (box i64)] (-> i64) (+ (.at w) MADE (* box MADE-EACH)))
 (defn word [(w (ptr World)) (n i64)] (-> (ptr i64)) (cast (ptr i64) (+ (.at w) (* n 8))))
 
 ;;; Nothing has stopped yet, and nothing is left of what stopped before: a value that is smaller
@@ -255,27 +262,44 @@
         cell (= (base/root-kind p) k/CELL)
         (mut at) (ArrayList::new [i64] heap)
         size (offsets! leaves (mut at))
-        h (alloc/box! heap Home (Home :shape shape :schema (cast (ptr i8) 0) :begun 0 :header 0 :generations 0 :spots (ArrayList::new [Spot] heap) :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0))
+        h (alloc/box! heap Home (Home :shape shape :schema (cast (ptr i8) 0) :begun 0 :header 0 :generations 0 :spots (ArrayList::new [Spot] heap) :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0 :words 0 :words-size 0 :words-from 0))
+        texts (block :any (for [l leaves] (when (= l ty/TEXT-AT) (return-from :any (texts-size cell)))) 0)
         piece (room! (field w cells-free) (field w cells-end) (if cell (+ 16 size) 64) CELLS-SIZE "cells")
         here (+ (.at w) STATE (.at piece))]
     (set! (.cell-at h) (.at piece)) (set! (.cell-size h) (.size piece))
     (set! (.begun h) here)
+    (when (and cell (> texts 0)) (set! (.chunks h) (chunks! w texts)) (set! (.count h) texts))
     (if cell
         (for [i (range 0 (len leaves))] (push! (field h spots) (Spot :base (+ here 16 (get at i)) :stride 0 :type (get leaves i))))
         (let [apart (columns? p)
               each (if apart (len leaves) (/ (+ size 7) 8))
-              first (chunks! w (+ 1 each))
+              first (chunks! w (+ 1 each texts))
               begin (+ (.at w) CHUNKS (* first CHUNK))]
           (set! (.header h) (+ here 8))
           (set! (.limit h) (limit-of p))
-          (set! (.chunks h) first) (set! (.count h) (+ 1 each))
+          (set! (.chunks h) first) (set! (.count h) (+ 1 each texts))
           (set! (.generations h) begin)
           (for [i (range 0 (len leaves))]
             (push! (field h spots)
               (if apart (Spot :base (+ begin (* (+ i 1) CHUNK)) :stride (ty/leaf-size (get leaves i)) :type (get leaves i))
                         (Spot :base (+ begin CHUNK (get at i)) :stride size :type (get leaves i)))))))
     (free! (mut at))
+    (when (> texts 0)
+      ; the last of its chunks
+      (set! (.words h) (+ (.at w) CHUNKS (* CHUNK (- (+ (.chunks h) (.count h)) texts))))
+      (set! (.words-from h) (.words h))
+      (set! (.words-size h) (* CHUNK texts))
+      (no-words! h)
+      (for [s (.spots h)] (when (= (.type s) ty/TEXT-AT) (set! (field w holders) (.base s) h))))
     h))
+;;; Has a holder have no texts any more.
+(defn no-words! [(h (ptr Home))] (-> void) (when (!= (.words h) 0) (clear-bytes! (.words h) 16)))
+
+; how much of its chunks is for texts
+(const TEXTS-OF-A-CELL 1) (const TEXTS-OF-ALL 4)
+(defn texts-size [(cell bool)] (-> i64) (if cell TEXTS-OF-A-CELL TEXTS-OF-ALL))
+(defn holder-at [(w (ptr World)) (base i64)] (-> (ptr Home))
+  (match (get (.holders w) base) (Some [h] h) (None [] (panic "a text is put at {:x}, where none is held" base))))
 
 (defn chunks! [(w (ptr World)) (n i64)] (-> i64)
   (block :found
@@ -306,7 +330,9 @@
 (defn leave! [(w (ptr World)) (h (ptr Home))] (-> void)
   (when (> (.count h) 0)
     (do
-      (never-were! h 0 (load (cast (ptr i64) (.header h))))
+      (when (!= (.header h) 0) (never-were! h 0 (load (cast (ptr i64) (.header h)))))
+      (no-words! h)
+      (for [s (.spots h)] (when (= (.type s) ty/TEXT-AT) (remove! (field w holders) (.base s))))
       (for [i (range 0 (.count h))] (set! (field w used) (+ (.chunks h) i) false))))
   (clear-bytes! (+ (.at w) STATE (.cell-at h)) (.cell-size h))
   (push! (field w cells-free) (Piece :at (.cell-at h) :size (.cell-size h)))
