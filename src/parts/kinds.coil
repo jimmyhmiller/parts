@@ -51,7 +51,7 @@
   (VARIANT "variant" #\b "k:field*" "one of a choice")
   (CELL "one" #\- "y e e" "one value that stays: its type, region and beginning")
   (COLLECTION "collection" #\- "y e k:stored k:rows" "any number of rows of a type, in a region")
-  (STORED "stored" #\q "" "how a collection is laid out: rows or columns")
+  (STORED "stored" #\q "e?" "how a collection is laid out, rows or columns, and how many it keeps if not all")
   (ROWS "rows" #\- "e*" "what a collection begins with")
   (REGION "region" #\- "e?" "memory freed at once; inside another")
   (TEST "test" #\- "s" "something that must hold")

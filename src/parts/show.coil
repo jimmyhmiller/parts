@@ -77,9 +77,9 @@
       (let [h (world/home-of p)]
         (if (= (.header h) 0) (println "{} = {}" (.name p) (row-text (.b e) p 0))
             (let [(mut said) 0]
-              (println "{}: {} rows" (.name p) (- (state/header h 0) (state/header h 1)))
-              (for [r (range 0 (state/header h 0))]
-                (when (and (state/alive? h r) (< said 8)) (set! said (+ said 1)) (println "  {}: {}" r (row-text (.b e) p r))))))))))
+              (let [n (- (state/header h 0) (state/header h 1))] (println "{}: {} {}" (.name p) n (if (= n 1) "row" "rows")))
+              (for [i (range 0 (state/header h 0))] (let [r (state/nth-row h i)]
+                (when (and (state/alive? h r) (< said 8)) (set! said (+ said 1)) (println "  {}: {}" r (row-text (.b e) p r)))))))))))
 
 ;;; ---- outcomes ----------------------------------------------------------------------------------
 

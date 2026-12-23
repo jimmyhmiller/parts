@@ -1088,6 +1088,22 @@
     (free! (mut v))))
 
 (defn new-row! [(e (ptr E)) (s (ptr Scope)) (i i64) (h (ptr world/Home)) (v (ptr (ArrayList u32)))] (-> u32)
+  (if (> (.limit h) 0) (next-row! e s i h v) (free-row! e s i h v)))
+;;; In one that keeps only the last so many: the row whose turn it is, whatever is in it.
+(defn next-row! [(e (ptr E)) (s (ptr Scope)) (i i64) (h (ptr world/Home)) (v (ptr (ArrayList u32)))] (-> u32)
+  (let [r (header e h 2) g (generation-at e h r) was (half e h g 0) used (whole2 e st/OP-AND was (number e 1)) now (whole2 e st/OP-ADD (whole2 e st/OP-ADD was used) (number e 1))
+        high (header e h 0) fresh (compare e ty/I64 st/P-SGE 0 r high) after (whole2 e st/OP-ADD r (number e 1)) (mut x) (places)]
+    ; one that was used and is not any more is no longer free
+    (set-header! e h 1 (select e ty/I64 fresh (header e h 1) (whole2 e st/OP-SUB (header e h 1) (whole2 e st/OP-SUB (number e 1) used))))
+    (set-header! e h 0 (select e ty/I64 fresh after high))
+    (set-header! e h 2 (select e ty/I64 (is e after (.limit h)) (number e 0) after))
+    (set-half! e h g 0 now)
+    (home-places! h r (mut x))
+    (as-many e s i (len (load v)) (len x))
+    (for [j (range 0 (len x))] (write-place! e (get x j) (leaf-of v j)))
+    (free! (mut x))
+    (whole2 e st/OP-OR r (whole2 e st/OP-SHL now (number e 32)))))
+(defn free-row! [(e (ptr E)) (s (ptr Scope)) (i i64) (h (ptr world/Home)) (v (ptr (ArrayList u32)))] (-> u32)
   (let [row (variable! e ty/I64) (mut again) (join e) (mut fresh) (join e) (mut full) (join e) (mut fits) (join e) (mut on) (join e) free (header e h 2)]
     (choose! e free (mut again) (mut fresh))
     (land! e (mut again))
@@ -1127,8 +1143,9 @@
     (choose! e (if by-name odd (whole2 e st/OP-AND odd (compare e ty/I64 st/P-EQ 0 there (whole2 e st/OP-LSHR v (number e 32))))) (mut go) (mut on))
     (land! e (mut go))
     (set-half! e h g 0 (whole2 e st/OP-ADD there (number e 1)))
-    (set-half! e h g 4 (header e h 2))
-    (set-header! e h 2 (whole2 e st/OP-ADD row (number e 1)))
+    (when (= (.limit h) 0)
+      (set-half! e h g 4 (header e h 2))
+      (set-header! e h 2 (whole2 e st/OP-ADD row (number e 1))))
     (set-header! e h 1 (whole2 e st/OP-ADD (header e h 1) (number e 1)))
     (go! e (mut on))
     (land! e (mut on))))
@@ -1275,14 +1292,18 @@
   (let [(mut v) (values)] (see! e s x (ty/simple ty/NOTHING) 0 (mut v)) (free! (mut v))))
 
 (defn rows! [(e (ptr E)) (s (ptr Scope)) (i i64) (j i64) (x i64) (g (ptr Gathered)) (next (ptr Join)) (done (ptr Join))] (-> void)
-  (let [id (.part (tree/node (.t s) (kid s x 0))) h (home! e id) high (header e h 0) at (variable! e ty/I64)
+  (let [id (.part (tree/node (.t s) (kid s x 0))) h (home! e id) high (header e h 0) at (variable! e ty/I64) most (.limit h)
+        ; where the oldest is, in one that keeps the last so many
+        oldest (if (= most 0) (no-value) (select e ty/I64 (is e high most) (header e h 2) (number e 0)))
         (mut head) (join e) (mut body) (join e) (mut gaps) (join e) (mut there) (join e) (mut on) (join e) (mut q) (places)]
     (define! e at (number e 0))
     (go-round! e (mut head))
     (land! e (mut head))
-    (let [row (used e at)]
-      (choose! e (compare e ty/I64 st/P-SLT 0 row high) (mut body) next)
+    (let [nth (used e at)]
+      (choose! e (compare e ty/I64 st/P-SLT 0 nth high) (mut body) next)
       (land! e (mut body))
+    (let [row (if (= most 0) nth
+                  (let [r (whole2 e st/OP-ADD oldest nth)] (select e ty/I64 (compare e ty/I64 st/P-SGE 0 r (number e most)) (whole2 e st/OP-SUB r (number e most)) r)))]
       ; a row can be free only if there are free ones
       (choose! e (header e h 1) (mut gaps) (mut there))
       (land! e (mut gaps))
@@ -1294,8 +1315,8 @@
         (let [(mut v) (values)] (push! (mut v) row) (see! e s x (ty/simple ty/WHOLE) 0 (mut v)) (free! (mut v))))
       (stage! e s i (+ j 1) g (mut on) done)
       (land! e (mut on))
-      (define! e at (whole2 e st/OP-ADD row (number e 1)))
-      (go! e (mut head)))
+      (define! e at (whole2 e st/OP-ADD nth (number e 1)))
+      (go! e (mut head))))
     (set! (.looping e) (- (.looping e) 1))
     (free! (mut q))))
 

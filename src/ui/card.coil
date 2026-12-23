@@ -32,7 +32,7 @@
 
 ; what a click does
 (const ROW-ACT 100)      ; and the number of the row
-(const TITLE 1) (const CLOSE 2) (const USERS 3) (const USES 4) (const TESTS 5) (const STORE 6)
+(const TITLE 1) (const CLOSE 2) (const USERS 3) (const USES 4) (const TESTS 5) (const STORE 6) (const KEEP-ALL 7) (const KEEP-LAST 8)
 
 ;;; What is needed to draw a card. `size` is that of formulas, less in fractions.
 (defstruct Pen [(b (ptr Boxes)) (p (ptr Part)) (g (ptr Program)) (ed (ptr Edit)) (t (ptr Tree)) (focus bool) (size f32) (title String)])
@@ -171,22 +171,36 @@
       k/TABLE (table! c i)
       k/PIPE (lines! c i 0 true)
       k/DO (lines! c i 0 false)
-      k/STORED (stored! c n)
+      k/STORED (stored! c i n)
       k/ROWS (examples! c i)
       (pieces! c i))))
 
-;;; Both ways to store a collection, the one that is not chosen to be pressed.
-(defn stored! [(c (ptr Pen)) (n tree/Node)] (-> void)
-  (if (and (at? c (.uid n) true) (.writing (.ed c))) (writing! c)
-      (let [b (.b c)]
+;;; Both ways to store a collection, and whether it keeps all its rows or only the last so many;
+;;; what is not chosen is there to be pressed.
+(defn stored! [(c (ptr Pen)) (i i64) (n tree/Node)] (-> void)
+  (let [b (.b c) t (.t c) some (> (tree/kid-count t i) 0)]
+    (if (and (at? c (.uid n) true) (.writing (.ed c))) (writing! c)
         (for [way ["rows" "columns"]]
-          (let [r (box/open! b box/ROW 0.0) q (box/box b r) mine (= way (.name n))]
-            (box/pad! b r 8.0 1.0)
-            (set! (.radius q) 4.0) (set! (.border-width q) 1.0) (set! (.border q) (box/color (if mine AT-EDGE EDGE)))
-            (when mine (set! (.fill q) (box/color LIT)) (set! (.uid q) (.uid n)) (set! (.atom q) true) (when (at? c (.uid n) true) (mark-at! c r)))
-            (unless mine (set! (.act q) STORE))
+          (let [mine (= way (.name n)) r (way! c mine STORE) q (box/box b r)]
+            (when mine (set! (.uid q) (.uid n)) (set! (.atom q) true) (when (at? c (.uid n) true) (mark-at! c r)))
             (words! c way box/SANS 12.5 (if mine INK DIM))
-            (box/close! b))))))
+            (box/close! b))))
+    (box/space! b 6.0 0.0)
+    (words! c "keeping" box/SANS 13.0 DIM) (box/space! b 6.0 0.0)
+    (way! c (not some) KEEP-ALL)
+    (words! c "all" box/SANS 12.5 (if some DIM INK))
+    (box/close! b)
+    (way! c some KEEP-LAST)
+    (words! c "the last" box/SANS 12.5 (if some INK DIM))
+    (when some (box/space! b 4.0 0.0) (node! c (tree/kid t i 0)))
+    (box/close! b)))
+;;; Begins one of several ways: the chosen one is lit, another is there to be pressed.
+(defn way! [(c (ptr Pen)) (mine bool) (act i64)] (-> i64)
+  (let [b (.b c) r (box/open! b box/ROW 0.0) q (box/box b r)]
+    (box/pad! b r 8.0 1.0)
+    (set! (.radius q) 4.0) (set! (.border-width q) 1.0) (set! (.border q) (box/color (if mine AT-EDGE EDGE)))
+    (if mine (set! (.fill q) (box/color LIT)) (set! (.act q) act))
+    r))
 
 ;;; The rows a collection begins with, a column for each field of their shape. What a row says
 ;;; beyond that is at its end.
@@ -369,7 +383,7 @@
 (defn what-it-is [(c (ptr Pen))] (-> String)
   (let [p (.p c) kind (base/root-kind p)]
     (if (= kind k/COLLECTION)
-        (let [h (world/home-of p)] (if (or (= h (world/no-home)) (not (state/begun? h))) "collection" (own c (format (malloc-allocator) "collection, {} rows" (- (state/header h 0) (state/header h 1))))))
+        (let [h (world/home-of p)] (if (or (= h (world/no-home)) (not (state/begun? h))) "collection" (let [n (- (state/header h 0) (state/header h 1))] (own c (format (malloc-allocator) "collection, {} {}" n (if (= n 1) "row" "rows"))))))
         (show/kind-word p))))
 
 ;;; At the right of a header: how a test went, how big a shape is, how many use a part.
@@ -486,7 +500,7 @@
               (box/pad! b r 9.0 3.0) (set! (.fill (box/box b r)) (box/color HEAD))
               (for [x (.kids f)] (words! c (if (base/there? owner) (base/member-name owner (.uid (get (.forms s) x))) "?") box/SANS 12.0 DIM))
               (box/close! b))
-            (for [row (range 0 high)]
+            (for [i (range 0 high)] (let [row (state/nth-row h i)]
               (when (state/alive? h row)
                 (if (>= said 8) (set! left (+ left 1))
                     (let [r (box/open! b box/ROW 18.0) (mut v) (ArrayList::new [u64] (malloc-allocator))]
@@ -500,7 +514,7 @@
                           (words! c (short c (own c (finish! (mut out))) 34) box/SANS 12.5 LIVE)))
                       (free! (mut v))
                       (set! said (+ said 1))
-                      (box/close! b)))))
+                      (box/close! b))))))
             (box/close! b)
             (when (> left 0) (words! c (own c (format (malloc-allocator) "and {} more" left)) box/SANS 12.5 DIM)))))))
   (do))

@@ -46,7 +46,7 @@
   (k/VARIANT "variant" #\l "(variant ?)" "@ 0,")
   (k/CELL "one" #\l "(one ? ? ?)" "of 0 in 1 / begins as 2")
   (k/COLLECTION "collection" #\l "(collection ? ? (stored rows) (rows))" "of 0 in 1 / stored in 2 / [ rows 3 ]")
-  (k/STORED "" #\- "" "@")
+  (k/STORED "" #\- "" "@ [ last 0 ]")
   (k/ROWS "" #\- "" "0*")
   (k/REGION "region" #\l "(region ?)" "[ inside 0 ]")
   (k/TEST "test" #\l "(test ?)" "0")

@@ -1083,6 +1083,14 @@
 (defn keep-open! [(e (ptr Edit)) (from i64) (to i64)] (-> void)
   (for [j (range 0 (len (.open e)))] (when (= (get (.open e) j) (.uid (node e from))) (set! (field e open) j (.uid (node e to)))))
   (do))
+;;; Of how a collection is stored: that it keeps all its rows, or the last ones, with how many
+;;; still to be said.
+(defn keep-rows! [(e (ptr Edit)) (i i64) (all bool)] (-> void)
+  (begin! e)
+  (cond (and all (> (kid-count e i) 0)) (do (take-out! e (kid e i 0)) (land! e i))
+        (and (not all) (= (kid-count e i) 0)) (do (add! e i (hole! e)) (land! e (kid e i 0)))
+        :else (do))
+  (end! e))
 ;;; Where one would be after typing `i`.
 (defn to-end! [(e (ptr Edit)) (i i64)] (-> void)
   (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]

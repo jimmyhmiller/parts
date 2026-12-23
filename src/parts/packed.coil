@@ -49,7 +49,7 @@
 (defn take-home! [(r (ptr Reader)) (h (ptr Home))] (-> u64)
   (let [part (take! r)]
     (store! h (Home :shape 0 :schema (cast (ptr i8) 0) :begun (take! r) :header (take! r) :generations (take! r) :spots (ArrayList::new [Spot] (malloc-allocator))
-                    :chunks 0 :count 0 :cell-at 0 :cell-size 0))
+                    :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0))
     (for [_ (range 0 (take! r))]
       (let [base (take! r) stride (take! r) type (take! r)] (push! (field h spots) (Spot :base base :stride stride :type type))))
     (cast u64 part)))

@@ -20,10 +20,11 @@ by fields Lamp '(shape (field at#1 point) (field size#2 number 3))' type:Lamp ke
 by light lamp '(one Lamp forever (Lamp :mode (make Light.Red)))' 'type:shape Lamp' key:enter 'type:mode:Light' key:enter key:escape 'type:machine Light' key:enter type:l key:tab type:Lamp key:tab type:Red key:enter 'type:after 1 Green' key:enter key:enter type:Green key:enter 'type:after 1 Red' key:enter key:escape 'type:cell lamp' key:enter type:Lamp key:tab type:forever key:tab 'type:Lamp(Light.Red)' key:escape 'type:function play' key:enter 'type:step lamp' key:enter 'type:if lamp.mode is Red' key:tab 'type:draw-disc(at(100,100),20,rgb(1,0,0))' key:tab 'type:draw-disc(at(100,200),20,rgb(0,1,0))' key:escape key:space &
 by whole play '(function nothing (pipe (from b balls) (each (draw-disc (. b at) (. b size) (rgb 1 0 0)))))' $rows 'type:at=at(100,100),size=9' key:enter 'type:at(200,50),20' key:enter key:enter key:escape type:play key:enter 'type:from b in balls' key:enter type:each key:enter 'type:draw-disc(b.at,b.size,rgb(1,0,0))' key:enter key:escape key:space &
 by gather best '(gather (params (param x number)) number (keeps (field so#1 number 0.0)) (adds (set so (+ so x))) so)' 'type:gather best' key:enter type:x:number key:tab type:number key:tab type:so:number=0.0 key:enter 'type:so:so+x' key:tab type:so key:enter &
+by kept balls '(collection Ball forever (stored columns 30) (rows (Ball :size 3)))' $rows 'type:size=3' key:enter key:enter click:326,156 type:30 key:enter click:183,156 &
 near() {   # cards that are opened one after another are beside each other, also large ones
   mkdir "$t/near"; $p "$t/near" put < examples/curve.parts
   $p "$t/near" shot "${PICTURES:-$t}/near.png" type:hearing key:enter key:escape type:knob key:enter key:escape type:Dial key:enter key:escape > "$t/near.out" 2>&1
   far=$(awk '$1 != "view" {n++; if ($2>3000||$2<-3000||$3>3000||$3<-3000) f++} END{print n+0, f+0}' "$t/near/.canvas")
   if [ "$far" = "3 0" ]; then echo "near: ok"; else echo "near: wrong"; echo "  cards, and how many are far away: $far"; fi; }
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 12 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 13 ok"

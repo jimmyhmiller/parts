@@ -604,6 +604,8 @@
           card/USERS (show-users! w p false)
           card/TESTS (show-users! w p true)
           card/STORE (store-other! w c)
+          card/KEEP-ALL (keep-rows! w c true)
+          card/KEEP-LAST (keep-rows! w c false)
           (do)))
         (let [i (box/hit b x y false)]
           (when (>= i 0)
@@ -627,6 +629,15 @@
           (to-spot! w (looks/Spot :uid (.uid n) :atom true))
           (edit/write! ed (if (= (.name n) "columns") "rows" "columns"))
           (edit/key! ed edit/WIDER)
+          (changed! w (.focus w))))))
+
+;;; Has a collection keep all its rows, or only the last ones, how many to be typed next.
+(defn keep-rows! [(w (ptr Window)) (c (ptr Card)) (all bool)] (-> void)
+  (let [ed (.ed c) t (.tree ed) i (tree/kid t (.root t) 2)]
+    (if (.library (.part c)) (set! (.says w) "that comes with the language; it cannot be changed here")
+        (do
+          (to-spot! w (looks/Spot :uid (.uid (tree/node t i)) :atom true))
+          (edit/keep-rows! ed (tree/find-uid (.tree ed) (.uid (tree/node t i))) all)
           (changed! w (.focus w))))))
 
 (defn moved! [(w (ptr Window)) (x f32) (y f32)] (-> void)

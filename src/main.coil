@@ -176,5 +176,6 @@ parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER]
         (= what "retype") (if (= (typist/retype-all! (.b (open! (if (> (len x) 0) x "tests/first.parts")))) 0) 0 1)
         (= what "keys") (if (= (typist/keys! (.b (open! "tests/first.parts")) (number-of x 1) (number-of y 20000)) 0) 0 1)
         (= what "kinds") (if (= (selftest/kinds! (open! (if (= (% (number-of x 1) 2) 0) "examples/nightwatch.parts" "tests/kinds.parts")) (number-of x 1) (number-of y 4000)) 0) 0 1)
+        (= what "lasts") (if (= (selftest/lasts! (number-of x 1) (number-of y 2000)) 0) 0 1)
         (= what "times") (let [n (number-of x 1000)] (selftest/times! n n 300))
         :else (usage)))

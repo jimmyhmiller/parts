@@ -11,6 +11,7 @@ same() { # NAME FILE FRAMES
 same game examples/nightwatch.parts 900 & p1=$!
 same balls tests/balls.parts 700 & p2=$!
 same guards bench/guards.parts 300 & p3=$!
+same trail examples/trail.parts 300 & p4=$!
 cat > "$t/stop.parts" <<'P'
 (part count (one whole forever 0))
 (part unused (one whole forever ?))
@@ -19,5 +20,5 @@ P
 build/parts "$t/stop.parts" export "$t/stop" > "$t/says"; grep -q 'it will stop if it comes here' "$t/says" || { echo "the export does not say where it will stop"; bad=1; }
 "$t/stop" frames 2 > "$t/two" || { echo "it stopped too early"; bad=1; }
 "$t/stop" frames 5 > "$t/five"; [ $? = 3 ] && grep -q '^stopped: this is unfinished' "$t/five" || { echo "it did not stop where it should:"; cat "$t/five"; bad=1; }
-wait $p1 || bad=1; wait $p2 || bad=1; wait $p3 || bad=1
+wait $p1 || bad=1; wait $p2 || bad=1; wait $p3 || bad=1; wait $p4 || bad=1
 [ $bad = 0 ] && echo "exports are right"; exit $bad

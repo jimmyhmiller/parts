@@ -77,6 +77,8 @@
 ;;; Where a cell or a collection is. A collection has a header (how many rows have ever been
 ;;; used, how many of them are free, the first free one plus 1), and for each row a
 ;;; generation, odd while it is in use, with the next free row after it.
+;;; One that keeps only the last so many has no list of free rows: they are used in turn, and the
+;;; third number of its header is the one whose turn is next.
 (defstruct Home
   [(shape u64)              ; what it was laid out for
    (schema (ptr i8))        ; what its leaves were when it was laid out (parts.state)
@@ -85,7 +87,8 @@
    (generations i64)
    (spots (ArrayList Spot))
    (chunks i64) (count i64) ; the chunks it has
-   (cell-at i64) (cell-size i64)])
+   (cell-at i64) (cell-size i64)
+   (limit i64)])            ; how many rows a collection keeps at most; 0 if all
 
 (defstruct Slot [(part u64) (which i64)])
 (derive Eq Hash Slot)
@@ -209,11 +212,18 @@
 
 (defn columns? [(p (ptr base/Part))] (-> bool) (= (.name (tree/node (.tree p) (tree/kid (.tree p) (base/root p) 2))) "columns"))
 
+;;; How many rows a collection keeps, the last that were added; 0 if it keeps all.
+(defn limit-of [(p (ptr base/Part))] (-> i64)
+  (let [t (.tree p) stored (tree/kid t (base/root p) 2)]
+    (if (= (tree/kid-count t stored) 0) 0
+        (let [n (tree/node t (tree/kid t stored 0))] (if (and (= (.kind n) k/INT) (limit? (.whole n))) (.whole n) 0)))))
+(defn limit? [(n i64)] (-> bool) (and (>= n 1) (<= n MOST-ROWS)))
+
 ;;; What a cell or a collection has to be laid out for: its leaves and its storage.
 (defn shape-of [(r (ptr ty/Reads)) (p (ptr base/Part)) (leaves (ptr (ArrayList i64)))] (-> u64)
   (let [t (.tree p) cell (= (base/root-kind p) k/CELL)]
     (ty/flat! r (ty/type-at t (tree/kid t (base/root p) 0) r) leaves)
-    (let [(mut h) (tree/mix 7 (if cell 0 (if (columns? p) 1 2)))]
+    (let [(mut h) (tree/mix 7 (if cell 0 (+ (: (if (columns? p) 1 2) u64) (* 4 (cast u64 (limit-of p))))))]
       (for [l leaves] (set! h (tree/mix h (cast u64 l))))
       h)))
 
@@ -233,7 +243,7 @@
         cell (= (base/root-kind p) k/CELL)
         (mut at) (ArrayList::new [i64] heap)
         size (offsets! leaves (mut at))
-        h (alloc/box! heap Home (Home :shape shape :schema (cast (ptr i8) 0) :begun 0 :header 0 :generations 0 :spots (ArrayList::new [Spot] heap) :chunks 0 :count 0 :cell-at 0 :cell-size 0))
+        h (alloc/box! heap Home (Home :shape shape :schema (cast (ptr i8) 0) :begun 0 :header 0 :generations 0 :spots (ArrayList::new [Spot] heap) :chunks 0 :count 0 :cell-at 0 :cell-size 0 :limit 0))
         piece (room! (field w cells-free) (field w cells-end) (if cell (+ 16 size) 64) CELLS-SIZE "cells")
         here (+ (.at w) STATE (.at piece))]
     (set! (.cell-at h) (.at piece)) (set! (.cell-size h) (.size piece))
@@ -245,6 +255,7 @@
               first (chunks! w (+ 1 each))
               begin (+ (.at w) CHUNKS (* first CHUNK))]
           (set! (.header h) (+ here 8))
+          (set! (.limit h) (limit-of p))
           (set! (.chunks h) first) (set! (.count h) (+ 1 each))
           (set! (.generations h) begin)
           (for [i (range 0 (len leaves))]
@@ -272,13 +283,18 @@
   (store! (index header 1) 0)
   (store! (index header 2) 0))
 
+;;; Has the rows from `from` up to `to` never have been: nothing of them is left in memory that
+;;; may be given to another, for whom it is new.
+(defn never-were! [(h (ptr Home)) (from i64) (to i64)] (-> void)
+  (when (> to from)
+    (clear-bytes! (+ (.generations h) (* 8 from)) (* 8 (- to from)))
+    (for [s (.spots h)] (clear-bytes! (+ (.base s) (* from (.stride s))) (* (- to from) (.stride s))))))
 ;;; Gives back where a part was, emptied. What it was like stays known, for states that were
 ;;; saved then.
 (defn leave! [(w (ptr World)) (h (ptr Home))] (-> void)
   (when (> (.count h) 0)
-    (let [high (load (cast (ptr i64) (.header h)))]
-      (clear-bytes! (.generations h) (* 8 high))
-      (for [s (.spots h)] (clear-bytes! (.base s) (* high (.stride s))))
+    (do
+      (never-were! h 0 (load (cast (ptr i64) (.header h))))
       (for [i (range 0 (.count h))] (set! (field w used) (+ (.chunks h) i) false))))
   (clear-bytes! (+ (.at w) STATE (.cell-at h)) (.cell-size h))
   (push! (field w cells-free) (Piece :at (.cell-at h) :size (.cell-size h)))

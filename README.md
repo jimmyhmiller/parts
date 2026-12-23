@@ -23,6 +23,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | A card | type what should be there. Enter or Tab takes what is offered; Tab goes to the next thing to fill in; Enter also makes another line, and on an empty line leaves the list. Escape leaves the card |
 | | ⌘Z, ⇧⌘Z: undo, redo. ⌘⌫: delete the part. ⇧⌘R: rename it. ⌘W: off the canvas |
 | Rows | `at=at(100,100),size=9` in the first row makes the fields; each row after it has the same cells. `,` or Tab after the last cell adds a field |
+| How rows are kept | press `rows` or `columns`, `all` or `the last`, or type `last 90` after one of the first two (`examples/trail.parts`) |
 | A machine | after a state's name, `after 2 Green`, `on hit Red` or `during …`, on the same line or the next |
 | A pipeline | `from c in coins`, Enter, `average(c.worth)`. `gather spread` in the search makes another thing for one to end in |
 | The picture | click it to play; Escape gives the keys back |
@@ -38,6 +39,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | `./check-editor.sh [seed]` | types every part again from nothing, and presses random keys |
 | `./check-by-hand.sh` | makes small things from nothing with the keys someone would press |
 | `./check-hands.sh [seed]` | random keys and mouse in the whole window |
+| `selftest lasts SEED` | collections that keep the last rows, against a plain list, while storage changes and time goes back |
 | `./check-export.sh`, `./check-ends.sh`, `./seeds.sh` | exported programs, how things end, random edits |
 
 `bench/guards.parts` is the stress level, and `bench/guards.c` the same program in C.

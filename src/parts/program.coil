@@ -119,7 +119,8 @@
       (when (and (base/there? q) (held? q))
         (let [h (world/home-of q)]
           (cond (= h (world/no-home)) (do)
-                (= (.begun h) (.begun (.home one))) (state/put-back! one h)
+                ; by its form, and not by where it is: a place that was given back may be used for another
+                (= (.shape h) (.shape (.home one))) (state/put-back! one h)
                 :else (let [(mut old) (state/as-home one)]
                         (carry! p q (mut old) (.schema one))
                         (free! (mut (.spots old))))))))))
@@ -222,7 +223,7 @@
   (let [before (get (.past p) n) (mut new) (ArrayList::new [Mark] (malloc-allocator))]
     (for [i (range 0 (len (.all before)))]
       (let [one (elem (field before all) i) q (base/find-id (.b (.e p)) (.part one))]
-        (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.begun (world/home-of q)) (.begun (.home one))))))
+        (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.shape (world/home-of q)) (.shape (.home one))))))
           (let [h (world/home-of q) s (schema-of h) leaf (tracked-leaf s)]
             (when (and (>= leaf 0) (and (state/begun? h) (<= (state/rows-in h) MARKED)))
               (let [(mut old) (state/as-home one) was (state/rows-in (mut old))]
@@ -463,9 +464,9 @@
     (for [i (range 0 (len (.all s)))]
       (let [one (elem (field s all) i) q (base/find-id (.b e) (.part one))]
         ; only what is where it was: the rest begins anew
-        (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.begun (world/home-of q)) (.begun (.home one))))))
+        (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.shape (world/home-of q)) (.shape (.home one))))))
           (let [(mut from) (cast i64 (.at (.bytes one))) (mut pieces) (ArrayList::new [world/Piece] (malloc-allocator))]
-            (state/kept-pieces! one (mut pieces))
+            (state/kept-pieces! one (world/home-of q) (mut pieces))
             (for [x pieces]
               (store! (cast (ptr i64) at) (.at x))
               (store! (cast (ptr i64) (+ at 8)) (.size x))

@@ -19,6 +19,7 @@
 (import "parts.text" :as text)
 (import "parts.means" :as means)
 (import "parts.types" :as ty :use [Type])
+(import "parts.world" :as world)
 
 ;;; Something wrong. A gap is only unfinished: a hole, or a case nothing is said of.
 (defstruct Problem [(uid i64) (says String) (gap bool)])
@@ -948,6 +949,10 @@
         (let [t (type-here! c (kid c root 0)) stored (.name (tree/node (.t c) (kid c root 2)))]
           (in-region! c root t)
           (unless (or (= stored "rows") (= stored "columns")) (wrong c (kid c root 2) "a collection is stored as `rows` or `columns`, not `{}`" stored) 0)
+          (for [j (range 0 (kids-of c (kid c root 2)))]
+            (let [x (kid c (kid c root 2) j) n (tree/node (.t c) x)]
+              (expr! c x (ty/simple ty/WHOLE))
+              (when (and (!= (.kind n) k/HOLE) (or (!= (.kind n) k/INT) (not (world/limit? (.whole n))))) (wrong c x "how many it keeps is a number from 1 to {}" world/MOST-ROWS) 0)))
           (for [j (range 0 (kids-of c (kid c root 3)))] (expr! c (kid c (kid c root 3) j) t))
           (do))
       k/TEST (let [t (expr! c (kid c root 0) (unknown))]

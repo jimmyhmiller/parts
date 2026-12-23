@@ -447,6 +447,99 @@
     (engine/close! e)
     bad))
 
+;;; ---- collections that keep the last rows --------------------------------------------------------------
+
+;;; What such a collection should hold: the numbers that were added, and which of them are gone.
+(defstruct Row [(n i64) (gone bool)])
+(defstruct Held [(rows (ArrayList Row)) (limit i64) (count i64)])
+(defn held-again [(h (ptr Held))] (-> Held)
+  (let [(mut l) (ArrayList::new [Row] (malloc-allocator))]
+    (for [r (.rows h)] (push! (mut l) r))
+    (Held :rows l :limit (.limit h) :count (.count h))))
+;;; The first `n` go; or those that are gone already.
+(defn drop-first! [(h (ptr Held)) (n i64)] (-> void)
+  (let [(mut l) (ArrayList::new [Row] (malloc-allocator))]
+    (for [i (range n (len (.rows h)))] (push! (mut l) (get (.rows h) i)))
+    (free! (field h rows)) (set! (.rows h) l)))
+(defn drop-gone! [(h (ptr Held))] (-> void)
+  (let [(mut l) (ArrayList::new [Row] (malloc-allocator))]
+    (for [r (.rows h)] (unless (.gone r) (push! (mut l) r)))
+    (free! (field h rows)) (set! (.rows h) l)))
+(defn hold! [(h (ptr Held)) (limit i64)] (-> void)
+  (when (!= limit (.limit h))
+    (drop-gone! h)
+    (set! (.limit h) limit)
+    (when (and (> limit 0) (> (len (.rows h)) limit)) (drop-first! h (- (len (.rows h)) limit)))))
+;;; One frame of the program below; the number it should come to.
+(defn step-held! [(h (ptr Held)) (removing bool)] (-> i64)
+  (let [(mut sum) 0]
+    (set! (.count h) (+ (.count h) 1))
+    (when (and (> (.limit h) 0) (= (len (.rows h)) (.limit h))) (drop-first! h 1))
+    (push! (field h rows) (Row :n (.count h) :gone false))
+    (for [i (range 0 (len (.rows h)))]
+      (let [r (get (.rows h) i)]
+        (when (and removing (= (% (.n r) 3) 0)) (set! (field h rows) i (Row :n (.n r) :gone true)))
+        (unless (.gone (get (.rows h) i)) (set! sum (% (+ (* sum 31) (.n r)) 1000003)))))
+    sum))
+
+;;; Runs a program that adds a row each frame and removes some, while how the rows are stored and
+;;; how many are kept is changed, and time goes back; and compares it with the numbers in a list.
+(defn lasts! [(seed i64) (steps i64)] (-> i64)
+  (let [b (base/new-base "") e (engine/engine b) p (program/program e) (mut x) (+ 1 (* 7919 (cast u64 seed))) (mut wrong) 0
+        (mut is) (Held :rows (ArrayList::new [Row] (malloc-allocator)) :limit 3 :count 0) (mut past) (ArrayList::new [Held] (malloc-allocator)) (mut removed) (ArrayList::new [bool] (malloc-allocator))
+        (mut wide) 3 (mut backs) 0 (mut changes) 0]
+    (library/load! b)
+    (engine/arrived! e 0)
+    (put! e "Num" "(shape (field n#1 whole) (field at#2 point (at 0.0 0.0)))")
+    (put! e "nums" "(collection Num forever (stored rows 3))")
+    (put! e "count" "(one whole forever 0)")
+    (put! e "sum" "(one whole forever 0)")
+    (put! e "play" "(function (params) nothing (do (set count (+ count 1)) (add nums (Num :n count)) (if (. pressed action) (pipe (from q nums) (where (= (mod (. q n) 3) 0)) (each (remove q)))) (set sum 0) (pipe (from q nums) (each (set sum (mod (+ (* sum 31) (. q n)) 1000003))))))")
+    (for [step (range 0 steps)]
+      (when (= wrong 0)
+        (let [r (dice! (mut x) 100)]
+          (cond
+            (< r 12)
+              (let [limit (dice! (mut x) 9) how (if (= (dice! (mut x) 2) 0) "rows" "columns")]
+                (put! e "nums" (if (= limit 0) (format (malloc-allocator) "(collection Num forever (stored {}))" how) (format (malloc-allocator) "(collection Num forever (stored {} {}))" how limit)))
+                (set! wide limit) (set! changes (+ changes 1)))
+            (< r 16) (engine/rest! e)
+            (and (< r 24) (> (len past) 0))
+              ; back to one of the last frames, which is done again as things are now
+              (let [n (- (.at p) (+ 1 (dice! (mut x) (min 12 (.at p)))))]
+              (unless (and (= wide 0) (get removed n))
+                (set! backs (+ backs 1))
+                (program/go-to! p n n)
+                (free! (mut (.rows is)))
+                (set! is (held-again (elem (mut past) n)))
+                (hold! (mut is) wide)
+                (set! wrong (+ wrong (differs e p (mut is) (get removed n) step)))))
+            :else
+              ; removing where a place is used again would put them in another order
+              (let [removing (and (> wide 0) (< (dice! (mut x) 10) 3))]
+                (hold! (mut is) wide)
+                (while (> (len past) (.at p)) (free! (field (elem (mut past) (- (len past) 1)) rows)) (pop! (mut past)) (pop! (mut removed)))
+                (push! (mut past) (held-again (mut is))) (push! (mut removed) removing)
+                (program/frame! p (inputs/Input :held 0 :pressed (if removing 16 0) :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.125 :now 0.0))
+                (set! wrong (+ wrong (differs e p (mut is) removing step))))))))
+    (println "lasts {}: {} frames, {} changes, {} times back, {} wrong" seed (.at p) changes backs wrong)
+    (engine/close! e)
+    wrong))
+(defn dice! [(x (ptr u64)) (n i64)] (-> i64)
+  (store! x (+ (p/imul (load x) (: 6364136223846793005 u64)) 0))
+  (store! x (p/iadd (load x) (: 1442695040888963407 u64)))
+  (cast i64 (% (>> (load x) 33) (cast u64 n))))
+(defn differs [(e (ptr Engine)) (p (ptr program/Program)) (is (ptr Held)) (removing bool) (step i64)] (-> i64)
+  (let [want (step-held! is removing) got (leaf e "sum" 0 0)]
+    (if (and (not (.any (.stop p))) (= got (cast f64 want))) 0
+        (do (println "at step {}: {} and not {}, keeping {}{}" step got want (.limit is) (if (.any (.stop p)) ", stopped" ""))
+            (for [r (.rows is)] (when (not (.gone r)) (print " {}" (.n r))))
+            (let [h (world/home-of (base/find-name (.b e) "nums"))]
+              (print "; there are")
+              (for [i (range 0 (state/rows-in h))] (if (state/alive? h i) (print " {}" (leaf e "nums" i 0)) (print " -")))
+              (println "; header {} {} {}, count {}" (state/header h 0) (state/header h 1) (state/header h 2) (leaf e "count" 0 0)))
+            1))))
+
 ;;; Presses keys at random in the kinds of a codebase, with all that follows from each; then
 ;;; undoes them, after which every part must say what it said.
 (defn kinds! [(e (ptr Engine)) (seed i64) (presses i64)] (-> i64)

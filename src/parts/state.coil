@@ -6,6 +6,8 @@
 ;;; whatever it is called; a new one gets what the shape says it is. So state goes on living
 ;;; when shapes change under it, and so can one that was saved long ago be brought back.
 (module parts.state)
+(import "coil.math" :use [max min])
+(import "coil.primitive" :use [urem])
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.libc" :as libc)
@@ -146,23 +148,55 @@
 (defn rows-in [(h (ptr Home))] (-> i64) (if (= (.header h) 0) 1 (header h 0)))
 (defn generation [(h (ptr Home)) (row i64)] (-> i64) (cast i64 (load (cast (ptr u32) (+ (.generations h) (* row 8))))))
 (defn alive? [(h (ptr Home)) (row i64)] (-> bool) (or (= (.header h) 0) (= (& (generation h row) 1) 1)))
+;;; Which row comes at place `i`, the oldest first in what keeps only the last so many.
+(defn nth-row [(h (ptr Home)) (i i64)] (-> i64)
+  (if (and (> (.limit h) 0) (= (rows-in h) (.limit h))) (urem (+ (header h 2) i) (.limit h)) i))
 (defn begun? [(h (ptr Home))] (-> bool) (= (load (cast (ptr u8) (.begun h))) (: 2 u8)))
+
+;;; Which rows of `old` go to `new` when one of them keeps only so many, or both do: those that
+;;; are left of the last, the oldest first.
+(defn last-rows [(old (ptr Home)) (limit i64)] (-> (ArrayList i64))
+  (let [(mut l) (numbers)]
+    (for [i (range 0 (rows-in old))] (let [row (nth-row old i)] (when (alive? old row) (push! (mut l) row))))
+    (when (and (> limit 0) (> (len l) limit))
+      (let [(mut m) (numbers)] (for [i (range (- (len l) limit) (len l))] (push! (mut m) (get l i))) (free! (mut l)) (set! l m)))
+    l))
+;;; Says in the header of `new` and for each of its rows what is where, once the rows in `from`
+;;; are the first of it. Whoever refers to one that is somewhere else now finds it gone, and never
+;;; another in its place: so the generations go on from the latest there was, and what is left of
+;;; the places there were is free.
+(defn as-first! [(old (ptr Home)) (new (ptr Home)) (from (ptr (ArrayList i64)))] (-> void)
+  (let [n (len from) had (rows-in old) limit (.limit new) all (if (> limit 0) (min had limit) had) h (cast (ptr i64) (.header new)) (mut latest) 0
+        same (block :same (for [i (range 0 n)] (when (!= (get from i) i) (return-from :same false))) (= n had))]
+    (for [row (range 0 had)] (set! latest (max latest (generation old row))))
+    (for [row (range 0 all)]
+      (let [g (cast (ptr u32) (+ (.generations new) (* row 8))) even (* 2 (/ (+ latest 2) 2))]
+        (store! g (cast u32 (cond same (generation old row) (< row n) (+ even 1) :else even)))
+        ; the next free one, plus 1
+        (store! (index g 1) (cast u32 (if (and (= limit 0) (and (>= row n) (< (+ row 1) all))) (+ row 2) 0)))))
+    (store! h all)
+    (store! (index h 1) (- all n))
+    (store! (index h 2) (cond (> limit 0) (if (= n limit) 0 n) (< n all) (+ n 1) :else 0))))
 
 ;;; Moves all that is at `old` to `new`, a place of another form; `fresh` is what a new row is.
 (defn move! [(old (ptr Home)) (a (ptr Schema)) (new (ptr Home)) (b (ptr Schema)) (fresh (ptr (ArrayList u64)))] (-> void)
   (when (begun? old)
-    (let [(mut v) (ArrayList::new [u64] (malloc-allocator)) (mut w) (ArrayList::new [u64] (malloc-allocator)) n (rows-in old)]
-      (when (and (!= (.header old) 0) (!= (.header new) 0))
+    (let [(mut v) (ArrayList::new [u64] (malloc-allocator)) (mut w) (ArrayList::new [u64] (malloc-allocator)) n (rows-in old)
+          both (and (!= (.header old) 0) (!= (.header new) 0)) other (and both (!= (.limit old) (.limit new))) (mut from) (if other (last-rows old (.limit new)) (numbers))]
+      ; what `new` had, if it had something, was never there
+      (when both (world/never-were! new 0 (rows-in new)))
+      (when other (as-first! old new (mut from)))
+      (when (and both (not other))
         (libc/memcpy (cast (ptr i8) (.header new)) (cast (ptr i8) (.header old)) 24)
         (libc/memcpy (cast (ptr i8) (.generations new)) (cast (ptr i8) (.generations old)) (* 8 n)))
-      (for [row (range 0 n)]
-        (read-row! old row (mut v))
+      (for [row (range 0 (if other (len from) n))]
+        (read-row! old (if other (get from row) row) (mut v))
         (clear! (mut w))
         (for [x fresh] (push! (mut w) x))
         (carry! a (.root a) (mut v) b (.root b) (mut w))
         (write-row! new row (mut w)))
       (store! (cast (ptr u8) (.begun new)) (: 2 u8))
-      (free! (mut v)) (free! (mut w)))))
+      (free! (mut v)) (free! (mut w)) (free! (mut from)))))
 
 ;;; ---- saving it all -------------------------------------------------------------------------
 
@@ -173,9 +207,9 @@
 
 ;;; The pieces of memory a cell or a collection is in, one after another.
 (defn pieces! [(h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void) (pieces-for! h (header h 0) out))
-;;; Those of what was kept, which had as many rows as its own header says.
-(defn kept-pieces! [(q (ptr Kept)) (out (ptr (ArrayList world/Piece)))] (-> void)
-  (pieces-for! (field q home) (if (= (.header (.home q)) 0) 0 (load (cast (ptr i64) (index (.at (.bytes q)) 8)))) out))
+;;; Where at `h`, a place of the same form, what was kept goes, which had as many rows as its own header says.
+(defn kept-pieces! [(q (ptr Kept)) (h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void)
+  (pieces-for! h (if (= (.header (.home q)) 0) 0 (load (cast (ptr i64) (index (.at (.bytes q)) 8)))) out))
 (defn pieces-for! [(h (ptr Home)) (rows i64) (out (ptr (ArrayList world/Piece)))] (-> void)
   (if (= (.header h) 0)
       (push! out (world/Piece :at (.begun h) :size (.cell-size h)))
@@ -194,7 +228,7 @@
     (let [same (block :same
                  (when (!= before (cast (ptr Saved) 0))
                    (for [q (.all before)]
-                     (when (and (= (.part q) part) (= (.begun (.home q)) (.begun h)) (= (.size (.bytes q)) size))
+                     (when (and (= (.part q) part) (= (.shape (.home q)) (.shape h)) (= (.size (.bytes q)) size))
                        (let [(mut at) 0]
                          (for [x p] (when (!= (libc/memcmp (index (.at (.bytes q)) at) (cast (ptr i8) (.at x)) (.size x)) 0) (return-from :same (cast (ptr Bytes) 0))) (set! at (+ at (.size x)))))
                        (return-from :same (.bytes q)))))
@@ -229,7 +263,7 @@
     (pieces! h (mut p))
     (for [x p] (libc/memcpy (cast (ptr i8) (.at x)) (index (.at (.bytes q)) at) (.size x)) (set! at (+ at (.size x))))
     ; rows it did not have yet have never been
-    (when (> high (header h 0)) (libc/memset (cast (ptr i8) (+ (.generations h) (* 8 (header h 0)))) (: 0 i32) (* 8 (- high (header h 0)))) 0)
+    (world/never-were! h (header h 0) high)
     (free! (mut p))))
 
 ;;; What was kept, as a place: where it lies now, for `move!` to another form.

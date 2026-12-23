@@ -1,0 +1,26 @@
+; Collections that keep only the last rows that were added.
+(part Mark (shape (field n whole) (field at point (at 0.0 0.0))))
+(part trail (collection Mark forever (stored rows 4)))
+(part wide (collection Mark forever (stored columns 3)))
+(part one-only (collection Mark forever (stored rows 1)))
+(part begun (collection Mark forever (stored rows 2) (rows (Mark :n 1) (Mark :n 2) (Mark :n 3))))
+(part fill (function (params (param from whole) (param to whole)) nothing (pipe (range i from to) (each (add trail (Mark :n i))))))
+; the rows as they come, as one number: 1 2 3 is 123
+(part order (gather (params (param n whole)) whole (keeps (field so whole 0)) (adds (set so (+ (* so 10) n))) so))
+(part trail-is (function whole (pipe (from t trail) (order (. t n)))))
+
+(part not-full (test (do (fill 1 4) (expect (trail-is) 123))))
+(part just-full (test (do (fill 1 5) (expect (trail-is) 1234))))
+(part gone-round (test (do (fill 1 8) (expect (trail-is) 4567) (expect (pipe (from t trail) (count)) 4))))
+(part twice-round (test (do (fill 1 10) (expect (trail-is) 6789))))
+(part apart (test (do (pipe (range i 1 6) (each (add wide (Mark :n i :at (at (number-of i) 0.0))))) (expect (pipe (from w wide) (order (. w n))) 345) (expect (pipe (from w wide) (sum (. w at))) (at 12.0 0.0)))))
+(part just-one (test (do (pipe (range i 1 6) (each (add one-only (Mark :n i)))) (expect (pipe (from o one-only) (order (. o n))) 5))))
+(part begins-with (test (expect (pipe (from b begun) (order (. b n))) 23)))
+; what is removed leaves the others in order, and makes no newer one go
+(part some-removed (test (do (fill 1 5) (pipe (from t trail) (where (= (. t n) 3)) (each (remove t))) (expect (trail-is) 124)
+  (fill 5 6) (expect (trail-is) 245) (fill 6 7) (expect (trail-is) 456) (fill 7 9) (expect (trail-is) 5678))))
+(part all-removed (test (do (fill 1 7) (pipe (from t trail) (each (remove t))) (expect (trail-is) 0) (fill 1 4) (expect (trail-is) 123) (fill 4 6) (expect (trail-is) 2345))))
+; who refers to a row that had to go finds it gone
+(part referred (test (do (let first (add trail (Mark :n 7))) (fill 1 4) (var known 0) (with m first (set known (. m n))) (expect known 7)
+  (fill 4 5) (var gone no) (with m first (set known 0) (set gone yes)) (expect gone yes))))
+(part cleared (test (do (fill 1 8) (clear forever) (expect (trail-is) 0) (fill 1 3) (expect (trail-is) 12))))

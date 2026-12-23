@@ -13,6 +13,9 @@ check tables '^fast 150 tests, 0 failed' ./check-tables.py "${1:-1}"
 check choices '^11 tests, 1 failed' build/parts tests/choices.parts test fast          # one is meant to
 check gathers '^9 tests, 0 failed' build/parts tests/gathers.parts test all
 check gathers-fast '^9 tests, 0 failed' build/parts tests/gathers.parts test fast
+check last '^11 tests, 0 failed' build/parts tests/last.parts test all
+check last-fast '^11 tests, 0 failed' build/parts tests/last.parts test fast
+check lasts ' 0 wrong' build/parts selftest lasts "${1:-1}" 3000
 check export 'exports are right' ./check-export.sh
 check kinds 'kinds are right' ./check-kinds.sh
 check ends 'middle of tests' ./check-ends.sh
@@ -21,7 +24,7 @@ check editor 'seed 4: .* 0 went wrong' ./check-editor.sh
 check changing 'kinds can change' ./check-changing-kinds.sh "${1:-1}"
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
-check by-hand '^12 of 12 ok' ./check-by-hand.sh
+check by-hand '^13 of 13 ok' ./check-by-hand.sh
 check hands "^hand $((${1:-1} + 4)): .* 0 wrong" ./check-hands.sh "$((${1:-1} + 1))" 500 examples/nightwatch.parts
 wait
 grep -h 'FAIL\|[1-9][0-9]* differences\|[1-9][0-9]* went wrong\|^panic' "$t"/*

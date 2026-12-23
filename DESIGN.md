@@ -147,10 +147,16 @@ sketched is a size, a place or a speed; what counts is written `whole` in the sh
 
 ### Collections: what it is, apart from how it is stored
 A collection says what it holds, what identifies a row, and whether order matters.
-Separately it has a **storage** choice: rows together, columns apart, ring, hash, sorted, grid.
+Separately it has a **storage** choice: rows together, columns apart, hash, sorted, grid.
+Of these there are rows and columns so far; the ones for looking things up are still to come.
 Code is written against the meaning. Changing storage recompiles the functions that use it
 and converts the live data, so trying another layout takes one click. This is the main way
 the language is both high-level and fast.
+
+How many rows it keeps is chosen beside that: all, or the last so many that were added, for a
+trail or a log. `add` then takes the place of the oldest, and a pipeline goes from the oldest to the
+newest. A row that was removed still counts among the last until its place is used again. Changing the number while
+the program runs keeps the newest rows; who refers to a row that had to go or to move finds it gone.
 
 ### Regions
 Every value that outlives a call lives in a region, drawn as a box around what is in it.

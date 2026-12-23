@@ -1,0 +1,22 @@
+; A light that goes round and round, and what is left of where it was.
+; The trail keeps only its last rows: change how many while it runs.
+(part Spark (shape (field at point) (field size number)))
+(part trail (collection Spark forever (stored rows 90)))
+(part where-now (function (params) point
+  (+ (at 320.0 200.0) (at (* 210.0 (. (direction (* (number-of now) 1.1)) x)) (* 120.0 (. (direction (* (number-of now) 1.7)) y))))))
+(part play (function (params) nothing
+  (do
+    (add trail (Spark :at (where-now) :size (+ 5.0 (* 3.0 (. (direction (* (number-of now) 5.0)) x)))))
+    ; from the oldest to the newest, so what is new lies on what is old
+    (let step (/ 1.0 (number-of (pipe (from s trail) (count)))))
+    (var light 0.0)
+    (pipe (from s trail)
+      (each
+        (set light (+ light step))
+        (draw-disc (. s at) (* light (. s size)) (rgb light (* 0.7 light) (* 0.2 light)))))
+    (draw-disc (where-now) 9.0 (rgb 1.0 0.95 0.8)))))
+; whatever it keeps, that is what came last
+(part the-newest (test (do
+  (pipe (range i 0 200) (each (add trail (Spark :at (at (number-of i) 0.0) :size 1.0))))
+  (expect (pipe (from s trail) (largest (. (. s at) x))) 199.0)
+  (expect (pipe (from s trail) (smallest (. (. s at) x))) (- 200.0 (number-of (pipe (from s trail) (count))))))))
