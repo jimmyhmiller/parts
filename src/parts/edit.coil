@@ -38,6 +38,7 @@
    (lines (ArrayList i64))                  ; what goes on in the line it began in, by a word such as `then`: Enter ends it
    (waits bool)                         ; a space came after a word that `=` may follow, which would make it a field
    (said i64)                               ; the uid of what a space was typed after just now, or -1
+   (anew i64)                               ; the uid of a type that is there and that a colon went to, or -1
    (words bool)])                           ; words are now those of the language, whatever else has such a name
 
 (defn edit [(b (ptr Base)) (t (ptr Tree))] (-> (ptr Edit))
@@ -45,7 +46,7 @@
         e (alloc/box! a Edit
             (Edit :b b :tree t :at (Spot :uid (.uid (tree/node t (.root t))) :atom false) :writing false :word (StringBuilder::new a) :open (ArrayList::new [i64] a) :lines (ArrayList::new [i64] a)
                   :past (ArrayList::new [Moment] a) :future (ArrayList::new [Moment] a) :most 0
-                  :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :words false :said -1 :waits false :dirty false))]
+                  :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :words false :said -1 :anew -1 :waits false :dirty false))]
     (first-place! e)
     e))
 
@@ -943,7 +944,9 @@
               (do (clear! (field e word)) (set! (.writing e) false) (set! (.waits e) false) (to-first-gap! e to) (set! (.said e) -1) true))))))
 (defn space-after! [(e (ptr Edit))] (-> void)
   (if (and (.atom e) (not (.writing e))) (do) (commit! e false))
-  (set! (.said e) (if (.atom e) -1 (.uid (node e (.cur e))))))
+  ; the space of `n: whole`, where another type is there still
+  (set! (.said e) (if (or (.atom e) (= (.anew e) (.uid (node e (.cur e))))) -1 (.uid (node e (.cur e)))))
+  (set! (.anew e) -1))
 (defn of-one [(c u8)] (-> String) (let [(mut b) (StringBuilder::new (malloc-allocator))] (push! (mut b) c) (finish! (mut b))))
 (defn mark! [(e (ptr Edit)) (c u8)] (-> void)
   (let [wrote (.writing e)]
@@ -961,8 +964,10 @@
                     (when (and (not (.atom e)) (and (!= (kind e (.cur e)) k/HOLE) (or (= (slot-of e (.cur e)) "e") (= (slot-of e (.cur e)) "s")))) (wrap! e (.cur e) k/GET 0)))
       (and (= c #\:) (names-field? e)) (to-field! e)
       (and (= c #\:) (and (.writing e) (and (text/name? (word e)) (input-here? e)))) (begin-input! e)
-      (= c #\:) (let [named (.atom e)]
+      (= c #\:) (let [named (.atom e) i (.cur e)]
                   (commit! e false)
+                  ; `n:` over an input or a field that has its type: that is what will be said anew
+                  (when (and named (and (= (.cur e) i) (and (> (kid-count e i) 0) (and (= (slot-of e (kid e i 0)) "y") (!= (kind e (kid e i 0)) k/HOLE))))) (land! e (kid e i 0)) (set! (.anew e) (.uid (node e (.cur e)))))
                   (when (and (not named) (and (= (slot-of e (.cur e)) "s") (and (not (comes-next! e ":")) (!= (kind e (.cur e)) k/HOLE)))) (wrap! e (.cur e) k/SET 0)))
       (= c #\=) (equals! e)
       (and (= c #\!) (and (not wrote) (and (for-value? e) (!= (slot-of e (.cur e)) "k:any")))) (before! e ops/NOT)

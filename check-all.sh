@@ -25,7 +25,7 @@ check changing 'kinds can change' ./check-changing-kinds.sh "${1:-1}"
 check unfinished ', 0 stopped it' ./check-unfinished.py
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
-check by-hand '^64 of 64 ok' ./check-by-hand.sh
+check by-hand '^66 of 66 ok' ./check-by-hand.sh
 check runs '^12 tests, 0 failed' build/parts tests/runs.parts test all
 check runs-fast '^12 tests, 0 failed' build/parts tests/runs.parts test fast
 check names '^ok' ./check-names.py

@@ -115,5 +115,8 @@ by with-then t '(test (do (let g (pipe (from b balls) (first-row))) (with g g (e
 by with-sets t '(test (do (let g (pipe (from b balls) (first-row))) (with b g (do (set (. b n) 7) (set (. b n) 8))) (let m (pipe (from b balls) (sum (. b n)))) (expect m 8)))' $rows 'type:at=at(1,2),n=4' key:enter key:enter key:escape 'type:test t' key:enter 'type:let g = from b in balls' key:enter type:first key:enter 'type:with b = g' key:enter 'type:b.n = 7' key:enter 'type:b.n = 8' key:enter key:enter 'type:let m = from b in balls' key:enter 'type:sum b.n' key:enter 'type:expect m = 8' key:escape &
 by with-value t '(test (do (let g (pipe (from b balls) (first-row))) (let m (with g g (. g n) 0)) (expect m 4)))' $rows 'type:at=at(1,2),n=4' key:enter key:enter key:escape 'type:test t' key:enter 'type:let g = from b in balls' key:enter type:first key:enter 'type:let m = with g then g.n else 0' key:enter 'type:expect m = 4' key:escape &
 by with-else t '(test (do (let g (pipe (from b balls) (first-row))) (let m (with b g (. b n) 0)) (expect m 4)))' $rows 'type:at=at(1,2),n=4' key:enter key:enter key:escape 'type:test t' key:enter 'type:let g = from b in balls' key:enter type:first key:enter 'type:let m = with b = g then b.n else 0' key:enter 'type:expect m = 4' key:escape &
+# inputs said anew, with another after them
+by inputs-anew f '(function (params (param n whole) (param base whole)) whole n)' 'type:function f' key:enter 'type:n: whole' key:tab type:whole key:tab type:n key:cmd-w 'type:f' key:enter 'type:n: whole, base: whole' key:escape &
+by fields-anew Dot '(shape (field at#1 point) (field size#2 whole 4))' 'type:shape Dot' key:enter 'type:at: number' key:cmd-w 'type:Dot' key:enter 'type:at: point' key:enter 'type:size: whole = 4' key:escape &
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 64 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 66 ok"
