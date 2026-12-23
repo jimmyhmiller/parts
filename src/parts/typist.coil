@@ -337,7 +337,8 @@
     (set! (.x d) x)
     (cast i64 (% (>> x 11) (cast u64 n)))))
 
-(def WORDS ["a" "x" "if " "let " "from " "g" "roll" "point(" "and " "state " "on " "12" "1.5" "else " "table " "where " "sum " "do " "is " "not " "sqrt(" "Watch." "Guard(" "case " "\"hi\"" "=" "." "," "(" ")" "+" "-" "*" "/" "<" ">" ":" " " "!" "event " "with " "when " "go " "first " "during " "has " "told " "yes " "no " "any " "mix(" "distance(" "number" "?" "while " "tell " "row " "field " "as " "to "])
+(def WORDS ["a" "x" "if " "let " "from " "g" "roll" "point(" "and " "state " "on " "12" "1.5" "else " "table " "where " "sum " "do " "is " "not " "sqrt(" "Watch." "Guard(" "case " "\"hi\"" "=" "." "," "(" ")" "+" "-" "*" "/" "<" ">" ":" " " "!" "event " "with " "when " "go " "first " "during " "has " "told " "yes " "no " "any " "mix(" "distance(" "number" "?" "while " "tell " "row " "field " "as " "to "
+   "lines(" "pieces(" "length(" "cut(" "byte-at(" "\"a\\nb\"" "file(" "text"])
 
 ;;; What is typed in a kind.
 (def KIND-WORDS ["form " "slots=" "looks=" "new=" "is=" "shows=" "typed=" "place=" "atom=" "refers=" "says=" "\"e\"" "\"e e\"" "\"e e e\"" "\"k:dot\"" "\"k:point-of*\"" "\"s*\"" "\"part\"" "\"0*\"" "\"at 0 : 1\"" "\"1+:*0\"" "\"b\"" "\"r\"" "\"\"" "the " "0 " "1 " "2 " "@" "itself " "within " "for-each " "only " "again " "from-root " "noted " "unless-noted " "matching " "check " "gap " "gives " "hand " "draw-disc " "at(" "dot " "point-of " "curve " "function " "test " "+" "(" ")" "," "x" "if " "Curve " "?"])

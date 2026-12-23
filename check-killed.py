@@ -65,8 +65,8 @@ for turn in range(times):
         elif name != 'play' and now[i][1] != s: wrong(f'turn {turn}: {name} says something else')
     kept = {}
     for name, s in now.values():
-        m = re.fullmatch(r'kept(\d+)(called)?\d*', name)
-        if m: kept.setdefault(int(m[1]), []).append((m[2] or 'kept', s))
+        m = re.fullmatch(r'(kept|called)(\d+)', name)
+        if m: kept.setdefault(int(m[2]), []).append((m[1], s))
     for n in sorted(done):
         if n not in kept: wrong(f'turn {turn}: the cell of round {n} is gone'); continue
         if len(kept[n]) != 1: wrong(f'turn {turn}: the cell of round {n} is there {len(kept[n])} times')

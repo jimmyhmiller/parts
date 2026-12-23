@@ -243,7 +243,18 @@
 
 (defn literal? [(c (ptr C)) (i i64)] (-> bool)
   (or (= (kind c i) k/INT) (or (= (kind c i) k/NUM)
-    (and (= (kind c i) k/OP) (block :all (for [n (range 0 (kids-of c i))] (unless (literal? c (kid c i n)) (return-from :all false))) (> (kids-of c i) 0))))))
+    (and (= (kind c i) k/OP)
+         (or (made-number? c i)
+             (block :all (for [n (range 0 (kids-of c i))] (unless (literal? c (kid c i n)) (return-from :all false))) (> (kids-of c i) 0)))))))
+;;; `number-of` gives whichever sort is wanted, as a literal is.
+(defn made-number? [(c (ptr C)) (i i64)] (-> bool) (and (= (kind c i) k/OP) (= (.gives (ops/op (.whole (tree/node (.t c) i)))) #\f)))
+;;; Whether something that takes the type that is wanted has a point where none is.
+(defn pointed? [(c (ptr C)) (i i64)] (-> bool)
+  (or (= (kind c i) k/NUM)
+      (and (= (kind c i) k/OP)
+        (let [gives (.gives (ops/op (.whole (tree/node (.t c) i))))]
+          (or (= gives #\f) (or (= gives #\n)
+            (and (= gives #\=) (block :any (for [n (range 0 (kids-of c i))] (when (pointed? c (kid c i n)) (return-from :any true))) false))))))))
 
 (defn addable? [(c (ptr C)) (t Type)] (-> bool) (or (ty/number? t) (ty/all-numbers? (reads-of c) t)))
 
@@ -256,8 +267,9 @@
             (many! c i want)
             (do (for [j (range 0 n)] (expr! c (kid c i j) (unknown)))
                 (wrong c i "`{}` takes {}, not {}" (.name o) (len takes) n)))
-        (let [first (get takes 0)
+        (let [first (get takes 0) words (ty/simple ty/WORDS)
               took (cond
+                     (= first #\t) (do (for [j (range 0 n)] (expr! c (kid c i j) (if (= (get takes j) #\t) words whole))) words)
                      (= first #\b) (do (for [j (range 0 n)] (expr! c (kid c i j) yes)) yes)
                      (= first #\w) (do (for [j (range 0 n)] (expr! c (kid c i j) whole)) whole)
                      (= first #\n) (let [w (if (= (.tag want) ty/PRECISE) want number)]
@@ -273,6 +285,9 @@
             (and (= first #\a) (not (addable? c took))) (wrong c i "{} cannot be added up" (called c took))
             (and (= first #\m) (not (addable? c took))) (wrong c i "{} cannot be multiplied" (called c took))
             (and (= first #\s) (not (ty/number? took))) (wrong c i "{} is no number" (called c took))
+            (= (.gives o) #\t) (if (= (.whole (tree/node (.t c) i)) ops/FILE) (file! c i) words)
+            (= (.gives o) #\p) (if (gone-through? c i) (ty/simple ty/PIECES) (wrong c i "`from … in {}(…)` goes through these: they are nothing by themselves" (.name o)))
+            (and (= first #\v) (= (.tag took) ty/WORDS)) whole
             (and (= first #\v) (not (ty/all-numbers? (reads-of c) took))) (wrong c i "{} has no `{}`" (called c took) (.name o))
             (and (= first #\c) (or (= (.tag took) ty/TABLE) (= (.tag took) ty/NOTHING))) (wrong c i "{} cannot be compared" (called c took))
             (= (.gives o) #\=) took
@@ -282,12 +297,30 @@
             (and (= (.gives o) #\n) (= (.tag took) ty/PRECISE)) took
             :else number)))))
 
+;;; Whether something is what a `from` goes through.
+(defn gone-through? [(c (ptr C)) (i i64)] (-> bool)
+  (let [p (.parent (tree/node (.t c) i))] (and (!= p tree/NONE) (and (= (kind c p) k/FROM) (= (kid c p 0) i)))))
+
+;;; What a file says is as if it were written here, so it has to be known which one it is.
+(defn file! [(c (ptr C)) (i i64)] (-> Type)
+  (let [x (kid c i 0) words (ty/simple ty/WORDS)]
+    (if (!= (kind c x) k/TEXT) (if (or (= (kind c x) k/HOLE) (get (.bad (.out c)) x)) words (wrong! c x "the name of a file is written here, as a text: what it says belongs to the program"))
+        (let [name (.name (tree/node (.t c) x)) f (base/file-named (.b c) name)]
+          (ty/note! (reads-of c) (base/file-id name) ty/FILE)
+          (case (.how f)
+            base/THERE words
+            base/MISSING (wrong c x "there is no file {} in {}" name (.beside (.b c)))
+            base/NO-TEXT (wrong c x "{} is no text, or it cannot be read" name)
+            (wrong c x "{} is longer than the {} MB that a file can be here" name (/ base/LONGEST-FILE 1048576)))))))
+
 (defn many! [(c (ptr C)) (i i64) (want Type)] (-> Type)
   (let [bool-op (= (get (.takes (ops/op (.whole (tree/node (.t c) i)))) 0) #\b)
         (mut t) (if bool-op (ty/simple ty/YES-NO) (if (addable-wanted? c want) want (unknown)))]
     (unless (ty/known? t)
       (for [j (range 0 (kids-of c i))] (when (and (not (ty/known? t)) (not (literal? c (kid c i j)))) (set! t (expr! c (kid c i j) (unknown))))))
-    (unless (ty/known? t) (set! t (expr! c (kid c i 0) (unknown))))
+    ; all of them take what is wanted
+    (when (and (not (ty/known? t)) (literal? c i))
+      (set! t (ty/simple (if (block :any (for [j (range 0 (kids-of c i))] (when (pointed? c (kid c i j)) (return-from :any true))) false) ty/NUMBER ty/WHOLE))))
     (for [j (range 0 (kids-of c i))] (expr! c (kid c i j) t))
     t))
 (defn addable-wanted? [(c (ptr C)) (t Type)] (-> bool) (and (ty/known? t) (and (!= (.tag t) ty/NOTHING) (addable? c t))))
@@ -305,7 +338,7 @@
     (cond
       (and (literal? c a) (literal? c b))
         (let [t (if (ty/known? hint) hint
-                    (if (or (= (.tag (expr! c a (unknown))) ty/NUMBER) (= (.tag (expr! c b (unknown))) ty/NUMBER)) number (ty/simple ty/WHOLE)))]
+                    (if (or (pointed? c a) (pointed? c b)) number (ty/simple ty/WHOLE)))]
           (expr! c a t) (expr! c b t) t)
       (literal? c a) (cond (not (ty/known? b-type)) (do (expr! c a (unknown)) (unknown))
                            (and mixed (= (.tag b-type) ty/PART)) (do (expr! c a number) b-type)
@@ -444,7 +477,7 @@
                       k/VAR true
                       k/ALIAS (place! c (kid c b 0) leaves)
                       k/CHANGE (do (changed! c b leaves) true)
-                      k/FROM (do (touched! c (.part (tree/node (.t c) (kid c b 0)))) true)
+                      k/FROM (let [of (.part (tree/node (.t c) (kid c b 0)))] (if (= of 0) false (do (touched! c of) true)))
                       k/WITH (do (touched! c (.of (type-of c (kid c b 0)))) true)
                       k/AS (place-as? c b leaves)
                       false)))
@@ -659,10 +692,13 @@
       (let [s (kid c i j) last (= j (- n 1))]
         (case (kind c s)
           k/FROM (let [t (expr! c (kid c s 0) (unknown))]
-                   (one-collection! c (kid c s 0))
-                   (if (= (.tag t) ty/TABLE)
+                   (unless (= (.tag t) ty/PIECES) (one-collection! c (kid c s 0)))
+                   (cond
+                     (= (.tag t) ty/PIECES) (do (set! (field (.out c) types) s (ty/simple ty/WORDS)) 0)
+                     (= (.tag t) ty/TABLE)
                        (do (set! rows true) (set! (field (.out c) types) s (row-value c t)) 0)
-                       (do (when (ty/known? t) (wrong c (kid c s 0) "this is {}, and rows come from a collection" (called c t))) 0)))
+                     (= (.tag t) ty/WORDS) (do (wrong! c (kid c s 0) "of a text one goes through its `lines(…)`, or its `pieces(…, \",\")`") 0)
+                     :else (do (when (ty/known? t) (wrong c (kid c s 0) "this is {}, and rows come from a collection" (called c t))) 0)))
           k/RANGE (do (expr! c (kid c s 0) (ty/simple ty/WHOLE)) (expr! c (kid c s 1) (ty/simple ty/WHOLE))
                       (set! (field (.out c) types) s (ty/simple ty/WHOLE)) 0)
           k/WHERE (do (expr! c (kid c s 0) (ty/simple ty/YES-NO)) 0)
@@ -717,7 +753,7 @@
 
 ;;; Where rows are is known when a program is compiled: it is one collection, by its name.
 (defn one-collection! [(c (ptr C)) (i i64)] (-> void)
-  (when (and (!= (kind c i) k/REF) (!= (kind c i) k/HOLE)) (wrong c i "a collection goes here, by its name") 0) (do))
+  (when (and (!= (kind c i) k/REF) (and (!= (kind c i) k/HOLE) (not (get (.bad (.out c)) i)))) (wrong c i "a collection goes here, by its name") 0) (do))
 
 (defn add-row! [(c (ptr C)) (i i64)] (-> Type)
   (let [t (expr! c (kid c i 0) (unknown))]

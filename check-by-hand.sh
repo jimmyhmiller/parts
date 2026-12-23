@@ -71,5 +71,30 @@ near() {   # cards that are opened one after another are beside each other, also
   $p "$t/near" shot "${PICTURES:-$t}/near.png" type:hearing key:enter key:escape type:knob key:enter key:escape type:Dial key:enter key:escape > "$t/near.out" 2>&1
   far=$(awk '$1 != "view" {n++; if ($2>3000||$2<-3000||$3>3000||$3<-3000) f++} END{print n+0, f+0}' "$t/near/.canvas")
   if [ "$far" = "3 0" ]; then echo "near: ok"; else echo "near: wrong"; echo "  cards, and how many are far away: $far"; fi; }
+mkdir "$t/shopping"; cp tests/shopping.txt "$t/shopping/"
+of_file() {   # a program that adds up what a file says, typed from nothing, and its test
+  $p "$t/shopping" shot "${PICTURES:-$t}/shopping.png" 'type:cell list' key:enter type:text key:tab 'type:file("shopping.txt")' key:escape \
+    'type:function amount-of' key:enter 'type:line: text' key:tab type:whole key:tab 'type:let gap = place-of(line, " ", 0)' key:enter 'type:whole-in(cut(line, gap + 1, length(line)))' key:escape \
+    'type:function total' key:enter 'type:what: text' key:tab type:whole key:tab 'type:for line in lines(list)' key:enter 'type:where has-at(line, 0, what)' key:enter 'type:sum amount-of(line)' key:escape \
+    'type:test totals' key:enter 'type:expect total("apples") = 8' key:enter 'type:expect total("plums") = 0' key:escape > "$t/shopping.out" 2>&1
+  says=$($p "$t/shopping" check; $p "$t/shopping" test all | sed 's/;.*//')
+  if [ "$says" = "1 tests, 0 failed" ]; then echo "shopping: ok"; else echo "shopping: wrong"; echo "  $says"; fi; }
+of_file &
+by breaks n '(function whole (pipe (from w (pieces "a\tb" "\t")) (count)))' 'type:function n' key:enter type:whole key:tab 'type:for w in pieces("a\tb", "\t")' key:enter type:count key:escape &
+by renamed play '(function nothing (set points (+ points 1)))' 'type:cell score' key:enter type:whole key:tab type:0 key:escape type:play key:enter 'type:score += 1' key:escape key:cmd-k type:score key:enter key:shift-cmd-r type:points key:enter key:escape &
+undone() {   # deleting a part and naming it anew are undone like anything else, also after it was saved
+  mkdir "$t/undone"; $p "$t/undone" put < examples/nightwatch.parts; $p "$t/undone" shot "$t/undone0.png" key:escape > "$t/undone.out" 2>&1; cp -R "$t/undone" "$t/undone-was"
+  go() { $p "$t/undone" shot "${PICTURES:-$t}/undone.png" "$@" >> "$t/undone.out" 2>&1; diff -rq -x .canvas -x .outcomes "$t/undone" "$t/undone-was" > "$t/undone.diff" 2>&1 || { bad="$bad; $1 $2: $(head -3 "$t/undone.diff")"; }; }
+  bad=
+  go key:cmd-k type:walk key:enter key:cmd-back key:cmd-z
+  go key:cmd-k type:walk key:enter key:shift-cmd-r type:goes key:enter key:cmd-z
+  go key:cmd-k type:walk key:enter key:shift-cmd-r type:goes key:enter key:cmd-back key:cmd-z key:cmd-z key:shift-cmd-z key:cmd-z
+  go key:cmd-k type:coins key:enter key:cmd-back key:cmd-k type:walk key:enter key:shift-cmd-r type:goes key:enter key:cmd-z key:escape key:cmd-z
+  go key:cmd-k type:walk key:enter key:down key:back key:escape key:cmd-z
+  if [ -z "$bad" ]; then echo "undone: ok"; else echo "undone: wrong$bad"; fi; }
+undone &
+by hidden-word f '(function (params (param from point)) (row balls) (pipe (from b balls) (least (distance (. b at) from))))' $rows 'type:at=at(1,2),n=1' key:enter key:enter key:escape 'type:function f' key:enter 'type:from: point' key:tab 'type:row balls' key:tab 'type:for b in balls' key:enter 'type:least distance(b.at, from)' key:escape &
+by same-shape gems '(collection Gem forever (stored rows) (rows (Gem :at (at 10 20) :worth 5)))' 'type:shape Gem' key:enter 'type:at: point' key:enter 'type:worth: whole = 1' key:enter key:escape 'type:rows gems' key:enter 'type:at = at(10, 20), worth = 5' key:enter key:enter key:escape &
+by own-names g '(function whole (pipe (from l lines) (sum list)))' 'type:cell list' key:enter type:whole key:tab type:1 key:escape 'type:lines' key:down key:down key:down key:enter 'type:n = 1' key:enter key:enter key:escape 'type:function g' key:enter type:whole key:tab 'type:from l in lines' key:enter 'type:sum list' key:escape &
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 42 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 49 ok"

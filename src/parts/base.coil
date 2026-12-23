@@ -62,11 +62,19 @@
    (engine (ptr i8))      ; whose it is (parts.engine)
    (forms-at i64)         ; what `k/written` was when the files were last seen to say what forms are called now
    (names i64)            ; goes up each time a part gets a name
+   (files (HashMap u64 (ptr Said)))   ; those that parts say something of, by the digest of the name
+   (beside String)        ; where files are looked for that parts name
    (folder String)])      ; "" for one that is only in memory
+
+;;; What a file says, as of when it was last looked at.
+(const MISSING 0) (const NO-TEXT 1) (const TOO-LONG 2) (const THERE 3)
+(defstruct Said [(name String) (how i64) (stamp FileStamp) (says String) (digest u64)])
+; so that there is room for what it says after it was changed a few times
+(const LONGEST-FILE (* 16 1048576))
 
 (defn new-base [(folder String)] (-> (ptr Base))
   (alloc/box! (malloc-allocator) Base
-    (Base :parts (ArrayList::new [(ptr Part)] (malloc-allocator)) :by-id (HashMap::new [u64 i64] (malloc-allocator)) :by-name (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :under (cast (ptr i8) 0) :engine (cast (ptr i8) 0) :names 0 :forms-at -1 :folder folder)))
+    (Base :parts (ArrayList::new [(ptr Part)] (malloc-allocator)) :by-id (HashMap::new [u64 i64] (malloc-allocator)) :by-name (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :under (cast (ptr i8) 0) :engine (cast (ptr i8) 0) :names 0 :forms-at -1 :files (HashMap::new [u64 (ptr Said)] (malloc-allocator)) :beside folder :folder folder)))
 
 (defn no-part [] (-> (ptr Part)) (cast (ptr Part) 0))
 (defn there? [(p (ptr Part))] (-> bool) (!= p (no-part)))
@@ -618,6 +626,46 @@
             (push! (field p uses) (Use :name name :part id :member member))
             (text/close! r)))
         (text/close! r))))
+
+;;; ---- files that parts say something of ------------------------------------------------------
+
+;;; When a file was last written and how long it is: whether it has to be read again.
+(defstruct FileStamp [(seconds i64) (nanos i64) (size i64)])
+(derive Eq FileStamp)
+(extern stat :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
+(defn stamp-of-file [(path String)] (-> FileStamp)
+  (let [(mut s) (zeroed (array i64 32)) at (cast (ptr i8) (mut s)) name (str/to-cstr (malloc-allocator) path)
+        ; struct stat of 64-bit macOS: st_mtimespec at 48, st_size at 96
+        good (= (stat name at) 0)]
+    (alloc/free (malloc-allocator) (slice::new name (+ (len path) 1)))
+    (if good (FileStamp :seconds (get s 6) :nanos (get s 7) :size (get s 12)) (FileStamp :seconds 0 :nanos 0 :size -1))))
+
+;;; The folder that a file is in.
+(defn folder-of [(path String)] (-> String)
+  (let [(mut at) 0] (for [i (range 0 (len path))] (when (= (byte-at path i) #\/) (set! at (+ i 1)))) (if (= at 0) "." (sub path 0 at))))
+(defn file-id [(name String)] (-> u64) (tree/mix-text 9 name))
+(defn file-named [(b (ptr Base)) (name String)] (-> (ptr Said))
+  (match (get (.files b) (file-id name))
+    (Some [f] f)
+    (None [] (let [f (alloc/box! (malloc-allocator) Said (Said :name (text/copy name) :how MISSING :stamp (FileStamp :seconds 0 :nanos 0 :size -2) :says "" :digest 0))]
+               (set! (field b files) (file-id name) f)
+               (look-again! b f)
+               f))))
+;;; Whether a file says something else than when it was last looked at.
+(defn look-again! [(b (ptr Base)) (f (ptr Said))] (-> bool)
+  (let [a (malloc-allocator) path (if (starts-with? (.name f) "/") (text/copy (.name f)) (format a "{}/{}" (.beside b) (.name f))) now (stamp-of-file path)
+        same (= now (.stamp f)) before (.digest f)]
+    (unless same
+      (when (= (.how f) THERE) (String::free! a (.says f)))
+      (set! (.stamp f) now) (set! (.says f) "") (set! (.digest f) 0)
+      (cond (< (.size now) 0) (set! (.how f) MISSING)
+            (> (.size now) LONGEST-FILE) (set! (.how f) TOO-LONG)
+            :else (match (fs/read-text a path)
+                    (Err [_] (set! (.how f) NO-TEXT))
+                    (Ok [s] (do (set! (.how f) THERE) (set! (.says f) s)))))
+      (set! (.digest f) (if (= (.how f) THERE) (tree/mix-text 10 (.says f)) (cast u64 (.how f)))))
+    (String::free! a path)
+    (!= before (.digest f))))
 
 (defn read-file [(path String)] (-> (Option String))
   (match (fs/read-text (malloc-allocator) path) (Ok [s] (Some s)) (Err [_] (None))))

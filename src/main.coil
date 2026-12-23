@@ -33,6 +33,7 @@
     (library/load! b)
     (if (ends-with? path ".parts")
         (do
+          (set! (.beside b) (base/folder-of path))
           (set! (.folder b) "")
           (match (base/read-file path)
             (None [] (do (println "there is no {}" path) (os/exit 2)))
@@ -137,7 +138,7 @@ parts FOLDER run [FRAMES [FILE]]   runs `play` without a window, and says what t
 parts FOLDER hands [SEED [ACTIONS [FILE]]]   random keys and mouse in the window, which FILE says
 parts FOLDER speed STEPS…    how long it takes from a key to the new picture, with `mark:NAME` after some steps
 parts FOLDER export FILE     the program as an executable of its own
-parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER] | keys SEED [PRESSES] | kinds SEED [PRESSES] | undo SEED PRESSES FOLDER"))
+parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER] | keys SEED [PRESSES] | kinds SEED [PRESSES] | undo SEED PRESSES FOLDER | file FOLDER"))
 
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (args/init! argc argv)
@@ -174,6 +175,7 @@ parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER]
 
 (defn case-text [(what String) (x String) (y String) (z String)] (-> i64)
   (cond (= what "live") (selftest/live!)
+        (= what "file") (if (= (selftest/file! x) 0) 0 1)
         (= what "random") (if (= (selftest/random! (number-of x 1) 40 60 (number-of y 10) 10) 0) 0 1)
         (= what "retype") (if (= (typist/retype-all! (.b (open! (if (> (len x) 0) x "tests/first.parts")))) 0) 0 1)
         (= what "keys") (if (= (typist/keys! (.b (open! "tests/first.parts")) (number-of x 1) (number-of y 20000)) 0) 0 1)

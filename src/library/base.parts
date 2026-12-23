@@ -45,6 +45,88 @@
   (function (params (param c color) (param alpha number)) color
     (color :red (. c red) :green (. c green) :blue (. c blue) :alpha (* (. c alpha) alpha))))
 
+; ---- text. Places in it are counted in bytes from 0, up to its length
+(part trimmed 0000000000001060
+  (function (params (param t text)) text
+    (do
+      (var from 0)
+      (var to (length t))
+      (while (and (< from to) (is-blank (byte-at t from))) (set from (+ from 1)))
+      (while (and (< from to) (is-blank (byte-at t (- to 1)))) (set to (- to 1)))
+      (cut t from to))))
+(part is-blank 0000000000001061 (function (params (param byte whole)) yes-no (or (= byte 32) (and (>= byte 9) (<= byte 13)))))
+(part is-digit 0000000000001062 (function (params (param byte whole)) yes-no (and (>= byte 48) (<= byte 57))))
+; whether `what` is in it at this place
+(part has-at 0000000000001063
+  (function (params (param t text) (param place whole) (param what text)) yes-no
+    (and (>= place 0) (<= (+ place (length what)) (length t)) (= (cut t place (+ place (length what))) what))))
+; where in it `what` is first, from a place on; below 0 if it is not there
+(part place-of 0000000000001064
+  (function (params (param t text) (param what text) (param from whole)) whole
+    (do
+      (var i from)
+      (while (and (<= (+ i (length what)) (length t)) (not (same-bytes t i what))) (set i (+ i 1)))
+      (if (<= (+ i (length what)) (length t)) i -1))))
+(part same-bytes 0000000000001065
+  (function (params (param t text) (param place whole) (param what text)) yes-no
+    (do
+      (var i 0)
+      (while (and (< i (length what)) (= (byte-at t (+ place i)) (byte-at what i))) (set i (+ i 1)))
+      (= i (length what)))))
+; how many bytes from a place on are digits
+(part digits-from 0000000000001066
+  (function (params (param t text) (param place whole)) whole
+    (do
+      (var to place)
+      (while (and (< to (length t)) (is-digit (byte-at t to))) (set to (+ to 1)))
+      (- to place))))
+(part after-sign 0000000000001067
+  (function (params (param t text)) whole (if (and (> (length t) 0) (or (= (byte-at t 0) 45) (= (byte-at t 0) 43))) 1 0)))
+; whether all of it is a whole number that there is room for, and which one
+(part is-whole 0000000000001068
+  (function (params (param t text)) yes-no
+    (do
+      (let from (after-sign t))
+      (let many (- (length t) from))
+      (and (> many 0) (<= many 18) (= (digits-from t from) many)))))
+(part whole-in 0000000000001069
+  (function (params (param t text)) whole
+    (if (is-whole t)
+      (do (let from (after-sign t)) (let n (digits-in t from (length t))) (if (has-at t 0 "-") (- 0 n) n))
+      (halt "this text is no whole number, or one of more than 18 digits"))))
+(part digits-in 000000000000106a
+  (function (params (param t text) (param from whole) (param to whole)) whole
+    (do
+      (var n 0)
+      (var i from)
+      (while (< i to) (do (set n (+ (* n 10) (- (byte-at t i) 48))) (set i (+ i 1))))
+      n)))
+; the same for a number that can have a point: up to 15 digits, which is what a precise one has
+(part is-number 000000000000106b
+  (function (params (param t text)) yes-no
+    (do
+      (let from (after-sign t))
+      (let before (digits-from t from))
+      (let point (+ from before))
+      (if (= point (length t)) (and (> before 0) (<= before 15))
+        (do
+          (let behind (digits-from t (+ point 1)))
+          (and (= (byte-at t point) 46) (= (+ point 1 behind) (length t)) (> (+ before behind) 0) (<= (+ before behind) 15)))))))
+(part number-in 000000000000106c
+  (function (params (param t text)) precise
+    (if (is-number t)
+      (do
+        (let from (after-sign t))
+        (let point (+ from (digits-from t from)))
+        (let behind (max 0 (- (length t) (+ point 1))))
+        (var by 1)
+        (pipe (range i 0 behind) (each (set by (* by 10))))
+        (let all (+ (* (digits-in t from point) by) (digits-in t (min (length t) (+ point 1)) (length t))))
+        (let size (precise-part all by))
+        (if (has-at t 0 "-") (- 0.0 size) size))
+      (halt "this text is no number, or one of more than 15 digits"))))
+(part precise-part 000000000000106d (function (params (param of whole) (param by whole)) precise (/ (number-of of) (number-of by))))
+
 ; ---- drawing: what is in `drawing` at the end of a frame is what is seen
 (part figure 0000000000001040
   (choice (variant disc#1) (variant ring#2) (variant box#3) (variant line#4) (variant sector#5) (variant words#6) (variant digits#7)))

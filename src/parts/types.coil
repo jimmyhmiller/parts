@@ -25,6 +25,7 @@
 (const INIT 3)     ; what a cell or a collection begins with
 (const ADDRESS 5)  ; where a cell or a collection is
 (const MEMBERS 6)  ; which cells and collections are in a region, and those inside it
+(const FILE 7)     ; what a file says: the "part" is its name's digest
 (const NAME 4)     ; which part a name is: the "part" is the name's digest
 
 (defstruct Read [(part u64) (side i64) (says u64)])
@@ -56,6 +57,7 @@
 (const TABLE 12)     ; a collection itself
 (const REGION 13)    ; a region
 (const VARIANT 14)   ; the fields of one variant of a choice
+(const PIECES 15)    ; pieces of a text, for `from` to go through
 
 (defstruct Type [(tag i64) (of u64) (m i64)])
 (derive Eq Type)
@@ -74,6 +76,7 @@
         (= (.tag t) TABLE) (format (malloc-allocator) "the collection {}" (base/name-of b (.of t)))
         (= (.tag t) VARIANT) (let [p (base/find-id b (.of t))]
                                (format (malloc-allocator) "{} {}" (.name p) (base/member-name p (.m t))))
+        (= (.tag t) PIECES) "pieces of text"
         :else "a region"))
 
 ;;; A field that begins as something, and it is not said yet as what: it is no field until then,
@@ -104,6 +107,9 @@
 ;;; ---- leaves ----------------------------------------------------------------------------
 
 (const F32 0) (const F64 1) (const I64 2) (const BOOL 3)
+; a text is where it begins and how long it is. These always come in twos, and whoever asks whether two
+; texts are the same has to look at what is there
+(const TEXT-AT 4) (const TEXT-LONG 5)
 
 ;;; The language's type of a leaf that memory has as `p`: not of rows and words, which are several.
 (defn of-leaf [(p i64)] (-> i64) (case p F32 NUMBER F64 PRECISE I64 WHOLE BOOL YES-NO (panic "no leaf is a {}" p)))
@@ -118,7 +124,7 @@
     PRECISE (push! out F64)
     WHOLE (push! out I64)
     YES-NO (push! out BOOL)
-    WORDS (do (push! out I64) (push! out I64))
+    WORDS (do (push! out TEXT-AT) (push! out TEXT-LONG))
     ROW (push! out I64)
     PART (do
       (note! r (.of t) FORM)

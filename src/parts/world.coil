@@ -65,11 +65,14 @@
 (const FAILED 6)         ; a test that came to no
 (const OWN-START 7)      ; what a cell begins with needs the cell
 (const SAID 8)           ; a `halt`, which has its own words
+(const NOT-IN-TEXT 9)    ; a place that a text does not have
+(const NO-ROOM 10)       ; for the text of the program
 
 (defn stop-text [(why i64)] (-> String)
   (case why
     UNFINISHED "this is unfinished or wrong" UNEQUAL "these should be the same" NO-CASE "nothing is said for this case"
     BY-ZERO "division by zero" FULL "the collection is full" FAILED "this does not hold" OWN-START "it needs itself to begin with"
+    NOT-IN-TEXT "the text has no such place" NO-ROOM "there is no room left for text"
     "it stopped"))
 
 (defstruct Spot [(base i64) (stride i64) (type i64)])     ; a leaf in memory: at base + row * stride
@@ -182,16 +185,18 @@
     p))
 (defn drop-code! [(w (ptr World)) (p Piece)] (-> void) (when (> (.size p) 0) (push! (field w code-free) p)))
 
-;;; Where a text of the program is.
+;;; Where a text of the program is; 0 if there is no room for it.
 (defn text-at! [(w (ptr World)) (s String)] (-> i64)
   (match (get (.texts w) s)
     (Some [a] a)
     (None [] (let [a (+ (.at w) TEXTS (.texts-end w))]
-               (when (> (+ (.texts-end w) (len s)) (- CODE TEXTS)) (panic "there is no room left for text"))
-               (for [i (range 0 (len s))] (store! (cast (ptr u8) (+ a i)) (get s i)))
-               (set! (.texts-end w) (+ (.texts-end w) (len s) 1))
-               (set! (field w texts) (String::copy (malloc-allocator) (cast (slice u8) s)) a)
-               a))))
+               (if (>= (+ (.texts-end w) (len s)) (- CODE TEXTS)) 0
+                   (do
+                     (for [i (range 0 (len s))] (store! (cast (ptr u8) (+ a i)) (get s i)))
+                     (store! (cast (ptr u8) (+ a (len s))) (: 0 u8))
+                     (set! (.texts-end w) (+ (.texts-end w) (len s) 1))
+                     (set! (field w texts) (String::copy (malloc-allocator) (cast (slice u8) s)) a)
+                     a))))))
 
 ;;; Room for what is seen at each of `nodes` nodes (WATCHED words each).
 (const WATCHED 8)

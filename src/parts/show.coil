@@ -29,6 +29,17 @@
 
 ;;; ---- values ----------------------------------------------------------------------------------
 
+;;; A text as one sees it in passing: the beginning is enough of a long one.
+(const SEEN-OF-TEXT 400)
+(defn write-words! [(b (ptr StringBuilder)) (s (slice u8))] (-> void)
+  (let [(mut n) (len s)]
+    (when (> n SEEN-OF-TEXT)
+      (set! n SEEN-OF-TEXT)
+      ; not in the middle of a character
+      (while (and (> n 0) (= (& (get s n) (: 0xC0 u8)) (: 0x80 u8))) (set! n (- n 1))))
+    (text/write-text! b (cast String (slice::new (data s) n)))
+    (when (< n (len s)) (format! b "… {} bytes" (len s))))
+  (do))
 ;;; A value in words: node `i` of a schema, its leaves in `v`.
 (defn write-value! [(b (ptr StringBuilder)) (base (ptr Base)) (s (ptr Schema)) (i i64) (v (ptr (ArrayList u64))) (of u64)] (-> void)
   (let [f (get (.forms s) i)]
@@ -38,7 +49,7 @@
           (let [w (get v (get (.leaves f) 0))]
             (case (.type f)
               ty/YES-NO (push-str! b (if (= w 0) "no" "yes"))
-              ty/WORDS (let [n (cast i64 (get v (get (.leaves f) 1))) at (cast (ptr u8) w)] (push! b #\") (for [j (range 0 n)] (push! b (load (index at j)))) (push! b #\"))
+              ty/WORDS (write-words! b (slice::new (cast (ptr u8) w) (cast i64 (get v (get (.leaves f) 1)))))
               ty/ROW (if (= w 0) (push-str! b "none") (format! b "row {}" (& w 0xffffffff)))
               (text/write-short! b (state/as-number (.type f) w)))))
       (= (.kind f) state/FIELDS)

@@ -352,6 +352,30 @@
 (defn frames! [(p (ptr program/Program)) (n i64)] (-> void)
   (for [_ (range 0 n)] (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.125 :now 0.0)) 0))
 
+;;; While a program runs, a file that it names is written anew: what reads it is another function from the
+;;; next frame on, and what a cell was given stays, as with any edit.
+(defn must-write! [(path String) (s String)] (-> void) (unless (base/write-whole! path s) (panic "{} cannot be written" path)))
+(defn file! [(folder String)] (-> i64)
+  (let [b (base/new-base "") e (engine/engine b) p (program/program e) path (format (malloc-allocator) "{}/numbers.txt" folder) (mut bad) 0]
+    (set! (.beside b) folder)
+    (must-write! path "1\n2\n")
+    (library/load! b)
+    (engine/arrived! e 0)
+    (put! e "many" "(function (params) whole (pipe (from l (lines (file \"numbers.txt\"))) (count)))")
+    (put! e "count" "(one whole forever (many))")
+    (put! e "now-many" "(one whole forever 0)")
+    (put! e "play" "(function (params) nothing (set now-many (+ (many) count)))")
+    (frames! p 2)
+    (when (!= (leaf e "now-many" 0 0) 4.0) (set! bad 1))
+    (when (engine/look-at-files! e) (set! bad 2))
+    (must-write! path "1\n2\n3\n4\n5\n")
+    (unless (engine/look-at-files! e) (set! bad 3))
+    (frames! p 1)
+    (when (!= (leaf e "now-many" 0 0) 7.0) (set! bad 4))
+    (println "a file that changes is an edit: {}" (if (= bad 0) "ok" (format (malloc-allocator) "wrong {}" bad)))
+    (engine/close! e)
+    bad))
+
 (defn live! [] (-> i64)
   (let [b (base/new-base "") e (engine/engine b) p (program/program e) (mut bad) 0]
     (library/load! b)

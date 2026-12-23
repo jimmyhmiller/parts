@@ -40,11 +40,16 @@
 
 (const TOP (: 46.0 f32)) (const FOOT (: 44.0 f32))               ; the bars above and below the canvas
 (const VIEW-W picture/WIDE) (const VIEW-H picture/HIGH) (const VIEW-HEAD (: 34.0 f32))
+(const LOOK-EVERY 0.5)     ; seconds between looks at the files that parts name
 (const LIVE-EVERY 0.12)                          ; seconds between looks at the values of a running program
 (const SAVE-AFTER 0.4)
 
 ;;; A part on the canvas; the program's own picture has part 0.
 (defstruct Card [(part (ptr Part)) (x f32) (y f32) (ed (ptr Edit)) (tree (ptr tree/Tree)) (boxes Boxes) (w f32) (h f32) (old bool)])
+
+;;; What is done to a part as a whole, to be undone: it got another name, or was deleted (`new` is "").
+;;; What is done in a part its card knows (parts.edit); `at` is how much of that there was then.
+(defstruct Deed [(part (ptr Part)) (old String) (new String) (at i64) (x f32) (y f32)])
 
 (const NOTHING 0) (const PAN 1) (const CARD 2) (const SLIDER 3) (const HAND 4)
 
@@ -55,10 +60,11 @@
    (drag i64) (px f32) (py f32) (hand hands/Drag)
    (playing bool) (again bool) (held i64) (pressed i64) (mx f32) (my f32) (then f64)
    (searching bool) (query StringBuilder) (found (ArrayList Found)) (chosen i64)
-   (naming bool) (name StringBuilder)
+   (naming i64) (name StringBuilder)       ; the name being typed (card/NAMED and so on)
+   (deeds (ArrayList Deed)) (undone (ArrayList Deed)) (in-part (ptr Part))    ; in which one something was done since the last deed
    (offers (ArrayList Candidate)) (offered i64)
    (edited String) (compiled i64) (carried i64) (ran i64) (tests i64) (failed i64) (took f64)    ; of the last edit
-   (live f64) (unsaved bool) (hurry bool) (touched f64) (resting bool)
+   (live f64) (looked f64) (unsaved bool) (hurry bool) (touched f64) (resting bool)
    (says String)])
 
 ;;; What a search finds: a part, or a new one of a kind.
@@ -72,9 +78,9 @@
   (let [a (malloc-allocator)]
     (Window :e e :g (program/program e) :t (cast (ptr box/Texts) 0) :ready false :cards (ArrayList::new [Card] a) :focus -1
             :cam (camera/camera-new) :w 1280.0 :h 800.0 :drag NOTHING :px 0.0 :py 0.0 :hand (hands/none) :playing false :again false :held 0 :pressed 0 :mx 0.0 :my 0.0 :then 0.0
-            :searching false :query (StringBuilder::new a) :found (ArrayList::new [Found] a) :chosen 0 :naming false :name (StringBuilder::new a)
+            :searching false :query (StringBuilder::new a) :found (ArrayList::new [Found] a) :chosen 0 :deeds (ArrayList::new [Deed] a) :undone (ArrayList::new [Deed] a) :in-part (base/no-part) :naming card/NOT-NAMED :name (StringBuilder::new a)
             :offers (ArrayList::new [Candidate] a) :offered 0 :edited "" :compiled 0 :carried 0 :ran 0 :tests 0 :failed 0 :took 0.0
-            :live 0.0 :unsaved false :hurry false :touched 0.0 :resting true :says "")))
+            :live 0.0 :looked 0.0 :unsaved false :hurry false :touched 0.0 :resting true :says "")))
 
 (defn hue [(x i64)] (-> Color) (box/color x))
 (defn card-at [(w (ptr Window)) (i i64)] (-> (ptr Card)) (elem (field w cards) i))
@@ -188,7 +194,7 @@
 (defn build! [(w (ptr Window)) (i i64)] (-> void)
   (let [c (card-at w i)]
     (unless (view? c)
-      (let [focus (= i (.focus w)) (mut b) (card/card (.t w) (.g w) (.part c) (.ed c) focus (if (and focus (.naming w)) (as-str (.name w)) ""))]
+      (let [focus (= i (.focus w)) (mut b) (card/card (.t w) (.g w) (.part c) (.ed c) focus (if focus (.naming w) card/NOT-NAMED) (as-str (.name w)))]
         (box/free-boxes! (field c boxes))
         (set! (.boxes c) b)
         (let [grew (and focus (or (> (box/width (mut b)) (.w c)) (> (box/height (mut b)) (.h c))))]
@@ -207,6 +213,7 @@
     (when (!= (.tree c) (.tree (.ed c)))
       (let [new (edit/shown (.ed c)) old (.tree p)]
         (set! (.tree c) (.tree (.ed c)))
+        (set! (.in-part w) p)
         (consequences! w p new)
         (edit/absorb! (.ed c) (.tree p))
         (tree/free-tree! old)))
@@ -386,7 +393,7 @@
 ;;; A new collection and a new shape for its rows, with the cursor in the first row.
 (defn sketch! [(w (ptr Window)) (name String)] (-> void)
   (let [e (.e w) b (.b e) a (malloc-allocator) when (time/Instant::now) compiled (.compiled e) one (sketch/name-of-one b name) says (format a "(collection {} {} (stored rows) (rows ?))" one (sketch/first-region b))]
-    (match (text/tree-from "(shape)") (Ok [t] (do (engine/add-part! e one t) (do))) (Err [_] (panic "a shape without fields cannot be read")))
+    (unless (base/there? (base/find-name b one)) (match (text/tree-from "(shape)") (Ok [t] (do (engine/add-part! e one t) (do))) (Err [_] (panic "a shape without fields cannot be read"))))
     (match (text/tree-from says)
       (Err [f] (panic "a new sketch cannot be read: {}" (.says f)))
       (Ok [t]
@@ -402,17 +409,55 @@
 (defn begin-naming! [(w (ptr Window))] (-> void)
   (let [c (card-at w (.focus w))]
     (unless (or (view? c) (.library (.part c)))
-      (set! (.naming w) true) (clear! (field w name)) (push-str! (field w name) (.name (.part c))) (set! (.old c) true))))
+      (set! (.naming w) card/ALL-OF-IT) (clear! (field w name)) (push-str! (field w name) (.name (.part c))) (set! (.old c) true))))
 (defn end-naming! [(w (ptr Window))] (-> void)
-  (when (.naming w)
-    (set! (.naming w) false)
+  (when (!= (.naming w) card/NOT-NAMED)
+    (set! (.naming w) card/NOT-NAMED)
     (let [p (.part (card-at w (.focus w))) name (trim (as-str (.name w)))]
       (cond
-        (= name (.name p)) (do)
+        (or (= name (.name p)) (= (len name) 0)) (do)
         (not (text/name? name)) (set! (.says w) "that cannot be a name")
         (own? w name) (set! (.says w) "there is one of that name")
-        :else (let [t (time/Instant::now) compiled (.compiled (.e w))] (engine/rename! (.e w) p (text/copy name)) (settled! w (.name p) t compiled))))
+        :else (do! w (Deed :part p :old (text/copy (.name p)) :new (text/copy name) :at (len (.past (.ed (card-at w (.focus w))))) :x 0.0 :y 0.0))))
     (all-old! w)))
+
+(defn do! [(w (ptr Window)) (d Deed)] (-> void)
+  (if (carry-out! w d true) (do (push! (field w deeds) d) (clear! (field w undone))) (do)))
+;;; Does it, or if not `on` has it be as it was before; false if that cannot be now.
+(defn carry-out! [(w (ptr Window)) (d Deed) (on bool)] (-> bool)
+  (let [e (.e w) p (.part d) name (if on (.new d) (.old d)) back (and (not on) (= (len (.new d)) 0)) t (time/Instant::now) compiled (.compiled e)]
+    (cond
+      ; only what gets a name can find it taken
+      (and (> (len name) 0) (own? w name)) (do (set! (.says w) (format (malloc-allocator) "there is another {} now: that one needs a new name first" name)) false)
+      (and (= (len name) 0) (base/there? (base/user-of-kind (.b e) p))) (do (set! (.says w) (format (malloc-allocator) "{} is of this kind" (.name (base/user-of-kind (.b e) p)))) false)
+      :else
+        (do
+          (cond (= (len name) 0) (do (for [i (range 0 (len (.cards w)))] (when (= (.part (card-at w i)) p) (take-off! w i) (break))) (engine/set-gone! e p true))
+                back (engine/set-gone! e p false)
+                :else (engine/rename! e p name))
+          (settled! w (.name p) t compiled)
+          (set! (.in-part w) (base/no-part))
+          (when back
+            (open-part! w p)
+            (let [c (card-at w (.focus w))] (set! (.x c) (.x d)) (set! (.y c) (.y d))))
+          (all-old! w)
+          (when (= (len name) 0) (set! (.says w) (format (malloc-allocator) "{} is deleted; ⌘Z brings it back" (.name p))))
+          true))))
+;;; Undoes, or does again, what was done last: in the card one is in, or to a part as a whole. On the
+;;; canvas it goes back into the card that something was done in last.
+(defn undo! [(w (ptr Window)) (ed0 (ptr Edit)) (undo bool)] (-> void)
+  (when (and (< (.focus w) 0) (base/there? (.in-part w)))
+    (for [i (range 0 (len (.cards w)))] (when (= (.part (card-at w i)) (.in-part w)) (focus! w i) (into-sight! w (.focus w)) (break))))
+  (let [ed (if (and (= ed0 (cast (ptr Edit) 0)) (and (>= (.focus w) 0) (not (view? (card-at w (.focus w)))))) (.ed (card-at w (.focus w))) ed0)
+        from (if undo (field w deeds) (field w undone)) to (if undo (field w undone) (field w deeds)) n (len from) editing (!= ed (cast (ptr Edit) 0))]
+    (if (and (> n 0) (or (not editing) (its-turn? w ed (get from (- n 1)) undo)))
+        (let [d (get from (- n 1))]
+          (when (carry-out! w d (not undo)) (pop! from) (push! to d)))
+        (when editing (edit/key! ed (if undo edit/UNDO edit/REDO)) (changed! w (.focus w)))))
+  (do))
+(defn its-turn? [(w (ptr Window)) (ed (ptr Edit)) (d Deed) (undo bool)] (-> bool)
+  (and (= (.part d) (.part (card-at w (.focus w))))
+       (and (not (.writing ed)) (if undo (<= (len (.past ed)) (.at d)) (or (>= (len (.past ed)) (.at d)) (= (len (.future ed)) 0))))))
 
 ;;; Shows what uses a part: its tests, or the others.
 (defn show-users! [(w (ptr Window)) (p (ptr Part)) (tests bool)] (-> void)
@@ -476,7 +521,20 @@
   (cond
     (.command m) (command! w code char m)
     (.searching w) (search-key! w code typed)
-    (.naming w) (case code 36 (end-naming! w) 53 (do (set! (.naming w) false) (all-old! w)) 51 (do (back! (field w name)) (all-old! w)) (do (typed! (field w name) typed) (all-old! w)))
+    (!= (.naming w) card/NOT-NAMED)
+      (case code
+        36 (end-naming! w)
+        53 (do (set! (.naming w) card/NOT-NAMED) (all-old! w))
+        51 (do (if (= (.naming w) card/ALL-OF-IT) (clear! (field w name)) (back! (field w name))) (set! (.naming w) card/NAMED) (all-old! w))
+        ; at the end of the name that it has
+        124 (do (set! (.naming w) card/NAMED) (all-old! w))
+        (match (rune-of typed)
+          (None [] (do))
+          (Some [r] (do
+            (when (= (.naming w) card/ALL-OF-IT) (clear! (field w name)))
+            (set! (.naming w) card/NAMED)
+            (push-rune! (field w name) r)
+            (all-old! w)))))
     (< (.focus w) 0) (case code 49 (play! w (not (.playing w))) 123 (to-frame! w (- (.at (.g w)) 2)) 124 (to-frame! w (.at (.g w))) 36 (find-from! w "") (match (rune-of typed) (Some [_] (do (find-from! w "") (typed! (field w query) typed) (search! w))) (None [] (do))))
     (view? (card-at w (.focus w)))
       (if (= code 53) (leave! w)
@@ -493,14 +551,13 @@
       (= c #\r) (if (.shift m) (when editing (begin-naming! w)) (do (program/restart! (.g w)) (program/watch! (.g w)) (all-old! w)))
       (= c #\0) (set! (.cam w) (camera/zoom-at (.cam w) (/ (.w w) 2.0) (/ (.h w) 2.0) (/ 1.0 (.zoom (.cam w)))))
       (= c #\w) (when (>= f 0) (take-off! w f))
-      (and (= code 51) editing) (let [p (.part (card-at w f)) t (time/Instant::now) compiled (.compiled (.e w))]
+      (and (= code 51) editing) (let [p (.part (card-at w f)) c (card-at w f)]
                                   (cond
                                     (.library p) (set! (.says w) "that comes with the language")
-                                    (base/there? (base/user-of-kind (.b (.e w)) p)) (set! (.says w) (format (malloc-allocator) "{} is of this kind" (.name (base/user-of-kind (.b (.e w)) p))))
                                     :else
-                                      (do (take-off! w f) (engine/set-gone! (.e w) p true) (settled! w (.name p) t compiled))))
+                                      (do! w (Deed :part p :old (text/copy (.name p)) :new "" :at (len (.past ed)) :x (.x c) :y (.y c)))))
+      (or (= c #\z) (= c #\Z)) (undo! w ed (not (.shift m)))
       (not editing) (do)
-      (or (= c #\z) (= c #\Z)) (do (edit/key! ed (if (.shift m) edit/REDO edit/UNDO)) (changed! w f))
       (= c #\c) (let [s (edit/copied ed)] (clipboard/set-clipboard-text! s) (String::free! (malloc-allocator) s))
       (= c #\v) (if (edit/paste! ed (clipboard/clipboard-text)) (changed! w f) (set! (.says w) "that does not fit there"))
       :else (do))
@@ -1016,6 +1073,11 @@
           (when (base/there? (base/find-name (.b (.e w)) "play")) (frame! w 0.0) (program/watch! (.g w)) (all-old! w))
           (when new (fit! w)))
         (set! (.unsaved w) false))
+      ; a file that parts say something of is as much an edit as a key: it counts when it changes
+      (when (> (- (.time frame) (.looked w)) LOOK-EVERY)
+        (set! (.looked w) (.time frame))
+        (let [t (time/Instant::now) compiled (.compiled (.e w))]
+          (when (engine/look-at-files! (.e w)) (settled! w "a file" t compiled) (all-old! w))))
       (when (.playing w)
         (let [passed (if (= (.then w) 0.0) 0.0166666667 (- (.time frame) (.then w)))]
           (if (.again w) (unless (program/replay! (.g w)) (play! w false)) (frame! w (if (> passed 0.05) 0.05 passed)))

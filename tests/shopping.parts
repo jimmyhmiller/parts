@@ -1,0 +1,8 @@
+; A program that is no game: it adds up what a file says. `play` does it each frame, which the export can be compared with.
+(part list (one text forever (file "shopping.txt")))
+(part all (one whole forever 0))
+(part last (one text forever ""))
+(part amount-of (function (params (param line text)) whole (do (let gap (place-of line " " 0)) (whole-in (cut line (+ gap 1) (length line))))))
+(part total (function (params (param what text)) whole (pipe (from line (lines list)) (where (has-at line 0 what)) (sum (amount-of line)))))
+(part totals (test (do (expect (total "apples") 8) (expect (total "plums") 0) (expect (pipe (from line (lines list)) (count)) 3))))
+(part play (function (params) nothing (do (set all (+ all (total "apples"))) (pipe (from line (lines list)) (from w (pieces line " ")) (each (if (= w "pears") (set last line)))))))

@@ -25,10 +25,14 @@ check changing 'kinds can change' ./check-changing-kinds.sh "${1:-1}"
 check unfinished ', 0 stopped it' ./check-unfinished.py
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
-check by-hand '^42 of 42 ok' ./check-by-hand.sh
+check by-hand '^49 of 49 ok' ./check-by-hand.sh
 check runs '^12 tests, 0 failed' build/parts tests/runs.parts test all
 check runs-fast '^12 tests, 0 failed' build/parts tests/runs.parts test fast
 check names '^ok' ./check-names.py
+check words '^17 tests, 0 failed' build/parts tests/words.parts test all
+check words-fast '^17 tests, 0 failed' build/parts tests/words.parts test fast
+check files 'while-open: ok' ./check-files.sh
+check texts '^ok 1500' ./check-words.py ${1:-1} 300
 check guide ' 0 wrong' ./check-guide.py
 check undo 'undoing is right' ./check-undo.sh "${1:-1}" "$((${1:-1} + 5))" 300
 check killed ' 0 wrong' ./check-killed.py "${1:-1}" 16

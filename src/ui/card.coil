@@ -35,7 +35,9 @@
 (const TITLE 1) (const CLOSE 2) (const USERS 3) (const USES 4) (const TESTS 5) (const STORE 6) (const KEEP-ALL 7) (const KEEP-LAST 8)
 
 ;;; What is needed to draw a card. `size` is that of formulas, less in fractions.
-(defstruct Pen [(b (ptr Boxes)) (p (ptr Part)) (g (ptr Program)) (ed (ptr Edit)) (t (ptr Tree)) (focus bool) (size f32) (title String)])
+;;; Whether the part's name is being typed, `title` so far, and if so whether the next letter begins it anew.
+(const NOT-NAMED 0) (const NAMED 1) (const ALL-OF-IT 2)
+(defstruct Pen [(b (ptr Boxes)) (p (ptr Part)) (g (ptr Program)) (ed (ptr Edit)) (t (ptr Tree)) (focus bool) (size f32) (naming i64) (title String)])
 
 (defn e-of [(c (ptr Pen))] (-> (ptr Engine)) (.e (.g c)))
 (defn words! [(c (ptr Pen)) (s String) (face i64) (size f32) (hex i64)] (-> i64) (box/write! (.b c) s face size (box/color hex)))
@@ -349,8 +351,8 @@
 ;;; ---- a card ------------------------------------------------------------------------------------------------
 
 ;;; Its boxes, laid out. `t` is the tree as it is being edited.
-(defn card [(texts (ptr box/Texts)) (g (ptr Program)) (p (ptr Part)) (ed (ptr Edit)) (focus bool) (title String)] (-> Boxes)
-  (let [(mut bs) (box/boxes texts) b (cast (ptr Boxes) (mut bs)) (mut c) (Pen :b b :p p :g g :ed ed :t (.tree ed) :focus focus :size 16.0 :title title) cp (cast (ptr Pen) (mut c))
+(defn card [(texts (ptr box/Texts)) (g (ptr Program)) (p (ptr Part)) (ed (ptr Edit)) (focus bool) (naming i64) (title String)] (-> Boxes)
+  (let [(mut bs) (box/boxes texts) b (cast (ptr Boxes) (mut bs)) (mut c) (Pen :b b :p p :g g :ed ed :t (.tree ed) :focus (and focus (= naming NOT-NAMED)) :size 16.0 :naming naming :title title) cp (cast (ptr Pen) (mut c))
         top (box/open! b box/COLUMN 0.0) q (box/box b top) kind (base/root-kind p)]
     (set! (.fill q) (box/color PAPER)) (set! (.border q) (box/color (if focus AT-EDGE EDGE))) (set! (.border-width q) 1.0) (set! (.radius q) 7.0) (set! (.shadow q) 7.0)
     (set! (.stretch q) true) (set! (.min-w q) 220.0)
@@ -369,7 +371,13 @@
   (let [b (.b c) p (.p c) r (box/open! b box/ROW 9.0) q (box/box b r)]
     (box/pad! b r 13.0 8.0)
     (set! (.act q) TITLE) (set! (.apart q) true)
-    (words! c (if (> (len (.title c)) 0) (.title c) (.name p)) box/BOLD 14.0 INK)
+    (if (= (.naming c) NOT-NAMED) (do (words! c (.name p) box/BOLD 14.0 INK) (do))
+        (let [r (box/open! b box/ROW 0.0) q (box/box b r)]
+          (box/pad! b r 2.0 0.0) (set! (.radius q) 2.0)
+          (when (= (.naming c) ALL-OF-IT) (set! (.fill q) (box/color AT-FILL)))
+          (words! c (.title c) box/BOLD 14.0 INK)
+          (caret! c)
+          (box/close! b)))
     (words! c (what-it-is c) box/SANS 12.5 DIM)
     (box/open! b box/ROW 9.0)
     (box/space! b 14.0 0.0)

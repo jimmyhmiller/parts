@@ -11,7 +11,7 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :use [format])
-(import "coil.hashmap" :use [HashMap])
+(import "coil.hashmap" :use [HashMap for-entries])
 (import "coil.primitive" :as p)
 (import "coil.cc" :as cc)
 (import "stogir" :as st)
@@ -109,7 +109,9 @@
           x)))))
 
 (defn saying [(e (ptr Engine)) (part u64) (side i64) (settled (ptr bool))] (-> u64)
-  (if (= side ty/NAME) (match (get (.names e) part) (Some [n] (cast u64 n)) (None [] 0))
+  (cond (= side ty/NAME) (match (get (.names e) part) (Some [n] (cast u64 n)) (None [] 0))
+    (= side ty/FILE) (match (get (.files (.b e)) part) (Some [f] (.digest f)) (None [] (: 0 u64)))
+    :else
     (let [p (base/find-id (.b e) part)]
       (if (or (not (base/there? p)) (.gone p)) 0
         (let [t (.tree p) root (base/root p) kind (base/root-kind p) h (tree/mix 11 (cast u64 kind))]
@@ -213,6 +215,13 @@
   (match (get (.users e) part)
     (None [] (do))
     (Some [l] (visit! e l part side))))
+
+;;; Looks whether files that parts say something of have been changed. Whoever read what one said is
+;;; made again (`settle!` does it), as after an edit.
+(defn look-at-files! [(e (ptr Engine))] (-> bool)
+  (let [(mut any) false]
+    (for-entries [id f (.files (.b e))] (when (base/look-again! (.b e) f) (set! any true) (forget-side! e id ty/FILE)))
+    any))
 
 ;;; Goes through who read a part. Whoever read something it does not say any more is made
 ;;; again; whoever has no use for it any more is let go of.

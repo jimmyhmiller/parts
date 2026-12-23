@@ -5,8 +5,9 @@
 ;;;   a  anything that can be added up: a number of any sort, or a shape made only of numbers
 ;;;   m  as `a`, or a plain number beside a shape (which is then used for each field)
 ;;;   s  a number of any sort    c  anything that can be compared    x  anything at all
-;;;   b  yes or no    n  a number    w  a whole number    v  a shape made only of numbers
-;;; What it gives: `=` what it took, or one of b n w, or f: a number, precise only where that is wanted.
+;;;   b  yes or no    n  a number    w  a whole number    v  a shape made only of numbers, or text
+;;;   t  text
+;;; What it gives: `=` what it took, or one of b n w t, or p: pieces of text, for `from` to go through, or f: a number, precise only where that is wanted.
 (module parts.ops)
 (import "stogir" :as st)
 (import "coil.primitive" :as primitive)
@@ -67,7 +68,14 @@
   (BIT-OR  "bit-or" "bit-or" "ww" #\w 0  (Two st/OP-OR -1))
   (BIT-XOR "bit-xor" "bit-xor" "ww" #\w 0 (Two st/OP-XOR -1))
   (LEFT    "shift-left" "shift-left" "ww" #\w 0 (Two st/OP-SHL -1))
-  (RIGHT   "shift-right" "shift-right" "ww" #\w 0 (Two st/OP-LSHR -1)))
+  (RIGHT   "shift-right" "shift-right" "ww" #\w 0 (Two st/OP-LSHR -1))
+  ; Of text. Places in it are counted in bytes from 0. A text is never changed and never goes away, so
+  ; a piece of one is only where it begins and how long it is.
+  (BYTE-AT "byte-at" "byte-at" "tw" #\w  0  (Special))   ; the byte at a place
+  (CUT     "cut"    "cut" "tww" #\t  0  (Special))       ; from a place up to another
+  (LINES   "lines"  "lines" "t" #\p  0  (Special))
+  (PIECES  "pieces" "pieces" "tt" #\p 0 (Special))       ; what is between each two of the second
+  (FILE    "file"   "file" "t" #\t   0  (Special)))      ; what a file says; its name is written here
 
 (defn op [(i i64)] (-> Op) (get OPS i))
 (defn op-count [] (-> i64) (len OPS))

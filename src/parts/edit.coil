@@ -37,14 +37,15 @@
    (dirty bool)
    (lines (ArrayList i64))                  ; what goes on in the line it began in, by a word such as `then`: Enter ends it
    (waits bool)                         ; a space came after a word that `=` may follow, which would make it a field
-   (said i64)])                             ; the uid of what a space was typed after just now, or -1
+   (said i64)                               ; the uid of what a space was typed after just now, or -1
+   (words bool)])                           ; words are now those of the language, whatever else has such a name
 
 (defn edit [(b (ptr Base)) (t (ptr Tree))] (-> (ptr Edit))
   (let [a (malloc-allocator)
         e (alloc/box! a Edit
             (Edit :b b :tree t :at (Spot :uid (.uid (tree/node t (.root t))) :atom false) :writing false :word (StringBuilder::new a) :open (ArrayList::new [i64] a) :lines (ArrayList::new [i64] a)
                   :past (ArrayList::new [Moment] a) :future (ArrayList::new [Moment] a) :most 0
-                  :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :said -1 :waits false :dirty false))]
+                  :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :words false :said -1 :waits false :dirty false))]
     (first-place! e)
     e))
 
@@ -266,10 +267,18 @@
 
 ;;; ---- words --------------------------------------------------------------------------------------
 
+;;; Whether a word, where a value goes, names something of one's own that is one. Such names go before
+;;; the words of the language: whoever has a cell called `list` means that.
+(defn own-value? [(e (ptr Edit)) (w String) (slot String)] (-> bool)
+  (let [p (base/find-name (.b e) w)]
+    (and (and (not (.words e)) (or (= slot "e") (= slot "s")))
+         (and (base/there? p) (and (not (.library p)) (or (= (base/root-kind p) k/CELL) (= (base/root-kind p) k/COLLECTION)))))))
+
 ;;; The kind that a word makes in this place, or -1.
 (defn kind-typed [(e (ptr Edit)) (w String) (slot String) (in i64)] (-> i64)
   (let [template (templated? e (.cur e))]
   (block :found
+    (when (and (not template) (and (!= in k/PIPE) (own-value? e w slot))) (return-from :found -1))
     (for [i (range 0 (k/kind-count))]
       (let [l (looks/look-of i)]
         (when (and (= (.typed l) w) (> (len w) 0))
@@ -301,7 +310,7 @@
 ;;; Puts what a word says in place of node `i`, and the cursor after it, or at the first thing
 ;;; to fill in in it. `applied`: a `(` follows.
 (defn fill! [(e (ptr Edit)) (i i64) (w String) (applied bool)] (-> void)
-  (let [slot (slot-of e i) in (if (= (up e i) tree/NONE) -1 (kind e (up e i))) made (kind-typed e w slot in) scoped (and (!= in k/PIPE) (in-scope? e i w))
+  (let [slot (slot-of e i) in (if (= (up e i) tree/NONE) -1 (kind e (up e i))) made (kind-typed e w slot in) scoped (and (not (.words e)) (and (!= in k/PIPE) (in-scope? e i w)))
         a (malloc-allocator) row (row-of e i)]
     (cond
       ; the name of what the row is, written out: it is begun anew
@@ -439,6 +448,8 @@
       scoped (named! e k/REF w)
       (= w "yes") (new! e (tree/blank k/YES))
       (= w "no") (new! e (tree/blank k/NO))
+      ; one's own things go before operators of that name, which are used with a `(`
+      (and (>= op 0) (and (not applied) (own-value? e w "e"))) (named! e k/REF w)
       (and (>= op 0) (not (ops/infix? op)))
         (let [(mut n) (tree/blank k/OP)]
           (set! (.whole n) op)
@@ -480,8 +491,9 @@
 (defn unquoted [(w String)] (-> String)
   (let [(mut b) (StringBuilder::new (malloc-allocator)) (mut i) 1 end (if (closed? w) (- (len w) 1) (len w)) s w]
     (while (< i end)
-      (when (and (= (get s i) #\\) (< (+ i 1) end)) (set! i (+ i 1)))
-      (push! (mut b) (get s i)) (set! i (+ i 1)))
+      (if (and (= (get s i) #\\) (< (+ i 1) end))
+          (do (push! (mut b) (text/escaped (get s (+ i 1)))) (set! i (+ i 2)))
+          (do (push! (mut b) (get s i)) (set! i (+ i 1)))))
     (finish! (mut b))))
 ;;; Whether a text that is typed has its closing quote.
 (defn closed? [(w String)] (-> bool)
@@ -661,8 +673,19 @@
           (and (= (.said e) (.uid (node e i))) (let [line (line-of e i)] (and (!= line tree/NONE) (next-gap! e line))))
             (let [at (.cur e)] (set! (.said e) -1) (if (.atom e) (name-it! e at w) (fill! e at w applied)))
           ; `foo bar`: nothing goes on so, but none of what was typed is lost
-          (and (= (.said e) (.uid (node e i))) (wrong-fits? e i)) (as-wrong! e i w)
+          (and (= (.said e) (.uid (node e i))) (wrong-fits? e i)) (unless (word-after-all! e i w applied) (as-wrong! e i w))
           :else (do (let [h (hole! e)] (become! e i h) (land! e h) (fill! e h w applied))))))
+;;; `from g in gems` where an input is called `from`: a second word can follow no name, so the first was not
+;;; meant as one, if the language has a word like it here.
+(defn word-after-all! [(e (ptr Edit)) (i i64) (w String) (applied bool)] (-> bool)
+  (let [n (node e i) name (text/copy (.name n)) in (if (= (up e i) tree/NONE) -1 (kind e (up e i)))]
+    (set! (.words e) true)
+    (let [yes (and (= (.kind n) k/REF) (>= (kind-typed e name (slot-of e i) in) 0))]
+      (when yes
+        (let [h (hole! e)] (become! e i h) (land! e h) (fill! e h name false)))
+      (set! (.words e) false)
+      (when yes (let [at (.cur e)] (set! (.said e) -1) (if (.atom e) (name-it! e at w) (fill! e at w applied))))
+      yes)))
 ;;; Whether what is no form at all can be in place of node `i`.
 (defn wrong-fits? [(e (ptr Edit)) (i i64)] (-> bool)
   (let [slot (slot-of e i) in (kind e (up e i))]

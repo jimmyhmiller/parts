@@ -86,12 +86,12 @@
           (or (not (ty/known? known)) (or (= (.tag known) ty/NOTHING) (or (< (.tag known) 1) (>= (.tag known) (len base/BUILT-IN))))) ""
           :else (get base/BUILT-IN (.tag known)))))
 
-;;; `guards` are each a `Guard`; a name that is taken gets `-row`.
+;;; `guards` are each a `Guard`: one that is there already, if it is a shape. A name that something else has gets `-row`.
 (defn name-of-one [(b (ptr Base)) (many String)] (-> String)
   (let [a (malloc-allocator) n (len many) (mut out) (StringBuilder::new a) one (if (and (> n 2) (and (= (get many (- n 1)) #\s) (!= (get many (- n 2)) #\s))) (sub many 0 (- n 1)) many) c (get one 0)]
     (push! (mut out) (if (and (>= c #\a) (<= c #\z)) (- c (: 32 u8)) c))
     (push-str! (mut out) (sub one 1 (len one)))
-    (while (base/there? (base/find-name b (as-str out))) (push-str! (mut out) "-row"))
+    (while (let [p (base/find-name b (as-str out))] (and (base/there? p) (or (.library p) (!= (base/root-kind p) k/SHAPE)))) (push-str! (mut out) "-row"))
     (finish! (mut out))))
 
 ;;; The region that a sketch begins in: the first of the codebase's own, or else for ever.

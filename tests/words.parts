@@ -1,0 +1,40 @@
+; Text: how long it is, what is in it, going through it, and what a file says.
+(part plain (test (do (expect (length "") 0) (expect (length "abc") 3) (expect (byte-at "abc" 1) 98) (expect (cut "abcde" 1 3) "bc") (expect (cut "abc" 3 3) ""))))
+(part same-if-they-say-the-same (test (do
+  (expect (= (cut "xabx" 1 3) "ab") yes) (expect (= (cut "xabx" 1 3) "ac") no) (expect (= (cut "xabx" 1 3) "abx") no) (expect (= "" (cut "q" 1 1)) yes) (expect (!= "a" "b") yes))))
+(part both (shape (field a text "") (field n whole 0) (field b text "")))
+(part in-a-shape (test (do
+  (expect (both :a (cut "zz1" 0 2) :n 4 :b "k") (both :a "zz" :n 4 :b (cut "jk" 1 2)))
+  (expect (= (both :a "zz" :n 4 :b "k") (both :a "zz" :n 4 :b "j")) no))))
+(part Said (choice (variant nothing) (variant one (field t text "")) (variant two (field n whole 0) (field t text "") (field u text ""))))
+(part in-a-choice (test (do
+  (expect (Said.one :t (cut "abc" 0 1)) (Said.one :t "a"))
+  (expect (= (Said.two :n 1 :t "a" :u "b") (Said.two :n 1 :t "a" :u (cut "cb" 1 2))) yes)
+  (expect (= (Said.two :n 1 :t "a" :u "b") (Said.two :n 1 :t "a" :u "c")) no)
+  (expect (= (Said.nothing) (Said.one :t "")) no))))
+(part heard (one text forever ""))
+(part lines-of (function (params (param t text)) text (do (set heard "") (var n 0) (var last "") (pipe (from l (lines t)) (each (set last l) (set n (+ n 1)))) last)))
+(part how-many-lines (function (params (param t text)) whole (pipe (from l (lines t)) (count))))
+(part of-lines (test (do
+  (expect (how-many-lines "") 0) (expect (how-many-lines "a") 1) (expect (how-many-lines "a\n") 1) (expect (how-many-lines "a\nb") 2) (expect (how-many-lines "\n\n") 2)
+  (expect (lines-of "a\nbc") "bc") (expect (lines-of "a\nbc\n") "bc") (expect (lines-of "a\r\nbc\r\n") "bc") (expect (lines-of "a\n\r\n") "") (expect (lines-of "a\nb\r") "b\r"))))
+(part how-many (function (params (param t text) (param by text)) whole (pipe (from l (pieces t by)) (count))))
+(part of-pieces (test (do
+  (expect (how-many "" ",") 1) (expect (how-many "a,b" ",") 2) (expect (how-many "a,b," ",") 3) (expect (how-many "a, b,c" ", ") 2) (expect (how-many "abc" "") 1)
+  (expect (pipe (from l (pieces "ab,c,def" ",")) (sum (length l))) 6) (expect (pipe (from l (pieces "a--b" "--")) (where (= l "b")) (count)) 1))))
+(part inside (test (expect (pipe (from l (lines "1,2\n3,4\n5\n")) (from w (pieces l ",")) (sum (whole-in w))) 15)))
+(part names (collection both forever (stored rows)))
+(part kept (test (do
+  (pipe (from l (lines "ann 3\nbob 4\nann 5")) (each (let at (place-of l " " 0)) (add names (both :a (cut l 0 at) :n (whole-in (cut l (+ at 1) (length l)))))))
+  (expect (pipe (from r names) (where (= (. r a) "ann")) (sum (. r n))) 8))))
+(part word-kind (function (params (param t text)) whole (table (when t) (case (cells "yes") 1) (case (cells "no") 2) (case (cells (any)) 0))))
+(part in-tables (test (do (expect (word-kind (cut "say no" 4 6)) 2) (expect (word-kind "maybe") 0))))
+(part whole-numbers (test (do (expect (whole-in "120") 120) (expect (whole-in "-7") -7) (expect (whole-in "+7") 7) (expect (is-whole "") no) (expect (is-whole "-") no) (expect (is-whole "1x") no) (expect (whole-in "999999999999999999") 999999999999999999) (expect (is-whole "1000000000000000000") no))))
+(part numbers (test (do (expect (number-in "1.5") 1.5) (expect (number-in "-0.25") -0.25) (expect (number-in ".5") 0.5) (expect (number-in "3") 3.0) (expect (number-in "3.") 3.0) (expect (is-number ".") no) (expect (is-number "1.2.3") no) (expect (is-number "") no) (expect (number-in "123456.789") 123456.789))))
+(part trims (test (do (expect (trimmed "  a b \t\n") "a b") (expect (trimmed " ") "") (expect (trimmed "x") "x"))))
+(part finds (test (do (expect (place-of "banana" "nan" 0) 2) (expect (place-of "banana" "a" 2) 3) (expect (place-of "banana" "x" 0) -1) (expect (place-of "ab" "" 1) 1) (expect (has-at "banana" 4 "na") yes) (expect (has-at "banana" 5 "na") no))))
+(part other-letters (test (do (expect (length "é") 2) (expect (cut "né!" 1 3) "é") (expect (pipe (from w (pieces "é→è" "→")) (count)) 2))))
+(part from-a-file (test (do (expect (pipe (from l (lines (file "words.txt"))) (count)) 3) (expect (pipe (from l (lines (file "words.txt"))) (where (is-whole l)) (sum (whole-in l))) 42))))
+(part share (function (params (param a whole) (param b precise)) precise (+ (/ (number-of a) 4) (* b (number-of a)))))
+(part either-sort (test (do (expect (share 3 2.0) 6.75) (expect (+ 1 (number-of 2)) 3.0))))
+(part breaks (test (do (expect (length "a\tb\r\n") 5) (expect (byte-at "\t" 0) 9) (expect (length "\\n") 2))))

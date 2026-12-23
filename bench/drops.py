@@ -24,6 +24,7 @@ for rows, times in ((1000, 100), (10000, 10), (100000, 1)):
             s = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
             best[name] = min(best.get(name, 1e9), float(re.search(r'quickest ([\d.]+)', s)[1]) / times)
             said[name] = [m for w in ('score', 'basket', 'across', 'along') for m in re.findall(rf'^{w} = (\S+)$', s, re.M)]
-    if len({tuple(x) for x in said.values()}) != 1: print('  not the same comes of it:', said)
+    # Coil writes some numbers with a last digit one lower (coil-bugs, format-precision-rounds-twice)
+    if any(abs(float(a) - float(b)) > 0.00101 for x in said.values() for a, b in zip(x, said['Parts'], strict=True)): print('  not the same comes of it:', said)
     c = best['clang -O2']
     print(f'{rows:6} rows: ' + ', '.join(f'{n} {b:.2f} us' + ('' if n == 'clang -O2' else f' ({b / c:.2f}×)') for n, b in best.items()))

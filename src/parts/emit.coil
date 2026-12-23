@@ -423,7 +423,7 @@
     (case (.kind n)
       k/NUM (push! out (constant e (if (= (.tag t) ty/PRECISE) ty/F64 ty/F32) (.num n)))
       k/INT (push! out (case (.tag t) ty/NUMBER (constant e ty/F32 (cast f64 (.whole n))) ty/PRECISE (constant e ty/F64 (cast f64 (.whole n))) (number e (.whole n))))
-      k/TEXT (do (push! out (number e (world/text-at! (.w e) (.name n)))) (push! out (number e (len (.name n)))))
+      k/TEXT (text! e s i (.name n) out)
       k/YES (push! out (number e 1))
       k/NO (push! out (number e 0))
       k/REF (read! e s i out)
@@ -708,13 +708,75 @@
             (= (st/constant-of (.f e) b) 1) a
             :else (whole2 e st/OP-XOR a (number e 1)))))
 
+;;; ---- text: where it begins, and how long it is -----------------------------------------------
+
+(defn text! [(e (ptr E)) (s (ptr Scope)) (i i64) (says String) (out (ptr (ArrayList u32)))] (-> void)
+  (let [at (if (.dead e) 1 (world/text-at! (.w e) says))]
+    (if (= at 0) (stop! e s i world/NO-ROOM)
+        (do (push! out (number e at)) (push! out (number e (len says)))))))
+
+;;; Which leaf says how long the text is that begins at leaf `i`: as many of the one come before as of the other.
+(defn length-place [(l (ptr (ArrayList i64))) (i i64)] (-> i64)
+  (let [(mut nth) 0]
+    (for [j (range 0 i)] (when (= (get l j) ty/TEXT-AT) (set! nth (+ nth 1))))
+    (block :found
+      (for [j (range 0 (len l))] (when (= (get l j) ty/TEXT-LONG) (if (= nth 0) (return-from :found j) (set! nth (- nth 1)))))
+      (panic "a text has no length"))))
+
+; C's functions of memory: no text ever changes, so they too give the same for the same
+(extern memcmp :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i64] (-> i32))
+(extern memchr :cc (cc/NativeCc::C) [(ptr i8) i32 i64] (-> (ptr i8)))
+(extern memmem :cc (cc/NativeCc::C) [(ptr i8) i64 (ptr i8) i64] (-> (ptr i8)))
+
+;;; Whether two texts say the same.
+(defn same-text [(e (ptr E)) (a u32) (long-a u32) (b u32) (long-b u32)] (-> u32)
+  (let [even (compare e ty/I64 st/P-EQ 0 long-a long-b)
+        ; if they are not equally long there is nothing to look at
+        off (gives-same! e (outside e "memcmp" (cast i64 (p/cast (ptr i8) (fnptr-of memcmp)))) [a b (select e ty/I64 even long-a (number e 0))] st/T-I64)]
+    ; it gives an i32: nothing is said of the upper half
+    (whole2 e st/OP-AND even (is e (whole2 e st/OP-AND off (number e 0xffffffff)) 0))))
+
+;;; Goes on only if this holds.
+(defn has-place! [(e (ptr E)) (s (ptr Scope)) (i i64) (ok u32)] (-> void)
+  (unless (.dead e)
+    (let [(mut bad) (join e) (mut on) (join e)]
+      (choose! e ok (mut on) (mut bad))
+      (land! e (mut bad))
+      (stop! e s i world/NOT-IN-TEXT)
+      (land! e (mut on)))))
+(defn byte-of [(e (ptr E)) (at u32)] (-> u32) (get-at e ty/BOOL at 0))
+
+(defn text-operator! [(e (ptr E)) (s (ptr Scope)) (i i64) (which i64) (out (ptr (ArrayList u32)))] (-> void)
+  (if (= which ops/FILE)
+      (let [f (base/file-named (.b e) (.name (tree/node (.t s) (kid s i 0))))] (ty/note! (.reads e) (base/file-id (.name f)) ty/FILE) (text! e s i (.says f) out))
+      (let [(mut v) (values)]
+        (value! e s (kid s i 0) (mut v))
+        (let [at (leaf-of v 0) long (leaf-of v 1) from (single! e s (kid s i 1))]
+          (cond
+            (= which ops/BYTE-AT)
+              (do
+                ; one below 0 is far above every length
+                (has-place! e s i (compare e ty/I64 st/P-ULT 0 from long))
+                (push! out (byte-of e (whole2 e st/OP-ADD at from))))
+            (= which ops/CUT)
+              (let [to (single! e s (kid s i 2)) begin (whole2 e st/OP-ADD at from) long2 (whole2 e st/OP-SUB to from)]
+                (has-place! e s i (whole2 e st/OP-AND (compare e ty/I64 st/P-ULE 0 to long) (compare e ty/I64 st/P-ULE 0 from to)))
+                ; nor in the middle of a character; behind each text there is a 0, and behind a piece what comes next
+                (has-place! e s i (whole2 e st/OP-AND (between-characters e begin) (between-characters e (whole2 e st/OP-ADD at to))))
+                (push! out begin) (push! out long2))
+            :else (panic "`{}` is no operator of texts that gives a value" (.name (ops/op which)))))
+        (free! (mut v)))))
+(defn between-characters [(e (ptr E)) (at u32)] (-> u32) (compare e ty/I64 st/P-NE 0 (whole2 e st/OP-AND (byte-of e at) (number e 0xC0)) (number e 0x80)))
+
 ;;; Whether all leaves of two values are the same; if `about`, as good as the same, which is
 ;;; what a test asks of numbers with a point.
 (defn same [(e (ptr E)) (l (ptr (ArrayList i64))) (a (ptr (ArrayList u32))) (b (ptr (ArrayList u32))) (about bool)] (-> u32)
   (let [(mut all) (no-value)]
     (for [i (range 0 (if (.dead e) 0 (len l)))]
       (let [leaf (get l i)
-            c (if (and about (float? leaf)) (about-same e leaf (leaf-of a i) (leaf-of b i)) (alike e leaf (leaf-of a i) (leaf-of b i)))]
+            c (cond (and about (float? leaf)) (about-same e leaf (leaf-of a i) (leaf-of b i))
+                    (= leaf ty/TEXT-AT) (let [n (length-place l i)] (same-text e (leaf-of a i) (leaf-of a n) (leaf-of b i) (leaf-of b n)))
+                    :else (alike e leaf (leaf-of a i) (leaf-of b i)))]
         (set! all (if (= i 0) c (whole2 e st/OP-AND all c)))))
     (if (or (.dead e) (= (len l) 0)) (number e 1) all)))
 
@@ -745,8 +807,9 @@
 
 (defn operator! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
   (let [which (.whole (tree/node (.t s) i))]
-    (if (or (= which ops/AND) (= which ops/OR)) (push! out (short! e s i (= which ops/AND)))
-        (let [(mut a) (values) (mut la) (leaves e (type-of s (kid s i 0)))]
+    (cond (or (= which ops/AND) (= which ops/OR)) (push! out (short! e s i (= which ops/AND)))
+          (or (= which ops/BYTE-AT) (or (= which ops/CUT) (= which ops/FILE))) (text-operator! e s i which out)
+        :else (let [(mut a) (values) (mut la) (leaves e (type-of s (kid s i 0)))]
           (value! e s (kid s i 0) (mut a))
           (if (= (kids s i) 1) (unless (.dead e) (unary! e s i which (mut la) (mut a) out))
               (for [j (range 1 (kids s i))]
@@ -792,7 +855,7 @@
                             (= leaf ty/I64) (one e st/OP-SITOFP (cir-type to) x 0)
                             (= leaf ty/F32) (one e st/OP-FPEXT st/T-F64 x 0)
                             :else (one e st/OP-FPTRUNC st/T-F32 x 0))))
-           ops/LENGTH (push! out (one e st/OP-FSQRT st/T-F32 (dot e a a) 0))
+           ops/LENGTH (push! out (if (= leaf ty/TEXT-AT) (leaf-of a 1) (one e st/OP-FSQRT st/T-F32 (dot e a a) 0)))
            (panic "`{}` has no translation" (.name (ops/op which))))))))
 
 (defn dot [(e (ptr E)) (a (ptr (ArrayList u32))) (b (ptr (ArrayList u32)))] (-> u32)
@@ -802,8 +865,10 @@
     sum))
 
 ;;; C's functions of numbers give the same for the same, and nobody here asks for errno.
-(defn libm [(e (ptr E)) (f i64) (leaf i64) (args (slice u32))] (-> u32)
-  (let [r (call-out! e (number-function e f leaf) args (cir-type leaf))]
+(defn libm [(e (ptr E)) (f i64) (leaf i64) (args (slice u32))] (-> u32) (gives-same! e (number-function e f leaf) args (cir-type leaf)))
+;;; Calls what gives the same for the same, and changes nothing.
+(defn gives-same! [(e (ptr E)) (callee Callee) (args (slice u32)) (type i64)] (-> u32)
+  (let [r (call-out! e callee args type)]
     (unless (.dead e) (st/access! (.f e) r (: 1 u32) (cast u32 NOWHERE) (: 0 u32) (: 0 u32) (: 2 u32)))
     r))
 ; what such a call writes, among the leaves of the state (world/leaf-number): none of them
@@ -1225,7 +1290,10 @@
     (let [x (kid s i j) uid (.uid (tree/node (.t s) x))]
       (if (or (get (.bad (.c s)) x) (= (kind s x) k/HOLE)) (stop! e s (culprit s x) world/UNFINISHED)
         (case (kind s x)
-          k/FROM (if (or (unusable? s x) (= (.part (tree/node (.t s) (kid s x 0))) 0)) (stop! e s (culprit s x) world/UNFINISHED) (rows! e s i j x g next done))
+          k/FROM (cond
+                   (and (= (kind s (kid s x 0)) k/OP) (= (.tag (type-of s (kid s x 0))) ty/PIECES)) (pieces! e s i j x g next done)
+                   (or (unusable? s x) (= (.part (tree/node (.t s) (kid s x 0))) 0)) (stop! e s (culprit s x) world/UNFINISHED)
+                   :else (rows! e s i j x g next done))
           k/RANGE
             (let [a (single! e s (kid s x 0)) b (single! e s (kid s x 1)) at (variable! e ty/I64)
                   (mut head) (join e) (mut body) (join e) (mut on) (join e)]
@@ -1294,6 +1362,44 @@
 ;;; Notes that a row came as far as node `x`.
 (defn saw! [(e (ptr E)) (s (ptr Scope)) (x i64)] (-> void)
   (let [(mut v) (values)] (see! e s x (ty/simple ty/NOTHING) 0 (mut v)) (free! (mut v))))
+
+;;; Goes through the lines of a text, or what is between each two of another. A line ends with its line
+;;; break, so behind the last break there is only one more if something is there; and what is between
+;;; is always one more than there are of those.
+(defn pieces! [(e (ptr E)) (s (ptr Scope)) (i i64) (j i64) (x i64) (g (ptr Gathered)) (next (ptr Join)) (done (ptr Join))] (-> void)
+  (let [of (kid s x 0) lines (= (.whole (tree/node (.t s) of)) ops/LINES) (mut text) (values) (mut by) (values)]
+    (value! e s (kid s of 0) (mut text))
+    (unless lines (value! e s (kid s of 1) (mut by)))
+    (let [end (whole2 e st/OP-ADD (leaf-of text 0) (leaf-of text 1)) at (variable! e ty/I64) more (variable! e ty/I64) uid (.uid (tree/node (.t s) x))
+          (mut head) (join e) (mut body) (join e) (mut on) (join e)]
+      (define! e at (leaf-of text 0))
+      (define! e more (if lines (compare e ty/I64 st/P-NE 0 (leaf-of text 1) (number e 0)) (number e 1)))
+      (go-round! e (mut head))
+      (land! e (mut head))
+      (choose! e (used e more) (mut body) next)
+      (land! e (mut body))
+      (let [from (used e at) left (whole2 e st/OP-SUB end from) (mut v) (values)
+            found (if lines (gives-same! e (outside e "memchr" (cast i64 (p/cast (ptr i8) (fnptr-of memchr)))) [from (number e 10) left] st/T-I64)
+                      ; what is between nothing and nothing is all of it
+                      (select e ty/I64 (is e (leaf-of by 1) 0) (number e 0)
+                        (gives-same! e (outside e "memmem" (cast i64 (p/cast (ptr i8) (fnptr-of memmem)))) [from left (leaf-of by 0) (leaf-of by 1)] st/T-I64)))
+            none (is e found 0) to (select e ty/I64 none end found)
+            ; a break can be two characters, of which the first is no part of the line either
+            returned (if lines (whole2 e st/OP-AND (whole2 e st/OP-XOR none (number e 1))
+                                 (whole2 e st/OP-AND (compare e ty/I64 st/P-SLT 0 from to) (is e (byte-of e (whole2 e st/OP-SUB to (number e 1))) 13)))
+                         (number e 0))
+            behind (whole2 e st/OP-ADD to (if lines (number e 1) (leaf-of by 1)))]
+        (push! (mut v) from) (push! (mut v) (whole2 e st/OP-SUB (whole2 e st/OP-SUB to from) returned))
+        (bind-values! e s uid (ty/simple ty/WORDS) (mut v))
+        (see! e s x (ty/simple ty/WORDS) 0 (mut v))
+        (stage! e s i (+ j 1) g (mut on) done)
+        (land! e (mut on))
+        (define! e more (if lines (compare e ty/I64 st/P-SLT 0 behind end) (whole2 e st/OP-XOR none (number e 1))))
+        (define! e at behind)
+        (go! e (mut head))
+        (set! (.looping e) (- (.looping e) 1))
+        (free! (mut v))))
+    (free! (mut text)) (free! (mut by))))
 
 ;;; Which row is the `nth` from the oldest, in a collection that keeps the last `most`.
 (defn nth-kept [(e (ptr E)) (oldest u32) (nth u32) (most i64)] (-> u32)

@@ -64,13 +64,15 @@
     (set! (.at r) (+ (.at r) 1))
     (let [w (word! r)] (set! (.at r) was) w)))
 
+;;; What a letter behind a backslash is in a text.
+(defn escaped [(c u8)] (-> u8) (cond (= c #\n) (: 10 u8) (= c #\r) (: 13 u8) (= c #\t) (: 9 u8) :else c))
 (defn quoted! [(r (ptr Reader))] (-> String)
   (skip! r)
   (let [(mut b) (StringBuilder::new (malloc-allocator)) s (.text r)]
     (set! (.at r) (+ (.at r) 1))
     (while (and (< (.at r) (len s)) (!= (get s (.at r)) #\"))
       (if (and (= (get s (.at r)) #\\) (< (+ (.at r) 1) (len s)))
-          (do (push! (mut b) (let [c (get s (+ (.at r) 1))] (if (= c #\n) #\newline c)))
+          (do (push! (mut b) (escaped (get s (+ (.at r) 1))))
               (set! (.at r) (+ (.at r) 2)))
           (do (push! (mut b) (get s (.at r))) (set! (.at r) (+ (.at r) 1)))))
     (if (< (.at r) (len s)) (set! (.at r) (+ (.at r) 1)) (do (fail! r "text without its closing quote") (do)))
@@ -382,7 +384,7 @@
 (defn write-text! [(b (ptr StringBuilder)) (s String)] (-> void)
   (push! b #\")
   (for [c (bytes s)]
-    (cond (= c #\newline) (push-str! b "\\n")
+    (cond (= c (: 10 u8)) (push-str! b "\\n") (= c (: 13 u8)) (push-str! b "\\r") (= c (: 9 u8)) (push-str! b "\\t")
           (or (= c #\") (= c #\\)) (do (push! b #\\) (push! b c))
           :else (push! b c)))
   (push! b #\"))
