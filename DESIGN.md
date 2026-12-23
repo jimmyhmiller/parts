@@ -166,6 +166,10 @@ Each region says which region it is inside. For the game: `forever ⊃ level ⊃
 - A region is freed all at once.
 - A reference may point outward to something that lives at least as long, never inward. This
   is checked at compile time, and the refused arrow is drawn in red.
+- **A text that is made**, `"score " + n`, lives for the frame. Stored in a cell or a row it is copied into memory that
+  belongs to that cell or collection, and so to its region; nobody else ever refers to it there. It goes with the
+  region, is saved and brought back with what holds it, and the room of texts that were written over is
+  closed up between frames, by going through that one holder and nothing else.
 - Things that come and go one at a time, such as bullets, live in a collection. Its rows are reused.
   What you hold is a **row reference**, an index and a generation, and looking one up says
   whether the row is still there. That is one compare and it is visible in the code.
