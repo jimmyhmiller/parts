@@ -8,7 +8,7 @@
 (import "parts.world" :as world :use [Home])
 
 ; cells of the library that the player and the clock are in, and what is seen
-(const FRAME (: 0x1002 u64)) (const NOW (: 0x1010 u64)) (const PASSED (: 0x1011 u64)) (const DRAWING (: 0x1042 u64))
+(const FRAME (: 0x1002 u64)) (const NOW (: 0x1010 u64)) (const PASSED (: 0x1011 u64)) (const DRAWING (: 0x1042 u64)) (const STATE-COUNTS (: 0x104c u64))
 (const HELD (: 0x1051 u64)) (const PRESSED (: 0x1052 u64)) (const POINTER (: 0x1053 u64))
 
 ;;; A bit for each key, as the fields of `keys` go.

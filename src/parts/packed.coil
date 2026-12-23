@@ -7,6 +7,7 @@
 ;;;   how many stops:         why  part  node  its sentence: where, how long
 ;;;   how many homes:         part  begun  header  generations  how many leaves:  base  stride  type
 (module parts.packed)
+(import "parts.inputs" :as inputs)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :use [StringBuilder])
@@ -59,7 +60,7 @@
 ;;; program if they did the same. Texts are gone by what they say, for they lie elsewhere.
 (defn digest [(all (ptr (ArrayList Stored)))] (-> u64)
   (let [(mut x) (: 17 u64)]
-    (for [s all]
+    (for [s all] (when (!= (.part s) inputs/STATE-COUNTS)      ; laid out for pictures, no program did it
       (let [h (.home s)]
         (set! x (tree/mix x (cast u64 (len (.spots h)))))   ; its identity may be new each time a file is read
         (for [row (range 0 (state/rows-in h))]
@@ -74,6 +75,6 @@
                         (set! x (tree/mix x (cast u64 n)))
                         (for [i (range 0 n)] (set! x (tree/mix x (cast u64 (load (index (cast (ptr u8) v) i))))))
                         (set! at (+ at 2)))
-                      (do (set! x (tree/mix x v)) (set! at (+ at 1)))))))))))
+                      (do (set! x (tree/mix x v)) (set! at (+ at 1))))))))))))
     x))
 (defn leaf [(h (ptr Home)) (i i64) (row i64)] (-> u64) (let [s (get (.spots h) i)] (state/read-leaf (.type s) (+ (.base s) (* row (.stride s))))))

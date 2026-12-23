@@ -104,37 +104,58 @@
     (pop! (field w cards))
     (set! (.focus w) -1) (set! (.unsaved w) true)))
 
+;;; Where a card is until it has been measured and there is a place for it. The view does not go there.
+(const NOWHERE (: 1.0e7 f32))
 ;;; Where a new card has room, near the middle of what is seen: also for what will be typed in it,
 ;;; and beside it in those that are there.
 (const GROWS-W 420.0) (const GROWS-H 200.0) (const BESIDE-W 300.0) 
 (defn free-place [(w (ptr Window)) (is-wide f32) (is-high f32)] (-> d/Point)
-  (let [width (box/larger is-wide GROWS-W) height (box/larger is-high GROWS-H) from (camera/screen-to-world (.cam w) 40.0 (+ TOP 34.0)) to (camera/screen-to-world (.cam w) (- (.w w) 20.0) (- (.h w) FOOT)) (mut best) from]
+  (let [from (camera/screen-to-world (.cam w) 40.0 (+ TOP 34.0)) (mut best) from (mut most) (: 0.0 f32)]
     (block :found
-      ; where it is all in sight if it can be, and else below
-      (for [sight [true false]]
-        (for [row (range 0 80)]
-          (for [column (range 0 64)]
-            (let [x (+ (.x from) (* 20.0 (cast f32 column))) y (+ (.y from) (* 20.0 (cast f32 row)))]
-              (when (and (or (= column 0) (< (+ x width) (.x to))) (and (or (not sight) (< (+ y height) (.y to))) (clear-at? w x y width height)))
-                (set! best (d/Point :x x :y y)) (return-from :found 0))))))
+      ; where it is all in sight, with room to grow or else without; if that is nowhere, where the
+      ; least has to be given up to see it
+      (for [roomy [true false]]
+        (let [width (if roomy (box/larger is-wide GROWS-W) is-wide) height (if roomy (box/larger is-high GROWS-H) is-high)]
+          (for [row (range 0 80)]
+            (for [column (range 0 128)]
+              (let [x (+ (.x from) (* 20.0 (cast f32 column))) y (+ (.y from) (* 20.0 (cast f32 row))) z (share w (+ x width) (+ y height))]
+                (when (and (> z most) (clear-at? w x y width height (if roomy BESIDE-W 0.0)))
+                  (set! best (d/Point :x x :y y)) (set! most z)
+                  (when (>= z 1.0) (return-from :found 0))))))))
+      ; and below what is there if it would be too small to read
+      (when (< (* most (.zoom (.cam w))) FURTHEST)
+        (for [row (range 0 200)]
+          (let [y (+ (.y from) (* 20.0 (cast f32 row)))]
+            (when (clear-at? w (.x from) y is-wide is-high 0.0) (set! best (d/Point :x (.x from) :y y)) (return-from :found 0)))))
       0)
     best))
-(defn clear-at? [(w (ptr Window)) (x f32) (y f32) (width f32) (height f32)] (-> bool)
+;;; How much smaller all has to be for this corner to be in sight; 1 if it is.
+(defn share [(w (ptr Window)) (right f32) (low f32)] (-> f32)
+  (let [q (camera/world-to-screen (.cam w) right low)]
+    (min 1.0 (min (/ (- (.w w) 20.0) (box/larger 1.0 (.x q))) (/ (- (- (.h w) FOOT) (+ TOP 14.0)) (box/larger 1.0 (- (.y q) TOP)))))))
+(defn clear-at? [(w (ptr Window)) (x f32) (y f32) (width f32) (height f32) (beside f32)] (-> bool)
   (block :no
     (for [c (.cards w)]
-      (when (and (< x (+ (.x c) (box/larger (.w c) BESIDE-W) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
+      (when (and (< x (+ (.x c) (box/larger (.w c) beside) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
     true))
 
 (defn open-part! [(w (ptr Window)) (p (ptr Part))] (-> void)
-  (let [n (len (.cards w)) i (show! w p 1.0e7 1.0e7)]
+  (let [n (len (.cards w)) i (show! w p NOWHERE NOWHERE)]
     (program/watch! (.g w))
     (focus! w i)
     (build! w (.focus w))
     ; a new one goes where there is room for it
     (when (> (len (.cards w)) n)
-      (let [c (card-at w (.focus w)) q (free-place w (.w c) (.h c))] (set! (.x c) (.x q)) (set! (.y c) (.y q))))
+      (let [c (card-at w (.focus w)) q (free-place w (.w c) (.h c))] (set! (.x c) (.x q)) (set! (.y c) (.y q)))
+      (from-further! w (.focus w)))
     (into-sight! w (.focus w))
     (all-old! w)))
+;;; Looks from as far as it takes to see all of a new card with what is in sight already, unless
+;;; that is too far to read: then nothing is done.
+(const FURTHEST 0.6)
+(defn from-further! [(w (ptr Window)) (i i64)] (-> void)
+  (let [c (card-at w i) z (share w (+ (.x c) (.w c)) (+ (.y c) (.h c)))]
+    (when (and (< z 1.0) (>= (* z (.zoom (.cam w))) FURTHEST)) (set! (.cam w) (camera/zoom-at (.cam w) 0.0 TOP z)))))
 (defn into-sight! [(w (ptr Window)) (i i64)] (-> void)
   (let [c (card-at w i) a (camera/world-to-screen (.cam w) (.x c) (.y c)) z (.zoom (.cam w)) right (+ (.x a) (* z (.w c))) low (+ (.y a) (* z (.h c)))
         dx (cond (< (.x a) 20.0) (- 20.0 (.x a)) (> right (- (.w w) 20.0)) (box/larger (- 20.0 (.x a)) (- (- (.w w) 20.0) right)) :else 0.0)
@@ -166,7 +187,7 @@
         (let [grew (and focus (or (> (box/width (mut b)) (.w c)) (> (box/height (mut b)) (.h c))))]
           (set! (.w c) (box/width (mut b))) (set! (.h c) (box/height (mut b)))
           ; what is typed in stays in sight
-          (when grew (into-sight! w i)))))
+          (when (and grew (!= (.x c) NOWHERE)) (into-sight! w i)))))
     (set! (.old c) false)))
 
 ;;; ---- edits ------------------------------------------------------------------------------------------
@@ -689,18 +710,18 @@
       (build! w i)
       (let [c (card-at w i) q (camera/world-to-screen (.cam w) (+ (.x c) (.w c)) (+ (.y c) (.h c)))] (set! right (max right (.x q))) (set! low (max low (.y q)))))
     (let [z (min (/ (- (.w w) 20.0) right) (/ (- (- (.h w) FOOT) (+ TOP 14.0)) (box/larger 1.0 (- low TOP))))]
-      (when (< z 1.0) (set! (.cam w) (camera/zoom-at (.cam w) 0.0 TOP (box/larger z 0.6))))))
+      (when (< z 1.0) (set! (.cam w) (camera/zoom-at (.cam w) 0.0 TOP (box/larger z FURTHEST))))))
   (do))
 (defn on-canvas? [(w (ptr Window)) (p (ptr Part))] (-> bool)
   (block :yes (for [i (range 0 (len (.cards w)))] (when (= (.part (card-at w i)) p) (return-from :yes true))) false))
 ;;; Puts a part where all of it is in sight; if that is nowhere, it is not put there, but for
 ;;; the first, which goes below. Gives whether it is there.
 (defn put-in-sight! [(w (ptr Window)) (p (ptr Part))] (-> bool)
-  (let [n (len (.cards w)) i (show! w p 1.0e7 1.0e7)]
+  (let [n (len (.cards w)) i (show! w p NOWHERE NOWHERE)]
     (build! w i)
-    (let [c (card-at w i) q (free-place w (.w c) (.h c)) low (camera/screen-to-world (.cam w) 0.0 (- (.h w) FOOT))]
+    (let [c (card-at w i) q (free-place w (.w c) (.h c))]
       (set! (.x c) (.x q)) (set! (.y c) (.y q))
-      (if (or (= n 1) (< (+ (.y q) (.h c)) (.y low))) true
+      (if (or (= n 1) (>= (share w (+ (.x q) (.w c)) (+ (.y q) (.h c))) 1.0)) true
           (do (take-off! w i) false)))))
 
 ;;; ---- drawing ----------------------------------------------------------------------------------------------------

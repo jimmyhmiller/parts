@@ -268,6 +268,14 @@ said for a kind whose type is a choice: its cards show how many are in each stat
   card says why, and the part is edited, compiled and tested as before. What a look cannot be made
   of never holds up what the part means.
 
+**Machine has a look of its own**, written in the library as any kind's is: its states in a row,
+moves to later states as arrows above them, moves to earlier ones below, each with what sets it
+off. A state that something is in is filled and says how many are; the one that is looked at has
+a thick edge. How many are in each state is in the library's collection `state-counts`, which
+the engine fills before it draws. Any kind whose type is a choice can read it in its look. It is
+there for looks only: it is no part of what a program did, and its fingerprint leaves it out.
+In a template's words `@` is a name, `&` the noted one's, and `{0}` child 0 as it is written.
+
 **Not built:** what keys do in a picture and what completion offers there, as *Hands* of a kind.
 *Lives* beyond a choice's states: a look reads the state, but is not told which values the part was
 last used with. Pipeline is still built in.

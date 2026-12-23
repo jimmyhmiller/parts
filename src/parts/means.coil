@@ -17,6 +17,7 @@
 ;;;   (unless-used …)        what follows, if nothing in the part refers to the node
 ;;;   (matching 0)           what is in child 0 of the noted one where the node is in its parent
 ;;;   @                      as a name: that of the node; and what it names is the same thing
+;;;   "@ & {0}"              in words: its name, that of the noted one, and how child 0 of it is written
 ;;;   this                   as the name of a type, or of what is called: the part itself
 ;;;
 ;;; What is taken over from the part keeps its nodes' identities. So whatever is wrong with it,
@@ -204,14 +205,21 @@
       :else (cannot! x i (format (malloc-allocator) "`{}` says nothing that is wrong" (k/kind-name (.kind n))))))
   (do))
 
-;;; The words of a check: `@` in them is the name of the node it is at, `&` that of the noted one.
+;;; Words in a template: `@` in them is the name of the node it is at, `&` that of the noted
+;;; one, if there is one, and `{0}` what child 0 of the node is, as it is written.
 (defn worded [(x (ptr X)) (i i64) (says String) (at i64)] (-> String)
-  (let [(mut b) (StringBuilder::new (malloc-allocator))]
-    (for [c (bytes says)]
-      (case c
-        #\@ (push-str! (mut b) (.name (tree/node (.p x) at)))
-        #\& (when (noted! x i) (push-str! (mut b) (.name (tree/node (.p x) (.note x)))))
-        (push! (mut b) c)))
+  (let [(mut b) (StringBuilder::new (malloc-allocator)) (mut q) 0 n (len says)]
+    (while (< q n)
+      (let [c (get says q)]
+        (cond
+          (= c #\@) (push-str! (mut b) (.name (tree/node (.p x) at)))
+          (and (= c #\&) (!= (.note x) tree/NONE)) (push-str! (mut b) (.name (tree/node (.p x) (.note x))))
+          (and (= c #\{) (and (< (+ q 2) n) (and (= (get says (+ q 2)) #\}) (text/digit? (get says (+ q 1))))))
+            (let [k (child! x i at (cast i64 (- (get says (+ q 1)) #\0)))]
+              (when (!= k tree/NONE) (let [w (text/to-text (.p x) k)] (push-str! (mut b) w)))
+              (set! q (+ q 2)))
+          :else (push! (mut b) c))
+        (set! q (+ q 1))))
     (finish! (mut b))))
 
 ;;; What can be told to be missing or wrong in what a kind says of its parts, without any part.
@@ -262,6 +270,7 @@
           (free! (mut to)))
       (let [(mut m) n (mut kids) (ArrayList::new [i64] (malloc-allocator)) here (tree/node (.p x) at) named (= (.name n) "@")]
         (when named (set! (.name m) (.name here)))
+        (when (or (= (.kind n) k/TEXT) (= (.kind n) k/HALT)) (set! (.name m) (worded x i (.name n) at)))
         (set! (.from m) (.uid here))
         (cond
           (and named (= (.atom (k/kind (.kind n))) #\r))

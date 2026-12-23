@@ -38,7 +38,9 @@
     (d/scene-pop-clip! (mut s) before))
   (do))
 
-;;; How far to the right and down the marks go, at most as far as a program's picture.
+;;; How large a picture in a card can be.
+(const MOST-WIDE (: 1600.0 f32)) (const MOST-HIGH (: 1000.0 f32))
+;;; How far to the right and down the marks go, up to that.
 (defn reach [(t (ptr Texts)) (h (ptr Home))] (-> d/Point)
   (let [(mut v) (ArrayList::new [u64] (malloc-allocator)) (mut w) (: 0.0 f32) (mut down) (: 0.0 f32)]
     (for [row (range 0 (state/header h 0))]
@@ -54,7 +56,7 @@
           (set! w (max w (.x far)))
           (set! down (max down (.y far))))))
     (free! (mut v))
-    (d/Point :x (if (< w WIDE) w WIDE) :y (if (< down HIGH) down HIGH))))
+    (d/Point :x (if (< w MOST-WIDE) w MOST-WIDE) :y (if (< down MOST-HIGH) down MOST-HIGH))))
 
 (defn words-of [(v (ptr (ArrayList u64)))] (-> StringBuilder)
   (let [(mut b) (StringBuilder::new (malloc-allocator)) at (cast (ptr u8) (get v WORDS))]
@@ -71,7 +73,7 @@
     (case (cast i64 (get v WHAT))
       0 (do (d/scene-rounded-rect! (mut s) (d/rect (- x size) (- y size) (* 2.0 size) (* 2.0 size)) c size 0.0 none (: 0 i32)) (do))
       1 (do (d/scene-rounded-rect! (mut s) (d/rect (- x size) (- y size) (* 2.0 size) (* 2.0 size)) none size 1.5 c (: 0 i32)) (do))
-      2 (box/line! s x y tx ty c)
+      2 (do (d/scene-rounded-rect! (mut s) (d/rect x y tx ty) c (if (> size 1.0) size 0.0) 0.0 none (: 0 i32)) (do))
       3 (let [(mut p) (path/path-new)]
           (path/path-move-to! (mut p) x y) (path/path-line-to! (mut p) (+ x0 tx) (+ y0 ty))
           (box/stroke! s (mut p) size c) (path/path-free! (mut p)) (do))

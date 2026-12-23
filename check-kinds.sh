@@ -114,4 +114,15 @@ look() { # NAME WHAT-IT-DRAWS
 want "parts whose kind draws wrong" "$(grep -v '^ok' "$d/looks")" ""
 want "how many were tried" "$(cat "$d/drags" "$d/looks" | wc -l | tr -d ' ')" 13
 
+# The picture of a machine: the box of the state that the guards are in is filled, the others are white.
+lit() { # NAME FILE: the colors within the three boxes of Watch
+  local c; c=$(mktemp -d); build/parts "$c" put < "$2"; build/parts "$c" shot "$pictures/$1.png" type:Watch key:enter key:escape
+  magick "$pictures/$1.png" -format '%[hex:p{320,442}] %[hex:p{700,442}] %[hex:p{1060,442}]' info: | sed 's/\([0-9A-F]\{6\}\)FF/\1/g'
+}
+sed 's/(Watch.Patrolling)/(Watch.Suspicious :where (at 0.0 0.0))/' examples/nightwatch.parts > "$d/heard.parts"
+cmp -s "$d/heard.parts" examples/nightwatch.parts && { echo "the guards still start patrolling"; bad=1; }
+lit patrolling examples/nightwatch.parts > "$d/lit1" & lit suspicious "$d/heard.parts" > "$d/lit2" & wait
+want "the machine's picture while the guards patrol" "$(cat "$d/lit1")" "FFF2DE FFFFFF FFFFFF"
+want "the machine's picture when they start suspicious" "$(cat "$d/lit2")" "FFFFFF FFF2DE FFFFFF"
+
 [ $bad = 0 ] && echo "kinds are right"; exit $bad

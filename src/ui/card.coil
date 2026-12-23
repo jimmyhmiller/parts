@@ -519,7 +519,7 @@
 
 ;;; A box for each of them, with how many are that now.
 (defn variants! [(c (ptr Pen)) (root i64) (from i64)] (-> void)
-  (let [b (.b c) t (.t c) (mut counts) (counts-now c) one (picked-variant c) column (box/open! b box/COLUMN 9.0)]
+  (let [b (.b c) t (.t c) (mut counts) (program/counts (.g c) (choice-of c)) one (picked-variant c) column (box/open! b box/COLUMN 9.0)]
     (set! (.stretch (box/box b column)) true)
     (for [j (range from (tree/kid-count t root))]
       (let [x (tree/kid t root j) v (variant-at c x) n (tree/node t x) r (box/open! b box/ROW 20.0) q (box/box b r) here (if (and (>= v 0) (< v (len counts))) (get counts v) 0) this (and (>= v 0) (= one v))]
@@ -536,12 +536,7 @@
     (free! (mut counts))))
 
 ;;; Which of them the row that is looked at is; -1 if there is no such row.
-(defn picked-variant [(c (ptr Pen))] (-> i64)
-  (let [g (.g c) p (base/find-id (.b (e-of c)) (.picked g)) q (choice-of c)]
-    (if (or (= (.picked g) 0) (not (base/there? q)) (not (base/there? p)) (not (program/held? p))) -1
-        (let [h (world/home-of p)]
-          (if (or (= h (world/no-home)) (or (not (state/begun? h)) (or (>= (.picked-row g) (state/rows-in h)) (or (not (state/alive? h (.picked-row g))) (!= (program/tracked-in (program/schema-of h)) (.id q)))))) -1
-              (cast i64 (program/leaf-at h (program/tracked-leaf (program/schema-of h)) (.picked-row g))))))))
+(defn picked-variant [(c (ptr Pen))] (-> i64) (program/picked-variant (.g c) (choice-of c)))
 (defn picked-says [(c (ptr Pen)) (here i64)] (-> String)
   (let [g (.g c) p (base/find-id (.b (e-of c)) (.picked g)) (mut since) -1]
     (for [m (.marks g)] (when (and (= (.part m) (.picked g)) (and (= (.row m) (.picked-row g)) (< (.frame m) (.at g)))) (set! since (.frame m))))
@@ -558,23 +553,6 @@
     (format (malloc-allocator) "{} {} went {} in frame {}" (if (base/there? p) (.name p) "?") (+ (.row m) 1) state (+ (.frame m) 1))))
 
 ;;; How many rows and cells of the program are each of them.
-(defn counts-now [(c (ptr Pen))] (-> (ArrayList i64))
-  (let [(mut out) (ArrayList::new [i64] (malloc-allocator)) q (choice-of c) me (.id q)]
-    (for [_ (range 0 (ty/variant-count (.tree q)))] (push! (mut out) 0))
-    (for [p (.parts (.b (e-of c)))]
-      (when (program/held? p)
-        (let [h (world/home-of p)]
-          (when (and (!= h (world/no-home)) (state/begun? h))
-            (let [s (program/schema-of h)]
-              (for [f (.forms s)]
-                (when (and (.tracked f) (= (.of f) me))
-                  (let [spot (get (.spots h) (get (.leaves f) 0))]
-                    (for [row (range 0 (state/rows-in h))]
-                      (when (state/alive? h row)
-                        (let [tag (cast i64 (state/read-leaf (.type spot) (+ (.base spot) (* row (.stride spot)))))]
-                          (when (and (>= tag 0) (< tag (len out))) (set! (mut out) tag (+ 1 (get out tag))) 0))))))))))))
-    out))
-
 (defn troubles! [(c (ptr Pen))] (-> void)
   (let [(mut n) 0]
     (for [q (.problems (engine/check-of (.p c)))]
