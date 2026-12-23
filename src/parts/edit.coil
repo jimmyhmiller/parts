@@ -963,7 +963,8 @@
       (and (!= c #\space) (only-wrong? e))
         (do (set! (.said e) (.uid (node e (.cur e)))) (commit! e false) (when (only-wrong? e) (as-wrong! e (.cur e) (of-one c))))
       (and (= c #\space) (and (not (.waits e)) (or (another-cell? e) (another-field? e)))) (set! (.waits e) true)
-      (and (= c #\space) (and (.writing e) (and (input-here? e) (>= (kind-typed e (word e) (list-slot k/PARAMS) k/PARAMS) 0)))) (do (to-input! e) (space! e))
+      ; `change b` begins an input; what can be the result, as `the 1` in a template, is that
+      (and (= c #\space) (and (.writing e) (and (input-here? e) (and (>= (kind-typed e (word e) (list-slot k/PARAMS) k/PARAMS) 0) (< (kind-typed e (word e) (slot-of e (.cur e)) k/FUNCTION) 0))))) (do (to-input! e) (space! e))
       (= c #\space) (space! e)
       (= c #\() (bracket! e)
       (= c #\)) (do (commit! e false) (close! e))
