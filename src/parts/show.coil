@@ -228,7 +228,8 @@
 
 ;;; Whether part `p` refers to `id`.
 (defn uses? [(p (ptr Part)) (id u64)] (-> bool)
-  (block :yes (for [n (.nodes (.tree p))] (when (= (.part n) id) (return-from :yes true))) false))
+  ; what a part itself means does not count
+  (block :yes (when (= (.made-by p) id) (return-from :yes false)) (for [n (.nodes (.tree p))] (when (= (.part n) id) (return-from :yes true))) false))
 
 (defn part! [(e (ptr Engine)) (p (ptr Part))] (-> i64)
   (println "{}" (base/part-text (.b e) p))

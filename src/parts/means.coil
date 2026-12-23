@@ -17,7 +17,7 @@
 ;;;   (unless-used …)        what follows, if nothing in the part refers to the node
 ;;;   (matching 0)           what is in child 0 of the noted one where the node is in its parent
 ;;;   @                      as a name: that of the node; and what it names is the same thing
-;;;   this                   as the name of a type: the part itself
+;;;   this                   as the name of a type, or of what is called: the part itself
 ;;;
 ;;; What is taken over from the part keeps its nodes' identities. So whatever is wrong with it,
 ;;; and what value it has, is said of the node that somebody wrote. What the template adds has
@@ -51,10 +51,70 @@
 ;;; Everything that part `p`, of kind `kind`, means.
 ;;; What cannot be made of it is said in `faults`, by the nodes of the kind.
 (defn meaning! [(kind (ptr base/Part)) (p (ptr base/Part)) (out (ptr (ArrayList Meant))) (faults (ptr (ArrayList Said)))] (-> void)
-  (let [(mut x) (X :k (.tree kind) :p (.tree p) :t (cast (ptr Tree) 0) :id (.id p) :root (base/root p) :note tree/NONE :faults faults :same (ArrayList::new [Same] (malloc-allocator)))
-        means (tree/kid (.tree kind) (base/root kind) 1)]
+  (let [(mut x) (going kind p faults) means (tree/kid (.tree kind) (base/root kind) 1)]
     (for [i (range 0 (tree/kid-count (.tree kind) means))] (given! (mut x) (tree/kid (.tree kind) means i) (base/root p) out))
     (free! (mut (.same x)))))
+(defn going [(kind (ptr base/Part)) (p (ptr base/Part)) (faults (ptr (ArrayList Said)))] (-> X)
+  (X :k (.tree kind) :p (.tree p) :t (cast (ptr Tree) 0) :id (.id p) :root (base/root p) :note tree/NONE :faults faults :same (ArrayList::new [Same] (malloc-allocator))))
+
+;;; What draws the part, if its kind says how, and what puts its hands where they are: functions
+;;; that do the steps of `looks`, and one step for each of `hands`. There is none if it cannot be
+;;; made of the part; what that means does not depend on it.
+(const DRAWS "looks") (const HANDS "hands")
+(const PLACE-HAND (: 0x104a u64))         ; the library's `place-hand`
+(defn drawn! [(kind (ptr base/Part)) (p (ptr base/Part)) (out (ptr (ArrayList Meant))) (faults (ptr (ArrayList Said)))] (-> void)
+  (for [c [2 3]]
+    (let [k (.tree kind) says (tree/kid k (base/root kind) c)]
+      (when (> (tree/kid-count k says) 0)
+        (let [t (tree/new-tree) (mut x) (going kind p faults) (mut steps) (ArrayList::new [i64] (malloc-allocator)) (mut n) (tree/blank k/REF) before (len faults) (mut grips) (ArrayList::new [Grip] (malloc-allocator))]
+          (set! (.next-uid t) (.next-uid (.tree p)))
+          (set! (.t x) t)
+          (for [q (range 0 (tree/kid-count k says))] (if (= c 2) (fill! (mut x) (tree/kid k says q) (base/root p) (mut steps)) (hands! (mut x) (tree/kid k says q) (base/root p) (mut steps) (mut grips))))
+          ; a picture of nothing yet is unfinished; a part with no hands is not
+          (when (= (len steps) 0) (push! (mut steps) (tree/leaf! t (if (= c 2) k/HOLE k/YES))))
+          (set! (.name n) "nothing")
+          (let [params (tree/leaf! t k/PARAMS) gives (tree/add! t n []) does (tree/add! t (tree/blank k/DO) (slice steps))]
+            (set! (.root t) (tree/add! t (tree/blank k/FUNCTION) [params gives does])))
+          (if (= (len faults) before) (push! out (Meant :role (if (= c 2) DRAWS HANDS) :tree t)) (tree/free-tree! t))
+          (free-grips! (mut grips))
+          (free! (mut (.same x)))
+          (free! (mut steps))))))
+  (do))
+
+;;; What one hand is there to change: nodes of the part.
+(defstruct Grip [(changes (ArrayList i64))])
+(defn free-grips! [(l (ptr (ArrayList Grip)))] (-> void) (for [i (range 0 (len l))] (free! (field (elem l i) changes))) (free! l))
+;;; Those of a part, in the order in which its hands are placed.
+(defn grips! [(kind (ptr base/Part)) (p (ptr base/Part)) (out (ptr (ArrayList Grip)))] (-> void)
+  (let [k (.tree kind) says (tree/kid k (base/root kind) 3) t (tree/new-tree) (mut bad) (ArrayList::new [Said] (malloc-allocator)) (mut x) (going kind p (mut bad)) (mut steps) (ArrayList::new [i64] (malloc-allocator))]
+    (set! (.next-uid t) (.next-uid (.tree p)))
+    (set! (.t x) t)
+    (for [q (range 0 (tree/kid-count k says))] (hands! (mut x) (tree/kid k says q) (base/root p) (mut steps) out))
+    (tree/free-tree! t) (free! (mut steps)) (free! (mut bad)) (free! (mut (.same x)))))
+
+(defn hands! [(x (ptr X)) (i i64) (at i64) (steps (ptr (ArrayList i64))) (grips (ptr (ArrayList Grip)))] (-> void)
+  (let [n (tree/node (.k x) i) a (malloc-allocator)]
+    (cond
+      (= (.kind n) k/HAND)
+        (let [(mut place) (ArrayList::new [i64] a) (mut changes) (ArrayList::new [i64] a) (mut call) (tree/blank k/CALL)]
+          (fill! x (tree/kid (.k x) i 0) at (mut place))
+          (for [q (range 1 (.kids n))]
+            (let [c (tree/kid (.k x) i q) m (tree/node (.k x) c) to (case (.kind m) k/THE (child! x c at (.whole m)) k/ITSELF at tree/NONE)]
+              (if (!= to tree/NONE) (push! (mut changes) (.uid (tree/node (.p x) to)))
+                  (when (!= (.kind m) k/THE) (cannot! x c "what a hand changes is something in the part, as `(the 0)`")))))
+          (set! (.name call) "place-hand") (set! (.part call) PLACE-HAND)
+          (set! (.from call) (.uid (tree/node (.p x) at)))
+          (push! steps (tree/add! (.t x) call (slice place)))
+          (push! grips (Grip :changes changes))
+          (free! (mut place)))
+      (k/template? (.kind n))
+        (let [(mut to) (ArrayList::new [i64] a) was (.note x)]
+          (where! x i at (mut to))
+          (for [c to] (for [q (range (first-kid (.kind n)) (.kids n))] (hands! x (tree/kid (.k x) i q) c steps grips)))
+          (set! (.note x) was)
+          (free! (mut to)))
+      :else (cannot! x i (format a "`{}` is no hand" (k/kind-name (.kind n))))))
+  (do))
 
 (defn given! [(x (ptr X)) (i i64) (at i64) (out (ptr (ArrayList Meant)))] (-> void)
   (let [n (tree/node (.k x) i)]
@@ -167,11 +227,7 @@
                 (when (and (= (.kind n) k/FOR-EACH) (and (!= (tree/kind-of t (tree/kid t i 0)) k/INT) (!= (tree/kind-of t (tree/kid t i 0)) k/HOLE)))
                   (push! out (Said :at (tree/kid t i 0) :says "from which child on is said by its number" :gap false))))
           :else (do))))
-    (when (= (tree/kid-count t (tree/kid t root 1)) 0) (push! out (Said :at root :says "what it means is still to be said" :gap true)))
-    ; a kind can say how it is drawn and what can be done to it only by its forms so far
-    (for [c [2 3]]
-      (when (> (tree/kid-count t (tree/kid t root c)) 0)
-        (push! out (Said :at (tree/kid t root c) :says (format a "`{}` with steps of its own cannot be used yet: say it by the forms" (k/kind-name (tree/kind-of t (tree/kid t root c)))) :gap false)))))
+    (when (= (tree/kid-count t (tree/kid t root 1)) 0) (push! out (Said :at root :says "what it means is still to be said" :gap true))))
   (do))
 
 ;;; What something in a part is called among what the part means: not by its name, which can change.

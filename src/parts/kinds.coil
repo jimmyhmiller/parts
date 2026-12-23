@@ -128,7 +128,7 @@
   (MATCHING "matching" #\w "" "in what a kind means: what is in the same place in a child of what was noted")
   (LOOKS "looks" #\- "s*" "how it is drawn")
   (HANDS "hands" #\- "k:hand*" "what can be done to it")
-  (HAND "hand" #\q "k:params s*" "something that can be done")
+  (HAND "hand" #\- "e e*" "something to drag in its picture: where it is, and the numbers that it changes")
   (CHECKS "checks" #\- "k:check*" "mistakes it points at")
   (CHECK "check" #\t "" "something wrong with what is being gone through")
   (GAP "gap" #\t "" "something still to be done to what is being gone through")
@@ -160,7 +160,6 @@
   (TEST "part" "")
   (KIND "part" "")
   (FUNCTION "part" "1+:*0")
-  (HAND "" "1+:*0")
   (CHANGE "param" "")
   (GAP "check" "")
   (FIELD "member variant" "")
@@ -301,6 +300,8 @@
 (defn refers [(k i64)] (-> String) (.refers (get (forms) k)))
 (defn form-at [(k i64)] (-> Form) (get (forms) k))
 (defn owner-of [(k i64)] (-> u64) (.owner (get (forms) k)))
+;;; What of a kind is a template: only there do the words below mean something.
+(defn holds-template? [(k i64)] (-> bool) (or (= k MEANS) (= k LOOKS) (= k HANDS) (= k CHECKS)))
 ;;; What is written in a template instead of something, whatever that is.
 (defn template? [(k i64)] (-> bool) (and (>= k THE) (<= k MATCHING)))
 (defn built-in? [(k i64)] (-> bool) (< k (len KINDS)))

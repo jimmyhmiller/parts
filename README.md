@@ -25,6 +25,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | Rows | `at=at(100,100),size=9` in the first row makes the fields; each row after it has the same cells. `,` or Tab after the last cell adds a field |
 | A machine | after a state's name, `after 2 Green`, `on hit Red` or `during …`, on the same line or the next |
 | The picture | click it to play; Escape gives the keys back |
+| A picture in a card | drag a ring: the numbers it stands for follow (`examples/curve.parts`) |
 
 ## Checks
 

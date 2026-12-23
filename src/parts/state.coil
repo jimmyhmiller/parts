@@ -206,11 +206,18 @@
       (free! (mut p))
       (Kept :part part :home (load h) :schema s :bytes bytes))))
 
+;;; A copy of what lies at `at` as a process saved it, of a collection that is at `h` when it runs.
+(defn kept-from [(part u64) (h (ptr Home)) (s (ptr Schema)) (at (ptr i8)) (size i64)] (-> Kept)
+  (let [to (memory (+ size 1))]
+    (libc/memcpy to at size)
+    (Kept :part part :home (load h) :schema s :bytes (alloc/box! (malloc-allocator) Bytes (Bytes :at to :size size :held 1)))))
+
+(defn let-kept-go! [(q (ptr Kept))] (-> void)
+  (let [b (.bytes q)]
+    (set! (.held b) (- (.held b) 1))
+    (when (= (.held b) 0) (let-go (.at b)) (alloc/destroy (malloc-allocator) b))))
 (defn free-saved! [(s (ptr Saved))] (-> void)
-  (for [q (.all s)]
-    (let [b (.bytes q)]
-      (set! (.held b) (- (.held b) 1))
-      (when (= (.held b) 0) (let-go (.at b)) (alloc/destroy (malloc-allocator) b))))
+  (for [i (range 0 (len (.all s)))] (let-kept-go! (elem (field s all) i)))
   (free! (field s all))
   (alloc/destroy (malloc-allocator) s))
 

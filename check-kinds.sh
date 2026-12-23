@@ -78,4 +78,40 @@ sed 's/:slots "e k:give\*"/:slots "e e e"/; s/:looks "0 1,"/:looks "0"/' "$d"/Or
 want "a form with no place for named values" "$(build/parts "$d" put < "$d/new" 2>&1 | grep -c 'is still what it was')" 1
 want "how they are written then" "$(order)" "(order (line 2.0 :size 3.0 :big yes) (line 4.0))) "
 
+# What a kind draws of a part, and what is dragged there: each in a codebase of its own.
+pictures=${PICTURES:-$(mktemp -d)}
+drag() { # NAME FILE PART WANTED STEPS…
+  local n=$1 f=$2 p=$3 w=$4 c; shift 4; c=$(mktemp -d)
+  { build/parts "$c" put < "$f"; build/parts "$c" shot "$pictures/$n.png" "type:$p" key:enter "$@"; build/parts "$c" show "$p"; } 2>&1 | tr -s ' \n' ' ' | grep -qF "$w" && echo "ok $n" || echo "$n: no $w"
+}
+{
+  drag no-hand tests/kinds.parts hearing "(point-of 10.0 0.8) (point-of 20.0 0.0)" drag:164,190,194,184 &
+  drag point tests/kinds.parts hearing "(point-of 0.0 1.0) (point-of 13.0 0.5) (point-of 20.0 0.0)" drag:164,154,194,184 &
+  drag undone-at-once tests/kinds.parts hearing "(point-of 0.0 1.0) (point-of 10.0 0.8) (point-of 20.0 0.0)" drag:164,154,194,184 key:cmd-z &
+  drag in-sight tests/kinds.parts hearing "(point-of 23.6 1.1)" drag:64,134,300,60 &
+  drag round examples/curve.parts knob "(dial 1.57 5)" drag:164,184,114,234 &
+  drag far-round examples/curve.parts knob "(dial 3.05 5)" drag:164,184,30,190 &
+  drag count examples/curve.parts knob "(dial 0.0 8)" drag:124,254,166,250 &
+  wait
+} > "$d/drags"
+want "what was dragged" "$(grep -v '^ok' "$d/drags")" ""
+# A kind that draws wrong takes only the picture away. In another process: so nothing here can stop.
+sed '/^  (looks/,/^  (hands/{/^  (hands/!d;}' tests/kinds.parts > "$d/plain"
+look() { # NAME WHAT-IT-DRAWS
+  local c; c=$(mktemp -d); awk -v l="  (looks $2)" '/^  \(hands/{print l} {print}' "$d/plain" > "$c.parts"
+  { build/parts "$c" put < "$c.parts"; build/parts "$c" shot "$pictures/$1.png" type:hearing key:enter key:back type:7 key:enter; build/parts "$c" show hearing; build/parts "$c" test; } 2>&1 | tr -s ' \n' ' ' > "$c.says"
+  grep -qF "(curve (point-of 0.7" "$c.says" && grep -qF "0.908 is not 0.900" "$c.says" && echo "ok $1" || { echo "$1:"; head -c 600 "$c.says"; }
+}
+{
+  look endless '(while yes (do (draw-disc (at 5.0 5.0) 2.0 (rgb 0.0 0.0 0.0)) (clear frame)))' &
+  look halts '(halt "not today")' &
+  look unfinished '(draw-disc ? 4.0 (rgb 0.0 0.0 0.0))' &
+  look mistaken '(draw-disc 1.0 4.0 (rgb 0.0 0.0 0.0))' &
+  look too-many '(var i 0) (while (< i 9000) (do (draw-disc (at 5.0 5.0) 2.0 (rgb 0.0 0.0 0.0)) (set i (+ i 1))))' &
+  look nothing-there '(for-each point-of 0 (draw-number (at 10.0 20.0) 14.0 (the 5) (rgb 0.0 0.0 0.0)))' &
+  wait
+} > "$d/looks"
+want "parts whose kind draws wrong" "$(grep -v '^ok' "$d/looks")" ""
+want "how many were tried" "$(cat "$d/drags" "$d/looks" | wc -l | tr -d ' ')" 13
+
 [ $bad = 0 ] && echo "kinds are right"; exit $bad

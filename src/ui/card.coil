@@ -7,7 +7,7 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :as str :use [StringBuilder format format!])
-(import "vl.platform.display" :use [Color])
+(import "vl.platform.display" :as d :use [Color Scene])
 (import "parts.kinds" :as k)
 (import "parts.ops" :as ops)
 (import "parts.tree" :as tree :use [Tree])
@@ -19,10 +19,12 @@
 (import "parts.world" :as world)
 (import "parts.state" :as state)
 (import "parts.program" :as program :use [Program])
+(import "parts.means" :as means)
 (import "parts.show" :as show)
 (import "parts.looks" :as looks :use [Piece Spot])
 (import "parts.edit" :as edit :use [Edit])
 (import "ui.box" :as box :use [Boxes Box])
+(import "ui.picture" :as picture)
 
 (const INK 0x23262b) (const DIM 0x7a7c80) (const KEYWORD 0x5b6470) (const TYPE 0x2f5f9e) (const LIVE 0xa2540a) (const GOOD 0x2c7a4b)
 (const WRONG 0x9b3524) (const HOLE-FILL 0xfbe3df) (const HOLE-EDGE 0xbb4a37) (const RULE 0xeeebe3) (const EDGE 0xcfcabd) (const PAPER 0xffffff)
@@ -405,7 +407,32 @@
       k/CELL (do (pieces! c root)
                  (let [h (world/home-of (.p c))]
                    (when (and (!= h (world/no-home)) (state/begun? h)) (words! c (own c (format (malloc-allocator) "now {}" (own c (show/row-text (.b (e-of c)) (.p c) 0)))) box/SANS 13.0 LIVE)) (do)))
-      (if (and (= (tree/kid-count t root) 0) true) (do (words! c "Enter adds the first" box/SANS 12.5 DIM) (do)) (do (pieces! c root) (when (>= (picked-variant c) 0) (history! c)))))))
+      (do (look! c) (if (and (= (tree/kid-count t root) 0) true) (do (words! c "Enter adds the first" box/SANS 12.5 DIM) (do)) (do (pieces! c root) (when (>= (picked-variant c) 0) (history! c))))))))
+
+;;; The picture that its kind makes of a part, over what it says; or why there is none.
+(defn look! [(c (ptr Pen))] (-> void)
+  (let [l (program/look-of (.g c) (.p c) means/DRAWS)]
+    (when (!= l (cast (ptr program/Look) 0))
+      (if (.there l)
+          (let [r (picture/reach (.t (.b c)) (field l home))] (when (and (> (.x r) 0.0) (> (.y r) 0.0)) (box/picture! (.b c) (.x r) (.y r)) (do)))
+          (do (words! c (own c (format (malloc-allocator) "{}" (.why l))) box/SANS 12.5 WRONG) (do)))))
+  (let [l (program/look-of (.g c) (.p c) means/HANDS)]
+    (when (and (!= l (cast (ptr program/Look) 0)) (not (.there l))) (words! c (own c (format (malloc-allocator) "nothing of it can be dragged: {}" (.why l))) box/SANS 12.5 WRONG) (do)))
+  (do))
+
+;;; Draws a card with its corner at 0, 0, and the pictures that are in it.
+(defn paint! [(b (ptr Boxes)) (s (ptr Scene)) (g (ptr Program)) (p (ptr Part))] (-> void)
+  (box/paint! b s)
+  (for [i (range 0 (len (.all b)))]
+    (let [q (box/box b i) l (if (= (.kind q) box/PICTURE) (program/look-of g p means/DRAWS) (cast (ptr program/Look) 0))]
+      (when (and (!= l (cast (ptr program/Look) 0)) (.there l))
+        (picture/marks! (.t b) s (field l home) (.x q) (.y q) (.w q) (.h q))
+        ; what can be dragged
+        (for [h (range 0 (program/hand-count g p))]
+          (let [r (: 7.0 f32)]
+            (d/scene-rounded-rect! (mut s) (d/rect (- (+ (.x q) (cast f32 (program/hand-at g p h 0))) r) (- (+ (.y q) (cast f32 (program/hand-at g p h 1))) r) (* 2.0 r) (* 2.0 r)) (box/clear) r 1.0 (box/faint (box/color AT-EDGE) 0.7) (: 0 i32)))
+          (do)))))
+  (do))
 
 ;;; A step that stands alone has its value beside it as those in a list do.
 (defn stmt! [(c (ptr Pen)) (i i64)] (-> void)

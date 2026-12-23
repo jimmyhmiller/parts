@@ -10,6 +10,8 @@
 (module parts.program)
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :use [format])
 (import "coil.libc" :as libc)
 (import "coil.time" :as time)
 (import "parts.kinds" :as k)
@@ -21,12 +23,17 @@
 (import "parts.inputs" :as inputs :use [Input Cells])
 (import "parts.state" :as state :use [Saved Kept Schema])
 (import "parts.engine" :as engine :use [Engine])
+(import "parts.means" :as means)
 
 (defstruct Stop [(any bool) (why i64) (part u64) (node i64) (signal i64) (leaves (ArrayList i64))])
 
 ;;; A thing that went to another state: row `row` of `part`, in frame `frame`, to state number
 ;;; `to` of `tracked`, the choice that its kind makes of it.
 (defstruct Mark [(frame i64) (part u64) (row i64) (tracked u64) (to i64)])
+
+;;; How a part of a kind is drawn: marks, which are of the shape that the library's are, as they
+;;; were when its picture was last made; and why there is none, if there is not.
+(defstruct Look [(there bool) (kept Kept) (home Home) (why String) (when-made i64) (late bool)])
 
 (defstruct Program
   [(e (ptr Engine))
@@ -37,6 +44,7 @@
    (at i64)                            ; which of them is next
    (most i64)                          ; how many are kept
    (marks (ArrayList Mark))            ; what changed its state, in the order of the frames
+   (looks (HashMap u64 (ptr Look)))    ; of the parts that are watched
    (picked u64) (picked-row i64)       ; the one row that is looked at; 0 for none
    (carried i64)                       ; rows that were carried over to another form
    (time f64)])                        ; how long the last frame took, in microseconds
@@ -44,7 +52,7 @@
 (defn program [(e (ptr Engine))] (-> (ptr Program))
   (alloc/box! (malloc-allocator) Program
     (Program :e e :running false :stop (Stop :any false :why 0 :part 0 :node 0 :signal 0 :leaves (ArrayList::new [i64] (malloc-allocator)))
-             :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :marks (ArrayList::new [Mark] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
+             :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :marks (ArrayList::new [Mark] (malloc-allocator)) :looks (HashMap::new [u64 (ptr Look)] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
 
 (const FRAME-TIME 1000)      ; milliseconds a frame may take before it counts as one without end
 
@@ -304,7 +312,7 @@
         (begins-ready! e)
         (give-frame! p (- (.at p) 1))
         (store! (run/box-word* (.w e) WATCHER run/FROM) frame)
-        (watcher! e slot run/TAKE-UP-FRAME)))
+        (watcher! e slot run/TAKE-UP-FRAME WATCH-TIME)))
     (for [q (.parts (.b e))]
       (when (and (engine/watched? e q) (not (.gone q)))
         (when (= (times e q) 0)
@@ -317,22 +325,92 @@
                       (engine/ready! e slot world/PLAIN)
                       (begins-ready! e)
                       (store! (cast (ptr i64) (+ (.at (.w e)) world/SAVED)) 0)
-                      (watcher! e slot run/TAKE-UP)
+                      (watcher! e slot run/TAKE-UP WATCH-TIME)
                       (return-from :found 0))))))
             0)))))
+  (draw-looks! p)
   (do))
+
+;;; ---- pictures of parts ----------------------------------------------------------------------------
+
+;;; What plays a role in how a part is drawn, `looks` or `hands`, if its kind says something of it.
+(defn drawer [(p (ptr Program)) (q (ptr Part)) (role String)] (-> (ptr Part)) (if (k/built-in? (base/root-kind q)) (base/no-part) (base/made (.b (.e p)) (.id q) role)))
+;;; What it drew last; null if it never did.
+(defn look-of [(p (ptr Program)) (q (ptr Part)) (role String)] (-> (ptr Look))
+  (let [none (cast (ptr Look) 0) made (drawer p q role)] (if (not (base/there? made)) none (match (get (.looks p) (.id made)) (Some [l] l) (None [] none)))))
+
+;;; Has the pictures of the parts that are watched be what their kinds make of them, with the
+;;; state as it is now. This happens in the process that watches: whatever a kind does wrong, only
+;;; the picture is not there.
+(defn draw-looks! [(p (ptr Program))] (-> void)
+  (for [q (.parts (.b (.e p)))]
+    (when (and (engine/watched? (.e p) q) (not (.gone q)))
+      (for [role [means/DRAWS means/HANDS]] (draw! p q role))))
+  (do))
+(defn draw-hands! [(p (ptr Program)) (q (ptr Part))] (-> void) (draw! p q means/HANDS))
+
+;;; How many hands a part has, and where one is: 0 for how far to the right, 1 for how far down.
+(defn hand-count [(p (ptr Program)) (q (ptr Part))] (-> i64)
+  (let [l (look-of p q means/HANDS)] (if (or (= l (cast (ptr Look) 0)) (not (.there l))) 0 (state/header (field l home) 0))))
+(const MARK-AT 1)          ; the leaf of a `mark` that says how far to the right it is; the next is how far down
+(defn hand-at [(p (ptr Program)) (q (ptr Part)) (hand i64) (way i64)] (-> f64)
+  (let [h (field (look-of p q means/HANDS) home) s (get (.spots h) (+ MARK-AT way))] (state/as-number (ty/of-leaf (.type s)) (state/read-leaf (.type s) (+ (.base s) (* hand (.stride s)))))))
+
+(const DRAW-TIME 250)      ; milliseconds that a picture may take
+(defn draw! [(p (ptr Program)) (q (ptr Part)) (role String)] (-> void)
+  (let [e (.e p) w (.w e) made (drawer p q role) drawing (base/find-id (.b e) inputs/DRAWING)]
+    (when (base/there? made)
+      (let [slot (world/slot! w (.id made) world/MAIN)
+            l (match (get (.looks p) (.id made)) (Some [x] x)
+                (None [] (let [x (alloc/box! (malloc-allocator) Look (zeroed Look))] (set! (field p looks) (.id made) x) x)))]
+        (engine/ready! e slot world/PLAIN)
+        (begins-ready! e)
+        (let [now (+ (.compiled e) (.checked e)) r (run/results-of w WATCHER) h (world/home-of drawing)]
+          ; what has no end is not begun again before something was edited
+          (unless (and (.late l) (= (.when-made l) now))
+            (forget-look! l)
+            (set! (.when-made l) now)
+            (let [s (save p)] (store! (cast (ptr i64) (lay-out! p s)) 0) (state/free-saved! s))
+            (let [first (get (.spots h) 0) stride (.stride first)]
+              (store! (index r run/TEST-LIST) (.begun h))
+              (store! (index r (+ run/TEST-LIST 1)) (.generations h))
+              (store! (index r (+ run/TEST-LIST 2)) (.base first))
+              (store! (index r (+ run/TEST-LIST 3)) stride)
+              (let [how (watcher! e slot run/DRAW DRAW-TIME) at (index (cast (ptr i8) r) (* 8 run/RECORDS)) a (malloc-allocator)]
+                (cond
+                  (= how run/LATE) (do (set! (.late l) true) (say! l "its picture has no end"))
+                  (= how run/DIED) (say! l (if (!= (run/ended-by (.q e) WATCHER) 0) "its picture came to a wrong place in memory" (format a "its picture stops: {}" (stopped-with e r))))
+                  :else
+                    (let [count (load (cast (ptr i64) (index at 8)))]
+                      (if (> count run/MOST-SHOWN) (say! l (format a "its picture is of {} things, and {} are the most" count run/MOST-SHOWN))
+                          (do (set! (.kept l) (state/kept-from inputs/DRAWING h (schema-of h) at (+ run/HEAD (* count (+ 8 stride)))))
+                              (set! (.home l) (state/as-home (field l kept)))
+                              (set! (.there l) true))))))))))))
+  (do))
+(defn say! [(l (ptr Look)) (why String)] (-> void) (set! (.why l) why))
+;;; Why the process that watches stopped: a `halt` in its own words.
+(defn stopped-with [(e (ptr Engine)) (r (ptr i64))] (-> String)
+  (let [why (load (index r (+ 32 world/STOP-WHY))) q (base/find-id (.b e) (cast u64 (load (index r (+ 32 world/STOP-PART))))) node (load (index r (+ 32 world/STOP-NODE)))]
+    (if (and (= why world/SAID) (and (base/there? q) (< node (tree/size (.tree q))))) (.name (tree/node (.tree q) node)) (world/stop-text why))))
+(defn forget-look! [(l (ptr Look))] (-> void)
+  (when (.there l)
+    (state/let-kept-go! (field l kept))
+    (free! (field (field l home) spots)))
+  (set! (.there l) false) (set! (.late l) false) (set! (.why l) ""))
+
 (defn begins-ready! [(e (ptr Engine))] (-> void)
   (for [q (.parts (.b e))] (when (held? q) (engine/ready! e (world/slot! (.w e) (.id q) world/BEGIN) world/PLAIN))))
-(defn watcher! [(e (ptr Engine)) (slot i64) (todo i64)] (-> void)
+(defn watcher! [(e (ptr Engine)) (slot i64) (todo i64) (most i64)] (-> i64)
   (store! (run/box-word* (.w e) WATCHER run/SLOT) slot)
   (store! (run/box-word* (.w e) WATCHER run/HOW) world/PLAIN)
   (run/tell! (.q e) WATCHER todo)
-  (when (= (run/wait! (.q e) WATCHER WATCH-TIME) run/LATE) (run/end! (.q e) WATCHER))
-  (do))
+  (let [how (run/wait! (.q e) WATCHER most)]
+    (when (= how run/LATE) (run/end! (.q e) WATCHER))
+    how))
 
-;;; Lays out what frame `n` began with, and then its input, for a process to take up.
-(defn give-frame! [(p (ptr Program)) (n i64)] (-> void)
-  (let [e (.e p) (mut at) (+ (.at (.w e)) world/SAVED) s (get (.past p) n)]
+;;; Lays out a state that was saved, for a process to take up. Gives where the 0 after it goes.
+(defn lay-out! [(p (ptr Program)) (s (ptr Saved))] (-> i64)
+  (let [e (.e p) (mut at) (+ (.at (.w e)) world/SAVED)]
     (for [i (range 0 (len (.all s)))]
       (let [one (elem (field s all) i) q (base/find-id (.b e) (.part one))]
         ; only what is where it was: the rest begins anew
@@ -346,8 +424,12 @@
               (set! from (+ from (.size x)))
               (set! at (+ at 16 (& (+ (.size x) 7) -8))))
             (free! (mut pieces))))))
-    (store! (cast (ptr i64) at) 0)
-    (set! at (+ at 8))
+    at))
+
+;;; Lays out what frame `n` began with, and then its input, for a process to take up.
+(defn give-frame! [(p (ptr Program)) (n i64)] (-> void)
+  (let [(mut at) (+ (lay-out! p (get (.past p) n)) 8)]
+    (store! (cast (ptr i64) (- at 8)) 0)
     (let [(mut l) (inputs/writes (cells p) (get (.inputs p) n))]
       (for [x l]
         (store! (cast (ptr i64) at) (.at x))

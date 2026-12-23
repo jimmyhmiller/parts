@@ -115,7 +115,7 @@
   (k/MATCHING "matching" #\m "(matching ?)" "matching @")
   (k/LOOKS "" #\- "" "0*")
   (k/HANDS "" #\- "" "0*")
-  (k/HAND "hand" #\l "(hand drag ?)" "@ 0 / > 1*")
+  (k/HAND "hand" #\l "(hand ? ?)" "hand 0 to change 1,")
   (k/CHECKS "" #\- "" "0*")
   (k/CHECK "check" #\m "(check ?)" "wrong : @")
   (k/GAP "gap" #\m "(gap ?)" "unfinished : @")

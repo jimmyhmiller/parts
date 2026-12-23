@@ -14,7 +14,16 @@
             (if (and (not done) (<= x (the 0)))
               (do (set gives (if some (mix was (the 1) (/ (- x before) (- (the 0) before))) (the 1))) (set done yes)))
             (set before (the 0)) (set was (the 1)) (set some yes))
-          (if done gives was)))))))
+          (if done gives was)))))
+  (looks
+    (var x 0.0)
+    (while (< x 20.0)
+      (do
+        (draw-line (at (+ 10.0 (* 10.0 x)) (- 110.0 (* 100.0 (this x)))) (at (+ 15.0 (* 10.0 x)) (- 110.0 (* 100.0 (this (+ x 0.5))))) 2.0 (rgb 0.25 0.46 0.77))
+        (set x (+ x 0.5))))
+    (for-each point-of 0 (draw-disc (at (+ 10.0 (* 10.0 (the 0))) (- 110.0 (* 100.0 (the 1)))) 4.0 (rgb 0.6 0.2 0.14))))
+  (hands
+    (for-each point-of 0 (hand (at (+ 10.0 (* 10.0 (the 0))) (- 110.0 (* 100.0 (the 1)))) (the 0) (the 1))))))
 
 (part hearing (curve (point-of 0.0 1.0) (point-of 10.0 0.8) (point-of 20.0 0.0)))
 (part flat (curve (point-of 5.0 3.0)))

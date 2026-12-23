@@ -169,7 +169,7 @@
                 (for [j (range 1 (len kids))] (set! x (tree/add! t n [x (get kids j)])))
                 x)
               (if (failed? r) tree/NONE (tree/add! t n (slice kids)))))
-      (and (>= kind 0) (!= kind k/CALL) (!= kind k/MAKE) (!= kind k/REF) (!= kind k/OP)) (if (and (!= kind k/MEANS) (!= kind k/CHECKS)) (plain! r kind (mut kids))
+      (and (>= kind 0) (!= kind k/CALL) (!= kind k/MAKE) (!= kind k/REF) (!= kind k/OP)) (if (not (k/holds-template? kind)) (plain! r kind (mut kids))
         (do (let [was (.template r)] (set! (.template r) true) (let [x (plain! r kind (mut kids))] (set! (.template r) was) x))))
       :else
         (let [make (or (= (peek! r) #\:) (= kind k/MAKE) (contains? w "."))

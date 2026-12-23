@@ -1,0 +1,45 @@
+; Kinds that say how their parts are drawn, and what can be dragged in the picture.
+
+; a number that depends on another, by points with straight lines between them
+(part Curve (kind
+  (holds
+    (form curve :slots "k:point-of*" :looks "0*" :new "(curve)" :is "part" :says "a number that depends on another, by points")
+    (form point-of :slots "e e" :looks "at 0 : 1" :new "(point-of ? ?)" :typed "at" :place "l" :says "a point of a curve"))
+  (means
+    (gives call
+      (function (params (param x number)) number
+        (do
+          (var before 0.0) (var was 0.0) (var gives 0.0) (var some no) (var done no)
+          (for-each point-of 0
+            (if (and (not done) (<= x (the 0)))
+              (do (set gives (if some (mix was (the 1) (/ (- x before) (- (the 0) before))) (the 1))) (set done yes)))
+            (set before (the 0)) (set was (the 1)) (set some yes))
+          (if done gives was)))))
+  (looks
+    (var x 0.0)
+    (while (< x 20.0)
+      (do
+        (draw-line (at (+ 10.0 (* 10.0 x)) (- 110.0 (* 100.0 (this x)))) (at (+ 15.0 (* 10.0 x)) (- 110.0 (* 100.0 (this (+ x 0.5))))) 2.0 (rgb 0.25 0.46 0.77))
+        (set x (+ x 0.5))))
+    (for-each point-of 0 (draw-disc (at (+ 10.0 (* 10.0 (the 0))) (- 110.0 (* 100.0 (the 1)))) 4.0 (rgb 0.6 0.2 0.14))))
+  (hands
+    (for-each point-of 0 (hand (at (+ 10.0 (* 10.0 (the 0))) (- 110.0 (* 100.0 (the 1)))) (the 0) (the 1))))))
+
+(part hearing (curve (point-of 0.0 1.0) (point-of 10.0 0.8) (point-of 20.0 0.0)))
+(part flat (curve (point-of 5.0 3.0)))
+
+
+; a number that is turned to, and one that is counted
+(part Dial (kind
+  (holds
+    (form dial :slots "e e" :looks "turned 0 of 1" :new "(dial ? ?)" :is "part" :says "a dial"))
+  (means (gives call (function (params) number (the 0))))
+  (looks
+    (draw-ring (at 60.0 60.0) 50.0 (rgb 0.3 0.3 0.3))
+    (draw-line (at 60.0 60.0) (+ (at 60.0 60.0) (* (direction (the 0)) 50.0)) 2.0 (rgb 0.3 0.3 0.3))
+    (var i 0)
+    (while (< i (the 1)) (do (draw-disc (at (+ 10.0 (* 12.0 (number-of i))) 130.0) 4.0 (rgb 0.3 0.3 0.3)) (set i (+ i 1)))))
+  (hands
+    (hand (+ (at 60.0 60.0) (* (direction (the 0)) 50.0)) (the 0))
+    (hand (at (+ 10.0 (* 12.0 (number-of (the 1)))) 130.0) (the 1)))))
+(part knob (dial 0.0 5))

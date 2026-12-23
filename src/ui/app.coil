@@ -17,6 +17,7 @@
 (import "parts.base" :as base :use [Part])
 (import "parts.complete" :as complete :use [Candidate])
 (import "parts.sketch" :as sketch :use [Lesson])
+(import "parts.hands" :as hands)
 (import "parts.edit" :as edit :use [Edit])
 (import "parts.engine" :as engine :use [Engine])
 (import "parts.kinds" :as k)
@@ -42,13 +43,13 @@
 ;;; A part on the canvas; the program's own picture has part 0.
 (defstruct Card [(part (ptr Part)) (x f32) (y f32) (ed (ptr Edit)) (tree (ptr tree/Tree)) (boxes Boxes) (w f32) (h f32) (old bool)])
 
-(const NOTHING 0) (const PAN 1) (const CARD 2) (const SLIDER 3)
+(const NOTHING 0) (const PAN 1) (const CARD 2) (const SLIDER 3) (const HAND 4)
 
 (defstruct Window
   [(e (ptr Engine)) (g (ptr Program)) (t (ptr box/Texts)) (ready bool)
    (cards (ArrayList Card)) (focus i64)                       ; the last card is on top; -1 for none
    (cam Camera) (w f32) (h f32)
-   (drag i64) (px f32) (py f32)
+   (drag i64) (px f32) (py f32) (hand hands/Drag)
    (playing bool) (again bool) (held i64) (pressed i64) (mx f32) (my f32) (then f64)
    (searching bool) (query StringBuilder) (found (ArrayList Found)) (chosen i64)
    (naming bool) (name StringBuilder)
@@ -67,7 +68,7 @@
 (defn window [(e (ptr Engine))] (-> Window)
   (let [a (malloc-allocator)]
     (Window :e e :g (program/program e) :t (cast (ptr box/Texts) 0) :ready false :cards (ArrayList::new [Card] a) :focus -1
-            :cam (camera/camera-new) :w 1280.0 :h 800.0 :drag NOTHING :px 0.0 :py 0.0 :playing false :again false :held 0 :pressed 0 :mx 0.0 :my 0.0 :then 0.0
+            :cam (camera/camera-new) :w 1280.0 :h 800.0 :drag NOTHING :px 0.0 :py 0.0 :hand (hands/none) :playing false :again false :held 0 :pressed 0 :mx 0.0 :my 0.0 :then 0.0
             :searching false :query (StringBuilder::new a) :found (ArrayList::new [Found] a) :chosen 0 :naming false :name (StringBuilder::new a)
             :offers (ArrayList::new [Candidate] a) :offered 0 :edited "" :compiled 0 :carried 0 :ran 0 :tests 0 :failed 0 :took 0.0
             :live 0.0 :unsaved false :touched 0.0 :resting true :says "")))
@@ -527,6 +528,53 @@
                     (in-card! w c lx ly clicks m))))))))
 
 (defn in-card! [(w (ptr Window)) (c (ptr Card)) (x f32) (y f32) (clicks i64) (m Mods)] (-> void)
+  (unless (take-hand! w c x y) (in-words! w c x y clicks m)))
+
+;;; ---- dragging in the picture of a part -------------------------------------------------------
+
+(const REACH 12.0)       ; how near to a hand it is taken
+(const STRIDE 20.0)      ; how far it goes at a time
+;;; Where the picture in a card is; -1 if it has none.
+(defn picture-in [(c (ptr Card))] (-> i64) (block :at (for [i (range 0 (len (.all (.boxes c))))] (when (= (.kind (box/box (field c boxes) i)) box/PICTURE) (return-from :at i))) -1))
+(defn take-hand! [(w (ptr Window)) (c (ptr Card)) (x f32) (y f32)] (-> bool)
+  (let [i (picture-in c)]
+    (if (< i 0) false
+        (let [q (box/box (field c boxes) i) hand (hands/nearest (.g w) (.part c) (cast f64 (- x (.x q))) (cast f64 (- y (.y q))) REACH)]
+          (if (< hand 0) false
+              (do
+                ; what was being typed counts first
+                (to-spot! w (.at (.ed c)))
+                (match (hands/drag! (.g w) (.part c) hand)
+                  (None [] (do (set! (.says w) "what this would change is not written as numbers") (set! (.drag w) NOTHING)))
+                  (Some [d] (do (set! (.hand w) d) (set! (.drag w) HAND))))
+                true))))))
+
+;;; Brings the hand that is dragged to a place in its card, or as near as it can go.
+(defn pull! [(w (ptr Window)) (x f32) (y f32)] (-> void)
+  (let [d (field w hand) p (.part d) (mut left) 32 (mut uids) (ArrayList::new [i64] (malloc-allocator)) (mut to) (ArrayList::new [f64] (malloc-allocator))]
+    (for [v (.ways d)] (push! (mut uids) (.uid v)))
+    (while (> left 0)
+      (set! left (- left 1))
+      (let [c (card-at w (.focus w)) i (picture-in c) from (hands/place (.g w) p (.hand d))]
+        (if (or (< i 0) (not (.there from))) (set! left 0)
+            (let [q (box/box (field c boxes) i) 
+                  ; no further than a picture goes: out of sight it could not be taken again
+                  dx (- (cast f64 (max 0.0 (min picture/WIDE (- x (+ (.x c) (.x q)))))) (.x from)) dy (- (cast f64 (max 0.0 (min picture/HIGH (- y (+ (.y c) (.y q)))))) (.y from)) far (hands/size (hands/longer dx dy)) part (if (> far STRIDE) (/ STRIDE far) 1.0)]
+              (clear! (mut to))
+              ; a long way goes in short steps, for what is known of how it moves holds only near where it is
+              (if (or (< far 0.7) (not (hands/solve! d (* part dx) (* part dy) (mut to)))) (set! left 0)
+                  (do
+                    (edit/say-numbers! (.ed c) (mut uids) (mut to) (.began d))
+                    (set! (.began d) true)
+                    (changed! w (.focus w))
+                    (let [now (hands/place (.g w) p (.hand d))]
+                      (if (.there now) (hands/learn! d (mut to) from now) (set! left 0)))))))))
+    (free! (mut uids)) (free! (mut to))))
+(defn let-go! [(w (ptr Window))] (-> void)
+  (when (= (.drag w) HAND) (hands/free-drag! (field w hand)))
+  (set! (.drag w) NOTHING))
+
+(defn in-words! [(w (ptr Window)) (c (ptr Card)) (x f32) (y f32) (clicks i64) (m Mods)] (-> void)
   (let [b (field c boxes) a (box/hit b x y true) p (.part c)]
     (if (>= a 0)
         (if (>= (.act (box/box b a)) card/ROW-ACT) (pick! w p (- (.act (box/box b a)) card/ROW-ACT)) (case (.act (box/box b a))
@@ -566,6 +614,7 @@
       PAN (set! (.cam w) (camera/pan-by (.cam w) dx dy))
       CARD (when (>= (.focus w) 0) (let [c (card-at w (.focus w))] (set! (.x c) (+ (.x c) (/ dx z))) (set! (.y c) (+ (.y c) (/ dy z))) (set! (.unsaved w) true)))
       SLIDER (slide! w x)
+      HAND (when (>= (.focus w) 0) (let [q (camera/screen-to-world (.cam w) x y)] (pull! w (.x q) (.y q))))
       (do))
     (set! (.px w) x) (set! (.py w) y)
     (for [c (.cards w)]
@@ -741,9 +790,9 @@
         y (+ 18.0 (say! w s state box/SANS 13.0 x 28.0 (cond (.any (.stop g)) card/WRONG (.playing w) card/GOOD :else card/DIM)))]
     (say! w s (.says w) box/SANS 13.0 y 28.0 card/WRONG)
     (String::free! a state)
-    (let [says (if (= (len (.edited w)) 0) (format a "{} test{}, {}" (.tests w) (if (= (.tests w) 1) "" "s") (if (= (.failed w) 0) "all pass" "not all pass"))
-                   (format a "last edit: {}, {} compiled in {:.1} ms{}, {} of {} tests ran, {}" (.edited w) (.compiled w) (* 1000.0 (.took w)) (if (= (.carried w) 0) "" (format a ", {} rows carried over" (.carried w))) (.ran w) (.tests w)
-                     (if (= (.failed w) 0) "all pass" "not all pass")))]
+    (let [says (if (= (len (.edited w)) 0) (if (= (.tests w) 0) (text/copy "no tests yet") (format a "{} test{}, {}" (.tests w) (if (= (.tests w) 1) "" "s") (if (= (.failed w) 0) "all pass" "not all pass")))
+                   (let [carried (if (= (.carried w) 0) "" (format a ", {} rows carried over" (.carried w))) ran (if (= (.tests w) 0) "no tests yet" (format a "{} of {} tests ran, {}" (.ran w) (.tests w) (if (= (.failed w) 0) "all pass" "not all pass")))]
+                     (format a "last edit: {}, {} compiled in {:.1} ms{}, {}" (.edited w) (.compiled w) (* 1000.0 (.took w)) carried ran)))]
       (say! w s says box/SANS 13.0 (- (.w w) (+ 18.0 (.width (box/shaped (.t w) says box/SANS 13.0)))) 28.0 (if (= (.failed w) 0) card/DIM card/WRONG))
       (String::free! a says)))
   (do))
@@ -843,7 +892,7 @@
       (when (.ready w)
         (match event
           (PointerDown [x y button clicks mods] (match button (Left [] (down! w x y clicks mods)) (_ (do (set! (.drag w) PAN) (set! (.px w) x) (set! (.py w) y)))))
-          (PointerUp [x y button mods] (do (set! (.drag w) NOTHING) (set! (.held w) (& (.held w) 47))))
+          (PointerUp [x y button mods] (do (let-go! w) (set! (.held w) (& (.held w) 47))))
           (PointerMove [x y dragging mods] (moved! w x y))
           (Scroll [x y dx dy precise mods]
             (set! (.cam w) (if (.command mods) (camera/zoom-at (.cam w) x y (camera/wheel-zoom-factor dy)) (camera/pan-by (.cam w) dx dy))))
@@ -884,7 +933,7 @@
           (let [c (card-at w i)]
             (if (view? c) (picture! w s c)
                 (let [mine (d/scene-push-transform! (mut s) (d/affine-translate (.x c) (.y c)))]
-                  (box/paint! (field c boxes) s)
+                  (card/paint! (field c boxes) s (.g w) (.part c))
                   (d/scene-pop-transform! (mut s) mine)
                   (do)))))
         (d/scene-pop-transform! (mut s) before))

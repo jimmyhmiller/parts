@@ -308,12 +308,15 @@
       (if (> (deep b p) 8) (do (base/fault! (field p faults) (.uid (tree/node (.tree p) (base/root p))) "what it means is of a kind, and so on without end" false) (do))
           (let [(mut bad) (ArrayList::new [means/Said] (malloc-allocator))]
             (means/meaning! kind p (mut l) (mut bad))
-            (for [x bad]
-              (base/fault! (field p faults) (.uid (tree/node (.tree p) (base/root p)))
-                           (format (malloc-allocator) "what `{}` means cannot be made of this: {}" (.name kind) (.says x)) (.gap x)))
+            (cannot! p kind (mut bad) "means")
             (free! (mut bad)))))
     ; as long as something cannot be made, what was made last stays
     (when (or (.gone p) (or (.gone kind) (= (len (.faults p)) 0)))
+    (unless (or (.gone p) (.gone kind))
+      (let [(mut bad) (ArrayList::new [means/Said] (malloc-allocator))]
+        (means/drawn! kind p (mut l) (mut bad))
+        (cannot! p kind (mut bad) "draws")
+        (free! (mut bad))))
     (for [m l]
       (let [old (base/find-id b (base/made-id (.id p) (.role m)))]
         (cond (not (base/there? old)) (touch! e (base/add-made! b p (.role m) (.tree m)))
@@ -325,6 +328,15 @@
         (when (and (= (.made-by q) (.id p)) (and (not (.gone q)) (block :no (for [m l] (when (= (.role m) (.role q)) (return-from :no false))) true)))
           (set-gone! e q true)))))
     (free! (mut l))))
+;;; Says of a part what its kind cannot make of it.
+(defn cannot! [(p (ptr Part)) (kind (ptr Part)) (bad (ptr (ArrayList means/Said))) (what String)] (-> void)
+  (for [i (range 0 (len bad))]
+    (let [x (get bad i)]
+      ; the same can be so of each thing that it goes through
+      (unless (block :said (for [j (range 0 i)] (when (= (.says (get bad j)) (.says x)) (return-from :said true))) false)
+        (base/fault! (field p faults) (.uid (tree/node (.tree p) (base/root p)))
+                     (format (malloc-allocator) "what `{}` {} cannot be made of this: {}" (.name kind) what (.says x)) (.gap x)))))
+  (do))
 ;;; How many kinds have made what a part is.
 (defn deep [(b (ptr Base)) (p (ptr Part))] (-> i64) (let [(mut n) 0 (mut q) p] (while (!= (.made-by q) 0) (set! q (base/find-id b (.made-by q))) (set! n (+ n 1))) n))
 

@@ -76,6 +76,9 @@
 (part draw-words 0000000000001048
   (function (params (param at point) (param height number) (param words text) (param c color)) nothing
     (add drawing (mark :what (figure.words) :at at :size height :words words :color c))))
+; where something is that can be dragged in the picture of a part, for its kind's `hands`
+(part place-hand 000000000000104a
+  (function (params (param at point)) nothing (add drawing (mark :what (figure.ring) :at at))))
 (part draw-number 0000000000001049
   (function (params (param at point) (param height number) (param value number) (param c color)) nothing
     (add drawing (mark :what (figure.digits) :at at :size height :value value :color c))))

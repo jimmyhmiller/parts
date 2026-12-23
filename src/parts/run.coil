@@ -43,6 +43,8 @@
 (const TAKE-UP 3)        ; have the state that is saved for its own, then as RUN
 (const TAKE-UP-FRAME 4)  ; the same, but run the function in FROM first and then take up what is saved after the state
 
+(const DRAW 5)           ; as TAKE-UP, and then copies the collection that is listed to its results
+
 (const RESULTS-EACH (* 12 world/MB))
 
 (defstruct Box [(wake-in i32) (wake-out i32) (done-in i32) (done-out i32)])
@@ -134,6 +136,7 @@
                             (take-up! w at))
                           (run-slot! w (load (box-word* w n SLOT)) (load (box-word* w n HOW))))
         TAKE-UP (do (own-state! w) (take-up! w (+ (.at w) world/SAVED)) (run-slot! w (load (box-word* w n SLOT)) (load (box-word* w n HOW))))
+        DRAW (do (own-state! w) (take-up! w (+ (.at w) world/SAVED)) (run-slot! w (load (box-word* w n SLOT)) (load (box-word* w n HOW))) (show! w n))
         TESTS (tests! w n)
         (panic "a process was told to do something unknown"))
       (finish-command! w n))))
@@ -212,6 +215,23 @@
       (store! (index r counted) (- at counted 1)))
     (store! (box-word* w n HOW) at)
     (store! (box-word* w n FROM) (+ 1 (load (box-word* w n FROM))))))
+
+;;; ---- what was drawn ------------------------------------------------------------------------------
+
+;;; Where the collection is, from word TEST-LIST on: what is before its rows, their
+;;; generations, the first of them, and how far the next is. It is copied to RECORDS as it is
+;;; when it is saved: its head, the generations, the rows. The head says how many there were;
+;;; of more than MOST-SHOWN none is copied.
+(const MOST-SHOWN 8192)
+(const HEAD 32)
+(defn show! [(w (ptr World)) (n i64)] (-> void)
+  (let [r (results-of w n) head (load (index r TEST-LIST)) generations (load (index r (+ TEST-LIST 1))) rows (load (index r (+ TEST-LIST 2))) stride (load (index r (+ TEST-LIST 3)))
+        count (load (cast (ptr i64) (+ head 8))) to (index (cast (ptr i8) r) (* 8 RECORDS))]
+    (libc/memcpy to (cast (ptr i8) head) HEAD)
+    (when (<= count MOST-SHOWN)
+      (libc/memcpy (index to HEAD) (cast (ptr i8) generations) (* 8 count))
+      (libc/memcpy (index to (+ HEAD (* 8 count))) (cast (ptr i8) rows) (* stride count)))
+    (do)))
 
 ;;; ---- the state, saved --------------------------------------------------------------------------
 

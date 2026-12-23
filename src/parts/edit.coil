@@ -247,8 +247,7 @@
 
 ;;; Whether node `i` is in what a kind means or checks.
 (defn templated? [(e (ptr Edit)) (i i64)] (-> bool)
-  (let [(mut x) i] (while (and (!= x tree/NONE) (not (template-in? (kind e x)))) (set! x (up e x))) (!= x tree/NONE)))
-(defn template-in? [(what i64)] (-> bool) (or (= what k/MEANS) (= what k/CHECKS)))
+  (let [(mut x) i] (while (and (!= x tree/NONE) (not (k/holds-template? (kind e x)))) (set! x (up e x))) (!= x tree/NONE)))
 (defn applied? [(e (ptr Edit)) (i i64)] (-> bool)
   (or (= (kind e i) k/CALL) (or (= (kind e i) k/MAKE) (and (= (kind e i) k/OP) (= (looks/op-form (.whole (node e i))) looks/APPLIED)))))
 
@@ -381,8 +380,9 @@
           (for [c (range 0 (tree/kid-count (.tree p) (base/root p)))]
             (let [x (tree/kid (.tree p) (base/root p) c)] (when (= (.name (tree/node (.tree p) x)) (sub w (+ dot 1) (len w))) (set! v x))))
           (with-gives! e (named! e k/MAKE w) (.tree p) v))
-      ; `@(` in a template: what is made is of what it is at
-      applied (let [x (named! e (if (= w "@") k/MAKE k/CALL) w)] (when (= w "@") (add! e x (hole! e))) x)
+      ; what it takes is not known: a place for the first, which goes if `)` follows. `@(` in a
+      ; template makes what it is at
+      applied (let [x (named! e (if (= w "@") k/MAKE k/CALL) w)] (add! e x (hole! e)) x)
       :else (named! e k/REF w))))
 
 ;;; `Figure.disc`: whether it names a variant of a choice
@@ -1175,7 +1175,7 @@
 
 ;;; "" for a tree in which everything is where it can be; or what is not.
 (defn trouble [(t (ptr Tree)) (i i64) (inside bool)] (-> String)
-  (let [n (tree/node t i) template (or inside (template-in? (.kind n))) (mut need) 0 a (malloc-allocator)]
+  (let [n (tree/node t i) template (or inside (k/holds-template? (.kind n))) (mut need) 0 a (malloc-allocator)]
     (block :all
       (for [s (split (.slots (k/kind (.kind n))) " ")] (when (and (> (len s) 0) (not (or (ends-with? s "*") (ends-with? s "?")))) (set! need (+ need 1))))
       (when (< (.kids n) need) (return-from :all (format a "a `{}` has {} of the {} things it needs" (k/kind-name (.kind n)) (.kids n) need)))
@@ -1186,3 +1186,20 @@
           (when (!= (tree/parent t x) i) (return-from :all "a node does not know its parent"))
           (let [w (trouble t x template)] (when (> (len w) 0) (return-from :all w)))))
       "")))
+
+;;; ---- numbers that are dragged -----------------------------------------------------------------
+
+(defn say-number! [(n (ptr Node)) (to f64)] (-> void) (if (= (.kind n) k/INT) (set! (.whole n) (cast i64 to)) (set! (.num n) to)))
+;;; Has these numbers be others. `more`: this goes on with what the last edit did, and is undone with it.
+(defn say-numbers! [(e (ptr Edit)) (uids (ptr (ArrayList i64))) (to (ptr (ArrayList f64))) (more bool)] (-> void)
+  (begin! e)
+  (for [i (range 0 (len uids))]
+    (for [j (range 0 (len (.nodes (.d e))))]
+      (let [n (elem (field (field e d) nodes) j)]
+        (when (and (= (.uid n) (get uids i)) (or (= (.kind n) k/INT) (= (.kind n) k/NUM))) (say-number! n (get to i)) (set! (.dirty e) true)))))
+  (let [did (.dirty e)]
+    (end! e)
+    (when (and more (and did (> (len (.past e)) 1)))
+      (tree/free-tree! (.tree (get (.past e) (- (len (.past e)) 1))))
+      (pop! (field e past))
+      (do))))

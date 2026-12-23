@@ -251,8 +251,26 @@ said for a kind whose type is a choice: its cards show how many are in each stat
 - What a kind makes can itself be of a kind, up to eight deep.
 - One difference to the built-in machine: the field that a machine is in can be written directly.
 
-**Not built:** *Looks* and *Hands* with steps of their own, and so the helper process that they
-would run in. A kind that has them is reported as wrong. Pipeline is still built in.
+**Looks and Hands are built (23 December 2026).** `examples/curve.parts` has two kinds with them.
+
+- **Looks** is a template as *Means* is, of steps that draw: `(for-each point-of 0 (draw-disc …))`.
+  What they come to is a function, so a look can use whatever the language has, and `this` in it
+  is the part: a curve is drawn by calling it. The card is as large as what is drawn, from 0, 0 to
+  the right and down. Under it the part is written as any other is.
+- **Hands** says of each hand where it is and which numbers of the part it changes:
+  `(hand (at (* 10.0 (the 0)) 20.0) (the 0))`. Nobody writes the way back from the pointer to
+  the numbers. The engine changes each number a little, sees how the hand moves, and solves for
+  where the pointer is; a hand that cannot get there goes as near as it can. Numbers are written
+  as finely as a point on the canvas tells apart. One drag is one step to undo.
+- What is written as something else than a number, `x + 1`, is not changed.
+- **Both run in the process that watches**, with the state as it is now and a quarter of a second
+  at most. A look that has no end, stops, crashes or is unfinished takes only the picture away; the
+  card says why, and the part is edited, compiled and tested as before. What a look cannot be made
+  of never holds up what the part means.
+
+**Not built:** what keys do in a picture and what completion offers there, as *Hands* of a kind.
+*Lives* beyond a choice's states: a look reads the state, but is not told which values the part was
+last used with. Pipeline is still built in.
 
 **The proof:** Machine and Pipeline must end up written as kinds. If they need private hooks,
 the kind system is not good enough.

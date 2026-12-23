@@ -16,6 +16,7 @@
 (import "vl.platform.path" :as path)
 
 (const TEXT 0) (const ROW 1) (const COLUMN 2) (const GRID 3) (const FRACTION 4) (const ROOT 5) (const SPACE 6)
+(const PICTURE 7)       ; room for what somebody else draws there (ui.picture)
 
 (const SANS 0) (const BOLD 1) (const SERIF 2) (const ITALIC 3) (const MONO 4) (const MEDIUM 5)
 
@@ -101,6 +102,7 @@
 (defn write! [(b (ptr Boxes)) (s String) (face i64) (size f32) (c Color)] (-> i64)
   (let [i (add! b TEXT) x (box b i)] (set! (.text x) (if (= (len s) 0) "" (own! b (String::copy (malloc-allocator) (cast (slice u8) s))))) (set! (.face x) face) (set! (.size x) size) (set! (.color x) c) i))
 (defn space! [(b (ptr Boxes)) (w f32) (h f32)] (-> i64) (let [i (add! b SPACE)] (set! (.w (box b i)) w) (set! (.h (box b i)) h) i))
+(defn picture! [(b (ptr Boxes)) (w f32) (h f32)] (-> i64) (let [i (add! b PICTURE)] (set! (.w (box b i)) w) (set! (.h (box b i)) h) i))
 (defn pad! [(b (ptr Boxes)) (i i64) (x f32) (y f32)] (-> void)
   (let [q (box b i)] (set! (.left q) x) (set! (.right q) x) (set! (.top q) y) (set! (.bottom q) y)))
 
@@ -139,6 +141,7 @@
                  (set! w (+ 8.0 (larger (.w a) (.w z)))) (set! up (+ (.h a) 3.0 axis)) (set! down (- (+ (.h z) 3.0) axis)))
       ROOT (let [a (box b (.first q))] (set! w (+ (.w a) 15.0)) (set! up (+ (.base a) 4.0)) (set! down (- (.h a) (.base a))))
       SPACE (do (set! w (.w q)) (set! up (.h q)))
+      PICTURE (do (set! w (.w q)) (set! up (.h q)))
       (do))
     (set! (.w q) (larger (.min-w q) (+ w (.left q) (.right q))))
     (set! (.base q) (+ up (.top q)))

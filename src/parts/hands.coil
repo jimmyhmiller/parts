@@ -1,0 +1,120 @@
+;;; What can be dragged in the picture of a part.
+;;;
+;;; A kind says of each hand only where it is, and which numbers of the part it is there to
+;;; change: `(hand PLACE (the 0) (the 1))`. How those have to change for the hand to come to
+;;; where the pointer is, is found out: each is changed a little, which shows how the hand moves with
+;;; it, and from that follows how far each has to go. What it did then corrects that knowledge.
+;;; Where no numbers bring it to the pointer, it goes as near as it can.
+(module parts.hands)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.math" :use [max min])
+(import "parts.kinds" :as k)
+(import "parts.tree" :as tree :use [Tree])
+(import "parts.base" :as base :use [Part])
+(import "parts.engine" :as engine)
+(import "parts.means" :as means)
+(import "parts.program" :as program :use [Program])
+(import "parts.edit" :as edit :use [Edit])
+
+;;; One of the numbers: which node it is, what it is, how fine it is said, and how far the hand
+;;; goes to the right and down if it is one more.
+(defstruct Way [(uid i64) (whole bool) (now f64) (fine f64) (right f64) (down f64)])
+(defstruct Drag [(part (ptr Part)) (hand i64) (ways (ArrayList Way)) (began bool)])
+(defn none [] (-> Drag) (Drag :part (base/no-part) :hand -1 :ways (ArrayList::new [Way] (malloc-allocator)) :began false))
+
+(defstruct Place [(there bool) (x f64) (y f64)])
+(defn nowhere [] (-> Place) (Place :there false :x 0.0 :y 0.0))
+
+;;; Where hand `hand` of a part is in its picture, as that was last made.
+(defn place [(g (ptr Program)) (p (ptr Part)) (hand i64)] (-> Place)
+  (if (>= hand (program/hand-count g p)) (nowhere) (Place :there true :x (program/hand-at g p hand 0) :y (program/hand-at g p hand 1))))
+
+;;; The hand of a part that is nearest to a place in its picture, not further than `far`; -1 if none is.
+(defn nearest [(g (ptr Program)) (p (ptr Part)) (x f64) (y f64) (far f64)] (-> i64)
+  (let [(mut best) -1 (mut least) (* far far)]
+    (for [i (range 0 (program/hand-count g p))]
+      (let [h (place g p i) dx (- (.x h) x) dy (- (.y h) y) d (+ (* dx dx) (* dy dy))]
+        (when (<= d least) (set! least d) (set! best i))))
+    best))
+
+;;; Begins to drag a hand. None if it changes nothing: if what it is for is not written as numbers.
+(defn drag! [(g (ptr Program)) (p (ptr Part)) (hand i64)] (-> (Option Drag))
+  (let [b (.b (.e g)) kind (base/find-id b (k/owner-of (base/root-kind p))) (mut grips) (ArrayList::new [means/Grip] (malloc-allocator)) (mut ways) (ArrayList::new [Way] (malloc-allocator)) t (.tree p)]
+    (means/grips! kind p (mut grips))
+    (when (< hand (len grips))
+      (for [uid (.changes (get grips hand))]
+        (let [i (tree/find-uid t uid)]
+          (when (!= i tree/NONE)
+            (let [n (tree/node t i)]
+              (when (or (= (.kind n) k/NUM) (= (.kind n) k/INT))
+                (push! (mut ways) (Way :uid uid :whole (= (.kind n) k/INT) :now (if (= (.kind n) k/INT) (cast f64 (.whole n)) (.num n)) :fine 0.0 :right 0.0 :down 0.0))))))))
+    (for [x grips] (let [(mut c) (.changes x)] (free! (mut c))))
+    (free! (mut grips))
+    (let [from (place g p hand) (mut moves) false]
+      (when (.there from)
+        (for [i (range 0 (len ways))]
+          (let [w (elem (mut ways) i) step (if (.whole w) 1.0 (max 0.001 (* 0.001 (size (.now w))))) to (with! g p hand (.uid w) (+ (.now w) step))]
+            (with! g p hand (.uid w) (.now w))
+            (when (.there to)
+              (set! (.right w) (/ (- (.x to) (.x from)) step))
+              (set! (.down w) (/ (- (.y to) (.y from)) step))
+              (finer! w)
+              (when (or (!= (.right w) 0.0) (!= (.down w) 0.0)) (set! moves true))))))
+      (if moves (Some (Drag :part p :hand hand :ways ways :began false)) (do (free! (mut ways)) (None))))))
+(defn longer [(x f64) (y f64)] (-> f64) (if (> (size x) (size y)) x y))
+(defn size [(x f64)] (-> f64) (if (< x 0.0) (- x) x))
+
+;;; How fine a number is said: the first power of ten that moves the hand by no more than a point.
+(defn finer! [(w (ptr Way))] (-> void)
+  (let [far (max (size (.right w)) (size (.down w))) (mut fine) 1.0e6]
+    (when (> far 0.0)
+      (while (and (> (* fine far) 1.0001) (> fine 1.0e-9)) (set! fine (/ fine 10.0)))
+      (set! (.fine w) (if (and (.whole w) (< fine 1.0)) 1.0 fine)))))
+
+;;; Where the hand would be if one number were another. The part is changed for it, but nothing
+;;; that uses the part is looked at.
+(defn with! [(g (ptr Program)) (p (ptr Part)) (hand i64) (uid i64) (to f64)] (-> Place)
+  (let [old (.tree p) t (tree/same-tree old) i (tree/find-uid t uid)]
+    (edit/say-number! (elem (field t nodes) i) to)
+    (engine/replace! (.e g) p t)
+    (engine/settle! (.e g))
+    (tree/free-tree! old)
+    (program/draw-hands! g p)
+    (place g p hand)))
+
+;;; What each number has to be for the hand to go so far: of all ways, the one with the least
+;;; change. False if that is what they are.
+(defn solve! [(d (ptr Drag)) (dx f64) (dy f64) (out (ptr (ArrayList f64)))] (-> bool)
+  (let [(mut a) 0.0 (mut b) 0.0 (mut c) 0.0 (mut any) false]
+    ; a number counts by how far it moves the hand, not by its unit
+    (for [w (.ways d)]
+      (let [s (weight w)] (set! a (+ a (* s (.right w) (.right w)))) (set! b (+ b (* s (.right w) (.down w)))) (set! c (+ c (* s (.down w) (.down w))))))
+    ; a little more than there is keeps it from dividing by nothing where the hand can go one way only
+    (let [more (* 1.0e-6 (+ a c)) a1 (+ a more) c1 (+ c more) det (- (* a1 c1) (* b b)) u (/ (- (* c1 dx) (* b dy)) det) v (/ (- (* a1 dy) (* b dx)) det)]
+      (for [w (.ways d)]
+        (let [to (if (= (.fine w) 0.0) (.now w) (rounded (+ (.now w) (* (weight w) (+ (* (.right w) u) (* (.down w) v)))) (.fine w)))]
+          (when (!= to (.now w)) (set! any true))
+          (push! out to))))
+    any))
+(defn weight [(w Way)] (-> f64) (let [n (+ (* (.right w) (.right w)) (* (.down w) (.down w)))] (if (= n 0.0) 0.0 (/ 1.0 n))))
+(defn rounded [(x f64) (fine f64)] (-> f64)
+  (let [many (/ 1.0 fine) n (if (< fine 1.0) (* x (near many)) (/ x (near fine))) r (near n)] (if (< fine 1.0) (/ r (near many)) (* r (near fine)))))
+(defn near [(x f64)] (-> f64) (if (> (size x) 1.0e15) x (cast f64 (cast i64 (if (< x 0.0) (- x 0.5) (+ x 0.5))))))
+
+;;; What the numbers did: they were to bring the hand by `right` and `down`, and it went from
+;;; `from` to `to`. As little as can be is changed for that to be so.
+(defn learn! [(d (ptr Drag)) (new (ptr (ArrayList f64))) (from Place) (to Place)] (-> void)
+  (let [(mut all) 0.0 (mut ex) (- (.x to) (.x from)) (mut ey) (- (.y to) (.y from))]
+    (for [i (range 0 (len (.ways d)))]
+      (let [w (get (.ways d) i) by (- (get new i) (.now w)) s (weight w)]
+        (when (> s 0.0) (set! all (+ all (/ (* by by) s))))
+        (set! ex (- ex (* by (.right w)))) (set! ey (- ey (* by (.down w))))))
+    (for [i (range 0 (len (.ways d)))]
+      (let [w (elem (field d ways) i) by (- (get new i) (.now w)) s (weight (load w))]
+        (when (and (> all 0.0) (> s 0.0))
+          (set! (.right w) (+ (.right w) (/ (* ex (/ by s)) all)))
+          (set! (.down w) (+ (.down w) (/ (* ey (/ by s)) all))))
+        (set! (.now w) (get new i))))))
+
+(defn free-drag! [(d (ptr Drag))] (-> void) (free! (field d ways)))
