@@ -404,6 +404,12 @@
           (when (and (= (.kind x) k/FIELD) (block :none (for [g (range 0 (kid-count e make))] (when (= (.name (node e (kid e make g))) (.name x)) (return-from :none false))) true)) (return-from :found (.name x)))))
       "?")))
 
+;;; A line that was made with something in it to fill in, and none of that is.
+(defn bare-line? [(e (ptr Edit)) (x i64)] (-> bool)
+  (and (!= x tree/NONE)
+       (and (line? e x)
+            (and (= (.atom (k/kind (kind e x))) #\-)
+                 (block :bare (for [c (range 0 (kid-count e x))] (when (!= (kind e (kid e x c)) k/HOLE) (return-from :bare false))) (> (kid-count e x) 0))))))
 ;;; Where only a piece of something can be: a field, a variant, a pattern…
 (defn fill-inner! [(e (ptr Edit)) (i i64) (w String) (wanted String)] (-> void)
   (let [what (cond (= wanted "any") (cond (= w "yes") k/YES (= w "no") k/NO (= w "any") k/ANY :else k/IS) :else (k/first-for wanted))
@@ -414,7 +420,10 @@
                   :else (named! e what w))]
     (become! e i new)
     (fill-case! e new)
-    (to-first-gap! e new)))
+    (to-first-gap! e new)
+    ; it has no name, so the word is the first thing in it
+    (when (and (= (.atom (k/kind what)) #\-) (and (!= wanted "any") (and (= (kind e (.cur e)) k/HOLE) (not (starts-with? (slot-of e (.cur e)) "k:")))))
+      (fill! e (.cur e) w false))))
 
 (defn expression! [(e (ptr Edit)) (i i64) (w String) (applied bool) (slot String)] (-> i64)
   (let [op (ops/op-named w) scoped (in-scope? e i w) part (base/find-name (.b e) w)]
@@ -573,20 +582,25 @@
                                  (when (> (len rest) 0) (write! e rest) (commit! e applied)))
         :else (fill! e i w applied))))
   (do))
+;;; Whether what a list holds has no name, so that a word there is no name for a new one.
+(defn nameless? [(slot String)] (-> bool)
+  (and (starts-with? slot "k:") (let [what (k/first-for (one-of slot))] (and (>= what 0) (= (.atom (k/kind what)) #\-)))))
 ;;; On an empty line, a word that is nothing there but goes on with the line above it, or with what
-;;; these lines are in: `else` after the lines of an `if`. The empty line is then none.
-(defn goes-on-above! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
-  (if (or (not (line? e i)) (or (!= (slot-of e i) "s") (or (= (kid-count e (up e i)) 1) (known? e i w "s")))) false
+;;; these lines are in: `else` after the lines of an `if`. The empty line is then none. A line that
+;;; was made with something to fill in is empty too, as long as none of that is.
+(defn goes-on-above! [(e (ptr Edit)) (hole i64) (w String)] (-> bool)
+  (let [bare (bare-line? e (up e hole)) i (if bare (up e hole) hole)]
+  (if (or (not (line? e i)) (or (not (or bare (or (= (slot-of e i) "s") (nameless? (slot-of e i))))) (or (= (kid-count e (up e i)) 1) (known? e hole w (slot-of e hole))))) false
       (let [p (up e i) n (place e i) above (if (> n 0) (kid e p (- n 1)) tree/NONE)]
         ; what it leads to may have nothing left to say, and then the cursor stays here
-        (if (and (or (and (!= above tree/NONE) (and (> (kid-count e above) 0) (follow! e above (kid e above (- (kid-count e above) 1)) w))) (leads-on! e p w)) (!= (.cur e) i))
+        (if (and (or (and (!= above tree/NONE) (and (> (kid-count e above) 0) (follow! e above (kid e above (- (kid-count e above) 1)) w))) (leads-on! e p w)) (!= (.cur e) hole))
             (let [to (.cur e) atom (.atom e)]
               (take-line! e i)
               (land! e to)
               (set! (.atom e) atom)
               (in-its-line! e)
               true)
-            false))))
+            false)))))
 ;;; The word that is meant by `w` at the hole `i`: another language's, if it is nothing here.
 (defn as-here [(e (ptr Edit)) (i i64) (w String)] (-> String)
   (let [here (looks/word-here w)]

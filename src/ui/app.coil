@@ -63,7 +63,7 @@
 
 (const SKETCH 1000)      ; not a kind: a collection and the shape of its rows at once
 (const PICTURE 1001)     ; nor this: the picture of the program
-(def KINDS [k/FUNCTION k/SHAPE k/COLLECTION SKETCH k/CELL k/CHOICE k/TEST k/REGION])
+(def KINDS [k/FUNCTION k/SHAPE k/COLLECTION SKETCH k/CELL k/CHOICE k/TEST k/REGION k/KIND])
 
 (defn window [(e (ptr Engine))] (-> Window)
   (let [a (malloc-allocator)]
@@ -344,7 +344,21 @@
     (cond (and (= kind k/FUNCTION) (= (new-name w) "play")) "(function (params) nothing ?)"
           (= kind k/CELL) (format a "(one ? {} ?)" region)
           (= kind k/COLLECTION) (format a "(collection ? {} (stored rows) (rows))" region)
+          (= kind k/KIND) (begins-kind (new-name w))
           :else (.fresh (looks/look-of kind)))))
+;;; `dial` of `Dial`.
+(defn uncapped [(s String)] (-> String)
+  (if (or (= (len s) 0) (not (and (>= (get s 0) #\A) (<= (get s 0) #\Z)))) s
+      (let [(mut out) (StringBuilder::new (malloc-allocator))]
+        (push! (mut out) (+ (get s 0) (: 32 u8)))
+        (push-str! (mut out) (sub s 1 (len s)))
+        (finish! (mut out)))))
+;;; `kind Dial` has a form `dial`, of which there can be parts at once: it holds one value, and is
+;;; called for what is still to be said.
+(defn begins-kind [(name String)] (-> String)
+  (let [a (malloc-allocator) form (uncapped name)]
+    (if (or (= form name) (>= (k/kind-named form) 0)) (.fresh (looks/look-of k/KIND))
+        (format a "(kind (holds (form {} :slots \"e\" :looks \"0\" :new \"({} ?)\" :is \"part\" :says \"\")) (means (gives call (function (params) ? ?))) (looks) (hands) (checks))" form form))))
 (defn choose! [(w (ptr Window))] (-> void)
   (when (< (.chosen w) (len (.found w)))
     (let [f (get (.found w) (.chosen w))]
