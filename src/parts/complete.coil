@@ -38,7 +38,9 @@
           (cond
             (= slot "k:give") (gives! b (tree/node t (.parent n)) w out)
             (= slot "k:any") (variants! b w out)
-            (starts-with? slot "k:") (do)
+            ; only pieces of some kinds go here: those that begin with a word of their own
+            (starts-with? slot "k:") (do (when (or hole (> (len w) 0)) (above! t i w out)) (for [q (range 0 (k/kind-count))]
+                                       (let [x (looks/look-of q)] (when (and (> (len (.typed x)) 0) (and (or hole (> (len w) 0)) (>= (edit/kind-typed ed (.typed x) slot in) 0))) (offer! out w (.typed x) (k-says q) false 100)))))
             :else
               (do
                 (when (!= slot "y")
@@ -47,7 +49,7 @@
                     (for [x scope] (let [q (tree/node t x)] (offer! out w (.name q) "here" false (+ 300 (bonus want (bound-type e p t x))))))
                     (free! (mut scope))))
                 (for [q (.parts b)]
-                  (unless (.gone q) (part! e q w slot want out)))
+                  (unless (or (.gone q) (and (= (len w) 0) (= q p))) (part! e q w slot want out)))
                 (when (= slot "y") (for [x base/BUILT-IN] (offer! out w x "type" false 200)))
                 (when (!= slot "y")
                   (when (> (len w) 0)
@@ -59,6 +61,17 @@
     (sort-by-score! out)
     (while (> (len l) 9) (pop! (mut l)))
     l))
+;;; What the line above an empty one can go on with: what its list takes, and the words before
+;;; its pieces.
+(defn above! [(t (ptr tree/Tree)) (i i64) (w String) (out (ptr (ArrayList Candidate)))] (-> void)
+  (let [p (.parent (tree/node t i)) at (tree/place-in-parent t i)]
+    (when (and (!= p tree/NONE) (and (> at 0) (looks/lines-at? (tree/kind-of t p) at)))
+      (let [x (tree/kid t p (- at 1)) above (tree/kind-of t x) slot (edit/list-slot above) says (format (malloc-allocator) "in {} {}" (k/kind-name above) (.name (tree/node t x)))]
+        (when (starts-with? slot "k:")
+          (for [q (range 0 (k/kind-count))]
+            (let [l (looks/look-of q)] (when (and (> (len (.typed l)) 0) (and (!= (.where l) #\m) (looks/fits? slot q above false))) (offer! out w (.typed l) (format (malloc-allocator) "{}: {}" says (k-says q)) false 50))))
+          (for [piece (looks/pieces-of t x)] (when (and (= (.what piece) looks/WORD) (edit/letter? (get (.word piece) 0))) (offer! out w (.word piece) says false 40)))))))
+  (do))
 (defn k-says [(q i64)] (-> String) (.says (k/kind q)))
 
 (defn bonus [(want Type) (have Type)] (-> i64) (if (and (ty/known? want) (and (= (.tag want) (.tag have)) (= (.of want) (.of have)))) 500 0))
@@ -145,3 +158,14 @@
   (cond (.opens c) (edit/type! ed #\()
         (block :gap (let [(mut l) (edit/spots ed) (mut more) false] (for [s l] (when (and (edit/gap? ed s) (or (!= (.uid s) (.uid (.at ed))) (!= (.atom s) (.atom (.at ed))))) (set! more true))) (free! (mut l)) more)) (edit/key! ed edit/TAB)
         :else (edit/type! ed #\space)))
+
+;;; What belongs where the cursor is, in words; "" where that is plain.
+(defn wanted [(ed (ptr Edit))] (-> String)
+  (let [t (.tree ed) at (.at ed) i (tree/find-uid t (.uid at)) a (malloc-allocator)]
+    (if (or (= i tree/NONE) (or (.writing ed) (not (edit/gap? ed at)))) ""
+        (let [n (tree/node t i) q (k/kind (.kind n)) slot (if (= (.parent n) tree/NONE) "" (k/slot-at (tree/kind-of t (.parent n)) (tree/place-in-parent t i)))]
+          (cond (.atom at) (format a "{} of {}: {}" (if (or (= (.atom q) #\b) (= (.atom q) #\r)) "the name" "what it says") (.name q) (.says q))
+                (= slot "y") "a type: number, whole, text, yes-no, or a shape"
+                (starts-with? slot "k:")
+                  (let [f (k/kind-named (sub slot 2 (len slot)))] (if (>= f 0) (.says (k/kind f)) ""))
+                :else "")))))

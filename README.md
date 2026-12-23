@@ -4,8 +4,29 @@ A visual, low-level language whose code is a database, compiled by Stogir on eve
 [DESIGN.md](DESIGN.md) says what it is for, how it works and what is not built yet.
 
     ./run.sh                              builds build/parts and says how it is used
+    build/parts FOLDER                    opens the codebase in FOLDER; an empty one is a new one
     build/parts examples/nightwatch.parts test all
     build/parts examples/nightwatch.parts check
+
+To see the game: `mkdir -p my/game && build/parts my/game put < examples/nightwatch.parts`, then
+`build/parts my/game`, and click its picture. Arrows walk, Escape leaves the picture, Space
+stops and goes on, and the bar below goes back in time.
+
+## By hand
+
+An empty canvas says how to begin: type a name, choose what it is to be.
+
+| Where | Keys |
+|---|---|
+| Canvas | type or Enter or ⌘K: find or make a part. Drag: move about. ⌘0: size 1. Space or ⌘P: run and stop. ⌘R: from the beginning |
+| Searching | `cell lamp`, `rows balls`, `test bounces`, `machine Light`: a new one of that kind. Or by name, or by what it takes and gives (`point -> number`); `program` puts the picture back |
+| A card | type what should be there. Enter or Tab takes what is offered; Tab goes to the next thing to fill in; Enter also makes another line, and on an empty line leaves the list. Escape leaves the card |
+| | ⌘Z, ⇧⌘Z: undo, redo. ⌘⌫: delete the part. ⇧⌘R: rename it. ⌘W: off the canvas |
+| Rows | `at=at(100,100),size=9` in the first row makes the fields; each row after it has the same cells. `,` or Tab after the last cell adds a field |
+| A machine | after a state's name, `after 2 Green`, `on hit Red` or `during …`, on the same line or the next |
+| The picture | click it to play; Escape gives the keys back |
+
+## Checks
 
 | Check | What it does |
 |---|---|
@@ -13,6 +34,7 @@ A visual, low-level language whose code is a database, compiled by Stogir on eve
 | `./check-kinds.sh` | parts of kinds, changing a kind in use, and that machines do what they always did |
 | `./check-changing-kinds.sh [seed]` | random keys in kinds with all that follows, then undone |
 | `./check-editor.sh [seed]` | types every part again from nothing, and presses random keys |
+| `./check-by-hand.sh` | makes small things from nothing with the keys someone would press |
 | `./check-hands.sh [seed]` | random keys and mouse in the whole window |
 | `./check-export.sh`, `./check-ends.sh`, `./seeds.sh` | exported programs, how things end, random edits |
 

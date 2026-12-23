@@ -1,0 +1,20 @@
+#!/bin/bash
+# Makes things from nothing with the keys someone would press, and compares what is there then.
+cd "$(dirname "$0")"; t=$(mktemp -d); p=${PARTS:-build/parts}
+by() {   # by NAME PART WANTED STEPS…
+  n=$1 part=$2 want=$3; shift 3; mkdir "$t/$n"
+  $p "$t/$n" shot "${PICTURES:-$t}/$n.png" "$@" > "$t/$n.out" 2>&1 || echo "$n: ended with $?"
+  got=$($p "$t/$n" show "$part" | sed '1d;/^  (uses/,$d;/^used by/,$d' | tr -s ' \n' ' ' | sed 's/^ //;s/ $//')
+  if [ "$got" = "$want" ]; then echo "$n: ok"; else echo "$n: wrong"; echo "  is     $got"; echo "  wanted $want"; fi; }
+(rows="type:balls key:down key:down key:down key:enter"
+by holes play '(function nothing (draw-disc (at 1 2) ? ?))' type:play key:enter type:draw-disc key:enter 'type:at(1,2)' key:enter &
+by offered play '(function nothing (draw-disc (at 1 2) ? ?))' type:play key:enter type:draw-d key:enter 'type:at(1,2)' key:enter &
+by lines play '(function nothing (do (let x 5) (draw-disc (at x 1) 2 (rgb 1 0 0)) ?))' type:play key:enter 'type:let x = 5' key:enter 'type:draw-disc(at(x,1),2,rgb(1,0,0))' key:enter &
+by comma balls '(collection Ball forever (stored rows) (rows (Ball :at (at 1 2) :size 3) (Ball :at (at 4 5) :size 6)))' $rows 'type:at=at(1,2),size=3' key:enter 'type:at(4,5),6' key:enter key:enter &
+by tab balls '(collection Ball forever (stored rows) (rows (Ball :at (at 1 2) :size 3) (Ball :at (at 4 5) :size 6)))' $rows 'type:at=at(1,2)' key:tab 'type:size=3' key:enter 'type:at(4,5)' key:tab type:6 key:enter key:enter &
+by named balls '(collection Ball forever (stored rows) (rows (Ball :at (at 1 2) :size 3) (Ball :at (at 4 5) :size 6)))' $rows 'type:at=at(1,2),size=3' key:enter 'type:size=6' key:tab 'type:at(4,5)' key:enter key:enter &
+by machine Light '(machine (change l Lamp) (state Red#1 (after 2 (to Green))) (state Green#2 (after 3 (to Red))))' 'type:shape Lamp' key:enter 'type:at:point' key:enter key:enter key:escape 'type:machine Light' key:enter type:l key:tab type:Lamp key:tab type:Red key:enter 'type:after 2 Green' key:enter key:enter type:Green key:enter 'type:after 3 Red' key:enter &
+by fields Lamp '(shape (field at#1 point) (field size#2 number 3))' type:Lamp key:down key:enter 'type:at:point' key:enter 'type:size:number=3' key:enter key:escape &
+by light lamp '(one Lamp forever (Lamp :mode (make Light.Red)))' 'type:shape Lamp' key:enter 'type:mode:Light' key:enter key:escape 'type:machine Light' key:enter type:l key:tab type:Lamp key:tab type:Red key:enter 'type:after 1 Green' key:enter key:enter type:Green key:enter 'type:after 1 Red' key:enter key:escape 'type:cell lamp' key:enter type:Lamp key:tab type:forever key:tab 'type:Lamp(Light.Red)' key:escape 'type:function play' key:enter 'type:step lamp' key:enter 'type:if lamp.mode is Red' key:tab 'type:draw-disc(at(100,100),20,rgb(1,0,0))' key:tab 'type:draw-disc(at(100,200),20,rgb(0,1,0))' key:escape key:space &
+by whole play '(function nothing (pipe (from b balls) (each (draw-disc (. b at) (. b size) (rgb 1 0 0)))))' $rows 'type:at=at(100,100),size=9' key:enter 'type:at(200,50),20' key:enter key:enter key:escape type:play key:enter 'type:from b in balls' key:enter type:each key:enter 'type:draw-disc(b.at,b.size,rgb(1,0,0))' key:enter key:escape key:space &
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 10 ok"

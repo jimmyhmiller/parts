@@ -61,6 +61,7 @@
 (defstruct Found [(part (ptr Part)) (kind i64) (score i64)])
 
 (const SKETCH 1000)      ; not a kind: a collection and the shape of its rows at once
+(const PICTURE 1001)     ; nor this: the picture of the program
 (def KINDS [k/FUNCTION k/SHAPE k/COLLECTION SKETCH k/CELL k/CHOICE k/TEST k/REGION])
 
 (defn window [(e (ptr Engine))] (-> Window)
@@ -102,9 +103,11 @@
     (pop! (field w cards))
     (set! (.focus w) -1) (set! (.unsaved w) true)))
 
-;;; Where a new card has room, near the middle of what is seen.
-(defn free-place [(w (ptr Window)) (width f32) (height f32)] (-> d/Point)
-  (let [from (camera/screen-to-world (.cam w) 40.0 (+ TOP 34.0)) to (camera/screen-to-world (.cam w) (- (.w w) 20.0) (- (.h w) FOOT)) (mut best) from]
+;;; Where a new card has room, near the middle of what is seen: also for what will be typed in it,
+;;; and beside it in those that are there.
+(const GROWS-W 420.0) (const GROWS-H 200.0) (const BESIDE-W 300.0) 
+(defn free-place [(w (ptr Window)) (is-wide f32) (is-high f32)] (-> d/Point)
+  (let [width (box/larger is-wide GROWS-W) height (box/larger is-high GROWS-H) from (camera/screen-to-world (.cam w) 40.0 (+ TOP 34.0)) to (camera/screen-to-world (.cam w) (- (.w w) 20.0) (- (.h w) FOOT)) (mut best) from]
     (block :found
       ; where it is all in sight if it can be, and else below
       (for [sight [true false]]
@@ -118,7 +121,7 @@
 (defn clear-at? [(w (ptr Window)) (x f32) (y f32) (width f32) (height f32)] (-> bool)
   (block :no
     (for [c (.cards w)]
-      (when (and (< x (+ (.x c) (.w c) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
+      (when (and (< x (+ (.x c) (box/larger (.w c) BESIDE-W) 16.0)) (> (+ x width 16.0) (.x c)) (< y (+ (.y c) (.h c) 16.0)) (> (+ y height 16.0) (.y c))) (return-from :no false)))
     true))
 
 (defn open-part! [(w (ptr Window)) (p (ptr Part))] (-> void)
@@ -143,7 +146,8 @@
   (when (and (>= (.focus w) 0) (not (view? (card-at w (.focus w)))))
     (let [c (card-at w (.focus w)) at (.at (.ed c))]
       (set! (.old c) true)
-      (when (.writing (.ed c)) (edit/key! (.ed c) edit/WIDER) (changed! w (.focus w)) (learn! w (.focus w)))))
+      (when (.writing (.ed c)) (edit/key! (.ed c) edit/WIDER) (changed! w (.focus w)) (learn! w (.focus w)))
+      (when (edit/end-line! (.ed c)) (changed! w (.focus w)))))
   (clear! (field w offers))
   (set! (.held w) 0)
   (set! (.focus w) -1))
@@ -158,7 +162,10 @@
       (let [focus (= i (.focus w)) (mut b) (card/card (.t w) (.g w) (.part c) (.ed c) focus (if (and focus (.naming w)) (as-str (.name w)) ""))]
         (box/free-boxes! (field c boxes))
         (set! (.boxes c) b)
-        (set! (.w c) (box/width (mut b))) (set! (.h c) (box/height (mut b)))))
+        (let [grew (and focus (or (> (box/width (mut b)) (.w c)) (> (box/height (mut b)) (.h c))))]
+          (set! (.w c) (box/width (mut b))) (set! (.h c) (box/height (mut b)))
+          ; what is typed in stays in sight
+          (when grew (into-sight! w i)))))
     (set! (.old c) false)))
 
 ;;; ---- edits ------------------------------------------------------------------------------------------
@@ -214,7 +221,9 @@
     (engine/settle! e)
     ; a kind that says something else of its forms has its parts be in those
     (for [i (range 0 (len (.cards w)))]
-      (let [c (card-at w i)] (unless (view? c) (when (edit/keep-up! (.ed c) (.tree (.part c))) (set! (.tree c) (.tree (.ed c))) (edit/absorb! (.ed c) (.tree (.part c))) (set! (.old c) true)) (do))))
+      (let [c (card-at w i)] (unless (view? c) (when (edit/keep-up! (.ed c) (.tree (.part c))) (set! (.tree c) (.tree (.ed c))) (set! (.old c) true))
+        ; a name that was nothing when it was typed can be something now
+        (when (edit/absorb! (.ed c) (.tree (.part c))) (set! (.old c) true)) (do))))
     (set! (.carried g) 0)
     (program/follow! g)
     (set! (.carried w) (.carried g))
@@ -267,12 +276,38 @@
               (set! j (- j 1)))))))
     (while (> (len l) 10) (pop! l))
     ; a name nobody has can be given to something new
-    (let [name (trim (as-str (.query w)))]
+    (let [name (new-name w) only (named-kind (trim (as-str (.query w))))]
       (when (and (text/name? name) (and (< (find-space name) 0) (not (own? w name))))
-        (for [x KINDS] (push! l (Found :part (base/no-part) :kind x :score 0)))
-        (for [x (range 0 (k/kind-count))] (when (and (not (k/built-in? x)) (k/part-kind? x)) (push! l (Found :part (base/no-part) :kind x :score 0))))))
+        (when (>= only 0) (clear! l))
+        (for [x KINDS] (when (or (< only 0) (= x only)) (push! l (Found :part (base/no-part) :kind x :score 0))))
+        (for [x (range 0 (k/kind-count))] (when (and (and (not (k/built-in? x)) (k/part-kind? x)) (or (< only 0) (= x only))) (push! l (Found :part (base/no-part) :kind x :score 0))))))
     (free! (mut words))
+    ; what is looked for by name comes first, and without a word it is only there to be found
+    (let [q (trim (as-str (.query w))) n (len q)]
+      (when (and (< (picture-at w) 0) (or (= n 0) (and (>= n 3) (or (starts-with? "program" q) (starts-with? "picture" q)))))
+        (push! l (Found :part (base/no-part) :kind PICTURE :score 0))
+        (for [i (range 1 (len l))] (let [j (- (len l) i) x (get l j)] (set! l j (get l (- j 1))) (set! l (- j 1) x)))
+        (do)))
     (set! (.chosen w) 0)))
+(defn picture-at [(w (ptr Window))] (-> i64) (block :at (for [i (range 0 (len (.cards w)))] (when (view? (card-at w i)) (return-from :at i))) -1))
+;;; Puts the program's picture where there is room for it, if it is not on the canvas.
+(defn open-picture! [(w (ptr Window))] (-> void)
+  (when (< (picture-at w) 0)
+    (let [q (free-place w VIEW-W (+ VIEW-H VIEW-HEAD)) i (show! w (base/no-part) (.x q) (.y q))] (into-sight! w i)))
+  (do))
+;;; `cell lamp` asks for a new one of just that kind. The kind that a search begins with, or -1.
+(defn named-kind [(q String)] (-> i64)
+  (let [at (find-space q)]
+    (if (< at 0) -1
+        (let [first (sub q 0 at)]
+          (block :found
+            (for [x KINDS] (when (= (kind-word x) first) (return-from :found x)))
+            (for [x (range 0 (k/kind-count))] (when (and (and (not (k/built-in? x)) (k/part-kind? x)) (= (kind-word x) first)) (return-from :found x)))
+            -1)))))
+(defn kind-word [(x i64)] (-> String) (case x SKETCH "rows" k/CELL "cell" (k/kind-name x)))
+;;; The name that something new would get.
+(defn new-name [(w (ptr Window))] (-> String)
+  (let [q (trim (as-str (.query w)))] (if (< (named-kind q) 0) q (trim (sub q (find-space q) (len q))))))
 (defn find-space [(s String)] (-> i64) (block :at (for [i (range 0 (len s))] (when (= (get s i) #\space) (return-from :at i))) -1))
 (defn own? [(w (ptr Window)) (name String)] (-> bool) (let [p (base/find-name (.b (.e w)) name)] (and (base/there? p) (not (.library p)))))
 
@@ -282,13 +317,16 @@
       (set! (.searching w) false)
       (cond
         (base/there? (.part f)) (open-part! w (.part f))
-        (= (.kind f) SKETCH) (sketch! w (text/copy (trim (as-str (.query w)))))
+        (= (.kind f) PICTURE) (open-picture! w)
+        (= (.kind f) SKETCH) (sketch! w (text/copy (new-name w)))
         :else
-          (match (text/tree-from (.fresh (looks/look-of (.kind f))))
+          ; what is done in each frame gives nothing, so that is not asked
+          (match (text/tree-from (if (and (= (.kind f) k/FUNCTION) (= (new-name w) "play")) "(function (params) nothing ?)" (.fresh (looks/look-of (.kind f)))))
             (Err [_] (panic "what a new {} begins as cannot be read" (k/kind-name (.kind f))))
             (Ok [t]
-              (let [name (text/copy (trim (as-str (.query w)))) when (time/Instant::now) compiled (.compiled (.e w)) p (engine/add-part! (.e w) name t)]
+              (let [name (text/copy (new-name w)) when (time/Instant::now) compiled (.compiled (.e w)) p (engine/add-part! (.e w) name t)]
                 (settled! w (.name p) when compiled)
+                (if (= name "play") (open-picture! w) (do))
                 (open-part! w p)
                 (let [c (card-at w (.focus w))] (edit/absorb! (.ed c) (.tree p)))
                 (offer! w))))))))
@@ -422,7 +460,7 @@
       (.library (.part c)) (if (= code 53) (leave! w) (set! (.says w) "that comes with the language; it cannot be changed here"))
       (and (> n 0) (and (= code 125) (not (.option m)))) (set! (.offered w) (if (>= (+ (.offered w) 1) n) 0 (+ (.offered w) 1)))
       (and (> n 0) (and (= code 126) (not (.option m)))) (set! (.offered w) (if (<= (.offered w) 0) (- n 1) (- (.offered w) 1)))
-      (and (= code 48) (and (not (.shift m)) (>= (.offered w) 0))) (do (complete/accept! ed (get (.offers w) (.offered w))) (changed! w (.focus w)) (learn! w (.focus w)))
+      (or (and (= code 48) (and (not (.shift m)) (>= (.offered w) 0))) (and (= code 36) (stands-for-offer? w ed))) (do (complete/accept! ed (get (.offers w) (.offered w))) (changed! w (.focus w)) (learn! w (.focus w)))
       (and (= code 53) (not (.writing ed))) (leave! w)
       (and (= code 126) (not (.option m))) (up-or-down! w -1)
       (and (= code 125) (not (.option m))) (up-or-down! w 1)
@@ -435,6 +473,12 @@
                 (Some [_] (let [(mut b) (StringBuilder::new (malloc-allocator))] (typed! (mut b) typed) (for [x (bytes (as-str b))] (edit/type! ed x)) (free! (mut b))))))
           (changed! w (.focus w))
           (learn! w (.focus w))))))
+
+;;; Whether the word being typed is nothing yet but the beginning of what is offered: Enter takes that.
+(defn stands-for-offer? [(w (ptr Window)) (ed (ptr Edit))] (-> bool)
+  (let [typed (edit/word ed) i (.offered w)]
+    (and (and (.writing ed) (> (len typed) 0)) (and (>= i 0) (and (starts-with? (.word (get (.offers w) i)) typed)
+      (block :new (for [c (.offers w)] (when (= (.word c) typed) (return-from :new false))) true))))))
 
 ;;; Goes to the nearest place in the line above or below.
 (defn up-or-down! [(w (ptr Window)) (way i64)] (-> void)
@@ -575,13 +619,40 @@
           (free! (mut f))))))
   (for [i (range 0 (len (.cards w)))] (build! w i))
   (do))
-;;; A codebase that was never opened: what `play` is, and its picture.
+;;; A codebase that was never opened: the program's picture and, beside and below it, `play` and
+;;; what `play` calls, as many as can be seen at once.
 (defn first-canvas! [(w (ptr Window))] (-> void)
   (let [play (base/find-name (.b (.e w)) "play")]
     (when (base/there? play)
       (show! w (base/no-part) 40.0 80.0)
-      (show! w play 40.0 540.0))
+      (when (put-in-sight! w play)
+        (for [n (.nodes (.tree play))]
+          (let [q (base/find-id (.b (.e w)) (.part n))]
+            (when (and (base/there? q) (and (not (.library q)) (and (= (base/root-kind q) k/FUNCTION) (not (on-canvas? w q))))) (put-in-sight! w q))
+            (do)))))
     (do)))
+(defn kept-canvas? [(w (ptr Window))] (-> bool)
+  (if (= (len (.folder (.b (.e w)))) 0) false (match (base/read-file (canvas-file w)) (Some [_] true) (None [] false))))
+;;; Looks from so far that no card goes out of sight at the right or below.
+(defn fit! [(w (ptr Window))] (-> void)
+  (let [(mut right) (: 1.0 f32) (mut low) (: 1.0 f32)]
+    (for [i (range 0 (len (.cards w)))]
+      (build! w i)
+      (let [c (card-at w i) q (camera/world-to-screen (.cam w) (+ (.x c) (.w c)) (+ (.y c) (.h c)))] (set! right (max right (.x q))) (set! low (max low (.y q)))))
+    (let [z (min (/ (- (.w w) 20.0) right) (/ (- (- (.h w) FOOT) (+ TOP 14.0)) (box/larger 1.0 (- low TOP))))]
+      (when (< z 1.0) (set! (.cam w) (camera/zoom-at (.cam w) 0.0 TOP (box/larger z 0.6))))))
+  (do))
+(defn on-canvas? [(w (ptr Window)) (p (ptr Part))] (-> bool)
+  (block :yes (for [i (range 0 (len (.cards w)))] (when (= (.part (card-at w i)) p) (return-from :yes true))) false))
+;;; Puts a part where all of it is in sight; if that is nowhere, it is not put there, but for
+;;; the first, which goes below. Gives whether it is there.
+(defn put-in-sight! [(w (ptr Window)) (p (ptr Part))] (-> bool)
+  (let [n (len (.cards w)) i (show! w p 1.0e7 1.0e7)]
+    (build! w i)
+    (let [c (card-at w i) q (free-place w (.w c) (.h c)) low (camera/screen-to-world (.cam w) 0.0 (- (.h w) FOOT))]
+      (set! (.x c) (.x q)) (set! (.y c) (.y q))
+      (if (or (= n 1) (< (+ (.y q) (.h c)) (.y low))) true
+          (do (take-off! w i) false)))))
 
 ;;; ---- drawing ----------------------------------------------------------------------------------------------------
 
@@ -650,6 +721,16 @@
         (String::free! (malloc-allocator) says)))
     (do)))
 
+;;; What an empty canvas says: how to begin.
+(def BEGIN ["Type a name, and choose what it is to be; or say it at once:" "function play: what the program does in each frame" "rows balls: a table of things, made from its first row" "Enter or ⌘K finds what there is, by name or by what it takes and gives: point -> number"])
+(defn begin! [(w (ptr Window)) (s (ptr Scene))] (-> void)
+  (when (and (= (len (.cards w)) 0) (not (.searching w)))
+    (for [i (range 0 (len BEGIN))]
+      (let [says (get BEGIN i) face (if (= i 0) box/BOLD box/SANS) size (if (= i 0) (: 17.0 f32) (: 14.0 f32)) wide (.width (box/shaped (.t w) says face size))]
+        (say! w s says face size (/ (- (.w w) wide) 2.0) (+ (/ (.h w) 2.0) -50.0 (* 28.0 (cast f32 i))) (if (= i 0) card/INK card/DIM)))
+      (do)))
+  (do))
+
 ;;; ---- the bars, what a word could become, and the search
 
 (defn head! [(w (ptr Window)) (s (ptr Scene))] (-> void)
@@ -699,6 +780,16 @@
   (do))
 
 (const ROW (: 25.0 f32))
+;;; Under the cursor where something is still to be said and there is nothing to choose from: what.
+(defn hint! [(w (ptr Window)) (s (ptr Scene))] (-> void)
+  (when (and (>= (.focus w) 0) (and (= (len (.offers w)) 0) (and (not (.searching w)) (not (view? (card-at w (.focus w)))))))
+    (let [c (card-at w (.focus w)) says (if (.library (.part c)) "" (complete/wanted (.ed c))) b (field c boxes) at (spot-box b (.at (.ed c)))]
+      (when (and (> (len says) 0) (>= at 0))
+        (let [q (box/box b at) p (camera/world-to-screen (.cam w) (+ (.x c) (.x q)) (+ (.y c) (.y q) (.h q))) wide (+ 22.0 (.width (box/shaped (.t w) says box/SANS 12.0)))
+              x (min (.x p) (- (.w w) (+ wide 10.0)))]
+          (panel! s x (+ (.y p) 8.0) wide 26.0 0xffffff card/EDGE)
+          (say! w s says box/SANS 12.0 (+ x 11.0) (+ (.y p) 25.0) card/DIM) (do)))))
+  (do))
 (defn offers! [(w (ptr Window)) (s (ptr Scene))] (-> void)
   (when (and (>= (.focus w) 0) (> (len (.offers w)) 0))
     (let [c (card-at w (.focus w)) b (field c boxes) at (if (>= (.caret b) 0) (.caret b) (spot-box b (.at (.ed c))))]
@@ -736,9 +827,9 @@
                 (d/scene-pop-clip! (mut s) before)
                 (say! w s (show/kind-word (.part f)) box/SANS 12.5 (- (+ x SEARCH-W) 88.0) (+ y 19.0) card/DIM)
                 0)
-              (let [says (format a "new {}" (case (.kind f) k/CELL "cell" SKETCH "rows" (k/kind-name (.kind f))))]
+              (let [picture (= (.kind f) PICTURE) says (if picture (format a "the program") (format a "new {}" (kind-word (.kind f))))]
                 (say! w s says box/SANS 13.0 (+ x 18.0) (+ y 19.0) card/GOOD)
-                (say! w s (trim q) box/BOLD 13.5 (+ x 190.0) (+ y 19.0) card/INK)
+                (if picture (say! w s "its picture, put back on the canvas" box/SANS 13.0 (+ x 190.0) (+ y 19.0) card/DIM) (say! w s (new-name w) box/BOLD 13.5 (+ x 190.0) (+ y 19.0) card/INK))
                 (String::free! a says)
                 0))))))
   (do))
@@ -770,7 +861,11 @@
         (program/follow! (.g w))
         (engine/run-tests! (.e w) false)
         (count-tests! w)
-        (load! w)
+        (let [new (not (kept-canvas? w))]
+          (load! w)
+          ; one frame in which no time passes, for its picture to be seen before it is played
+          (when (base/there? (base/find-name (.b (.e w)) "play")) (frame! w 0.0) (program/watch! (.g w)) (all-old! w))
+          (when new (fit! w)))
         (set! (.unsaved w) false))
       (when (.playing w)
         (let [passed (if (= (.then w) 0.0) 0.0166666667 (- (.time frame) (.then w)))]
@@ -794,7 +889,9 @@
                   (do)))))
         (d/scene-pop-transform! (mut s) before))
       (set! (.sharp (.t w)) 1.0)
+      (begin! w s)
       (offers! w s)
+      (hint! w s)
       (head! w s)
       (time! w s)
       (search-panel! w s)

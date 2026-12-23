@@ -44,7 +44,7 @@
         (let [x (tree/kid st sr f) n (tree/node st x)]
           (when (= (.kind n) k/FIELD)
             (let [now (tree/node st (tree/kid st x 0)) says (type-given e p s (.uid n))]
-              (when (and (> (len says) 0) (or (= (.kind now) k/HOLE) (and (= (.name now) "whole") (= says "number")))) (return-from :found (HasType (.uid n) says)))))))
+              (when (and (> (len says) 0) (or (= (.kind now) k/HOLE) (and (= (.name now) "whole") (and (= says "number") (has-fraction? p (.uid n)))))) (return-from :found (HasType (.uid n) says)))))))
       (Nothing))))
 
 (defn field-named [(st (ptr Tree)) (name String)] (-> i64)
@@ -52,6 +52,11 @@
     (for [f (range 0 (tree/kid-count st (.root st)))]
       (let [n (tree/node st (tree/kid st (.root st) f))] (when (and (= (.kind n) k/FIELD) (= (.name n) name)) (return-from :at f))))
     -1))
+
+;;; Whether some row gives this field what no whole number is.
+(defn has-fraction? [(p (ptr Part)) (field i64)] (-> bool)
+  (let [t (.tree p)]
+    (block :yes (for [i (range 0 (tree/size t))] (when (and (= (tree/kind-of t i) k/GIVE) (and (= (.member (tree/node t i)) field) (= (tree/kind-of t (tree/kid t i 0)) k/NUM))) (return-from :yes true))) false)))
 
 ;;; The name of the type of all that the rows give a field; a whole number is a number too.
 ;;; "" if they give nothing yet, or things of several types.
@@ -71,9 +76,10 @@
                           :else (return-from :mixed "")))))))))
       says)))
 (defn value-type [(e (ptr Engine)) (t (ptr Tree)) (v i64) (known Type)] (-> String)
-  ; a number says itself what it is: what was wanted there counts for nothing
+  ; a number says itself what it is: what was wanted there counts for nothing. Most that is put in
+  ; rows is a size, a place or a speed, so that `9` too is a number; what counts is written `whole`
   (case (tree/kind-of t v)
-    k/INT "whole" k/NUM "number" k/TEXT "text" k/YES "yes-no" k/NO "yes-no" k/HOLE ""
+    k/INT "number" k/NUM "number" k/TEXT "text" k/YES "yes-no" k/NO "yes-no" k/HOLE ""
     (cond (= (.tag known) ty/PART) (base/name-of (.b e) (.of known))
           (or (not (ty/known? known)) (or (= (.tag known) ty/NOTHING) (or (< (.tag known) 1) (>= (.tag known) (len base/BUILT-IN))))) ""
           :else (get base/BUILT-IN (.tag known)))))

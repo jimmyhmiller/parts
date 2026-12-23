@@ -34,14 +34,15 @@
    (past (ArrayList Moment)) (future (ArrayList Moment))
    (most i64)                               ; the highest number a member ever had
    (d Draft) (cur i64) (atom bool)          ; during a key: the draft, and where it is in it
-   (dirty bool)])
+   (dirty bool)
+   (said i64)])                             ; the uid of what a space was typed after just now, or -1
 
 (defn edit [(b (ptr Base)) (t (ptr Tree))] (-> (ptr Edit))
   (let [a (malloc-allocator)
         e (alloc/box! a Edit
             (Edit :b b :tree t :at (Spot :uid (.uid (tree/node t (.root t))) :atom false) :writing false :word (StringBuilder::new a) :open (ArrayList::new [i64] a)
                   :past (ArrayList::new [Moment] a) :future (ArrayList::new [Moment] a) :most 0
-                  :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :dirty false))]
+                  :d (Draft :nodes (ArrayList::new [Node] a) :kids (ArrayList::new [(ArrayList i64)] a) :root -1 :next-uid tree/MEMBERS) :cur -1 :atom false :said -1 :dirty false))]
     (first-place! e)
     e))
 
@@ -220,19 +221,19 @@
               :else (do))))
     (let [r (tree/add! t n (slice l))] (free! (mut l)) r)))
 
-;;; Takes over what the checker found the names in what was shown to be.
-(defn absorb! [(e (ptr Edit)) (t (ptr Tree))] (-> void)
-  (let [mine (.tree e) (mut j) 0]
+;;; Takes over what the checker found the names in what was shown to be; whether any of it is new.
+(defn absorb! [(e (ptr Edit)) (t (ptr Tree))] (-> bool)
+  (let [mine (.tree e) (mut j) 0 (mut new) false]
     (for [i (range 0 (tree/size mine))]
       (let [n (tree/live mine i)]
         ; both are in the same order, but for what is not shown
         (when (and (< j (tree/size t)) (= (.uid (tree/node t j)) (.uid n)))
           (let [o (tree/node t j)]
-            (when (and (= (.kind o) (.kind n)) (= (.atom (k/kind (.kind n))) #\r)) (set! (.part n) (.part o)) (set! (.member n) (.member o)) (set! (.name n) (.name o)))
+            (when (and (= (.kind o) (.kind n)) (= (.atom (k/kind (.kind n))) #\r)) (when (or (!= (.part n) (.part o)) (or (!= (.member n) (.member o)) (!= (.name n) (.name o)))) (set! new true)) (set! (.part n) (.part o)) (set! (.member n) (.member o)) (set! (.name n) (.name o)))
             ; a kind says its forms by name, and those that were called something else are said anew
             (when (and (= (.kind o) (.kind n)) (or (= (.kind n) k/TEXT) (= (.atom (k/kind (.kind n))) #\q))) (set! (.name n) (.name o))))
-          (set! j (+ j 1))))))
-  (do))
+          (set! j (+ j 1)))))
+    new))
 
 ;;; ---- what fits where ------------------------------------------------------------------------
 
@@ -299,10 +300,14 @@
 ;;; to fill in in it. `applied`: a `(` follows.
 (defn fill! [(e (ptr Edit)) (i i64) (w String) (applied bool)] (-> void)
   (let [slot (slot-of e i) in (if (= (up e i) tree/NONE) -1 (kind e (up e i))) made (kind-typed e w slot in) scoped (and (!= in k/PIPE) (in-scope? e i w))
-        a (malloc-allocator)]
+        a (malloc-allocator) row (row-of e i)]
     (cond
+      ; the name of what the row is, written out: it is begun anew
+      (and (!= row tree/NONE) (and (= w (.name (node e row))) (bare-row? e row)))
+        (let [h (hole! e)] (become! e row h) (land! e h) (fill! e h w applied))
       (and (= slot "k:any") (or (text/number-word? w) (= (get w 0) #\"))) (let [new (expression! e i w false slot)] (become! e i new) (land! e new))
       (and (= slot "k:give") (or (text/number-word? w) (= (get w 0) #\"))) (in-order! e i w)
+      (and (starts-with? slot "k:") (and (< made 0) (into-above! e i w))) (do)
       (and (starts-with? slot "k:") (< made 0)) (fill-inner! e i w (sub slot 2 (len slot)))
       (and (>= made 0) (not scoped))
         (let [new (graft! e (if (and (= (.where (looks/look-of made)) #\p) (!= in k/PIPE)) (format a "(pipe {})" (.fresh (looks/look-of made))) (.fresh (looks/look-of made))))]
@@ -317,6 +322,13 @@
                   (unless applied (pop! (field e open)))
                   (to-first-gap! e new))
               (if (= (kind e new) k/OP) (to-first-gap! e new) (land! e new)))))))
+
+;;; On a new line, what cannot be one there but goes on with the line above goes there: a move
+;;; after the name of a state. False if it is nothing there either.
+(defn into-above! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
+  (if (or (not (line? e i)) (= (place e i) 0)) false
+      (let [above (kid e (up e i) (- (place e i) 1))]
+        (if (or (follow! e above above w) (append! e above above w)) (do (take-out! e i) true) false))))
 
 ;;; A value where the name of a field can be: it is for the first field that has none yet.
 (defn in-order! [(e (ptr Edit)) (i i64) (w String)] (-> void)
@@ -534,6 +546,9 @@
           (= w "is") (wrap! e (climb e i 4) k/IN 0)
           (leads-on! e i w) (do)
           (group-here? e i) (do)
+          ; `after 2 Green`: after a space, what cannot go on with this goes to what is still to be said beside it
+          (and (= (.said e) (.uid (node e i))) (let [line (line-of e i)] (and (!= line tree/NONE) (next-gap! e line))))
+            (let [at (.cur e)] (set! (.said e) -1) (if (.atom e) (name-it! e at w) (fill! e at w applied)))
           :else (do (let [h (hole! e)] (become! e i h) (land! e h) (fill! e h w applied))))))
 
 ;;; Whether node `i` is a piece that what it is in cannot do without, and that nothing else can be.
@@ -601,6 +616,28 @@
         (let [cells (kid e i 0) when (kid e table 0)]
           (while (< (kid-count e cells) (kid-count e when)) (add! e cells (hole! e)))))))
   (do))
+
+;;; A new row of a collection, the hole `i`, has a place for all that the row `like` gives.
+;;; Gives the node that it is then.
+(defn fill-row! [(e (ptr Edit)) (i i64) (like i64)] (-> i64)
+  (if (not (row? e like)) i
+    (let [(mut m) (tree/blank k/MAKE)]
+      (set! (.name m) (.name (node e like))) (set! (.part m) (.part (node e like)))
+      (let [new (new! e m)]
+        (for [c (range 0 (kid-count e like))]
+          (let [from (node e (kid e like c)) (mut g) (tree/blank k/GIVE)]
+            (set! (.name g) (.name from)) (set! (.member g) (.member from)) (set! (.part g) (.part from))
+            (let [x (new! e g)] (add! e x (hole! e)) (add! e new x))))
+        (become! e i new)))))
+;;; Whether node `i` is a row of a collection, all of it said by the names of fields.
+(defn row? [(e (ptr Edit)) (i i64)] (-> bool)
+  (and (= (kind e i) k/MAKE) (and (!= (up e i) tree/NONE) (and (= (kind e (up e i)) k/ROWS) (and (> (kid-count e i) 0)
+    (block :named (for [c (range 0 (kid-count e i))] (when (!= (kind e (kid e i c)) k/GIVE) (return-from :named false))) true))))))
+;;; The row that the hole `i` is a cell of; NONE if it is none.
+(defn row-of [(e (ptr Edit)) (i i64)] (-> i64)
+  (let [g (up e i)] (if (and (= (kind e i) k/HOLE) (and (!= g tree/NONE) (and (= (kind e g) k/GIVE) (and (!= (up e g) tree/NONE) (row? e (up e g)))))) (up e g) tree/NONE)))
+(defn bare-row? [(e (ptr Edit)) (i i64)] (-> bool)
+  (block :yes (for [c (range 0 (kid-count e i))] (let [g (kid e i c)] (when (or (= (kid-count e g) 0) (!= (kind e (kid e g 0)) k/HOLE)) (return-from :yes false)))) true))
 
 ;;; The outermost expression that ends with `i` and holds together at least as an operator that
 ;;; binds this much.
@@ -680,6 +717,9 @@
     (let [i (.cur e) list (inside e i)]
       (when (and (not (.atom e)) (and (!= list tree/NONE) (and (open? e i) (= (kid-count e list) 0))))
         (let [h (hole! e)] (add! e list h) (land! e h))))
+    ; a part that is a list with nothing in it yet: what is typed is its first
+    (let [i (.cur e)]
+      (when (and (not (.atom e)) (and (= (up e i) tree/NONE) (and (= (kid-count e i) 0) (and (!= (kind e i) k/HOLE) (looks/lines-at? (kind e i) LAST))))) (own-line! e)))
     (set! (.writing e) true)
     (clear! (field e word)))
   (do))
@@ -687,7 +727,7 @@
 (defn mark! [(e (ptr Edit)) (c u8)] (-> void)
   (let [wrote (.writing e)]
     (cond
-      (= c #\space) (if (and (.atom e) (not wrote)) (do) (commit! e false))
+      (= c #\space) (do (if (and (.atom e) (not wrote)) (do) (commit! e false)) (set! (.said e) (if (.atom e) -1 (.uid (node e (.cur e))))))
       (= c #\() (bracket! e)
       (= c #\)) (do (commit! e false) (close! e))
       (= c #\,) (do (commit! e false) (comma! e))
@@ -713,6 +753,7 @@
         (let [g (named! e k/GIVE w) h (hole! e)] (add! e g h) (add! e make g) (land! e h)))))
 
 (defn equals! [(e (ptr Edit))] (-> void)
+  (if (another-cell? e) (to-field! e)
   (let [named (.atom e) wrote (.writing e)]
     (commit! e false)
     (let [i (.cur e) p (up e i)]
@@ -725,7 +766,12 @@
               (when (!= o new) (set! (.whole (node e p)) new) (set! (.dirty e) true))))
         (and (= (slot-of e i) "y") (leads-on! e i "=")) (do)
         :else (operator! e ops/EQUAL)))
-    (do)))
+    (do))))
+;;; `name=` in an empty cell of a row: a field of it, or one that is new, as it is in the first row.
+(defn another-cell? [(e (ptr Edit))] (-> bool)
+  (let [w (word e) row (row-of e (.cur e))]
+    (and (names-field? e) (and (!= row tree/NONE)
+      (or (not (known? e (.cur e) w "e")) (block :field (for [c (range 0 (kid-count e row))] (when (= (.name (node e (kid e row c))) w) (return-from :field true))) false))))))
 
 (defn bracket! [(e (ptr Edit))] (-> void)
   (if (.writing e)
@@ -822,7 +868,7 @@
         (begin! e)
         (case key
           ENTER (enter! e)
-          TAB (do (commit! e false) (unless (next-gap! e (.root (field e d))) (first-gap! e)))
+          TAB (tab! e)
           BACK-TAB (do (commit! e false) (beside! e -1 true))
           BACKSPACE (do (set! (.writing e) false) (back! e))
           DELETE (do (write! e "") (set! (.writing e) false) (empty! e (.cur e)))
@@ -833,13 +879,24 @@
           LATER (do (commit! e false) (move! e 1))
           (do))
         (end! e)))
+  (set! (.said e) -1)
   (do))
 
-(defn first-gap! [(e (ptr Edit))] (-> void)
+;;; Tab: the next thing to fill in. Where nothing is left, another cell of the row it is in.
+(defn tab! [(e (ptr Edit))] (-> void)
+  (let [wrote (and (.writing e) (> (len (word e)) 0))]
+    (commit! e false)
+    (unless (or (and wrote (hole-here? e)) (or (next-gap! e (.root (field e d))) (first-gap! e)))
+      (let [row (line-of e (.cur e))]
+        (when (and (!= row tree/NONE) (and (row? e row) (!= row (.cur e)))) (let [h (hole! e)] (add! e row h) (land! e h))))))
+  (do))
+;;; Whether what the cursor is at is still to be said.
+(defn hole-here? [(e (ptr Edit))] (-> bool) (if (.atom e) (= (.name (node e (.cur e))) "?") (= (kind e (.cur e)) k/HOLE)))
+
+(defn first-gap! [(e (ptr Edit))] (-> bool)
   (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]
     (places! e (.root (field e d)) (mut l))
-    (block :found (for [s l] (when (gap-in? e s) (go! e s) (return-from :found 0))) 0)
-    (free! (mut l))))
+    (let [r (block :found (for [s l] (when (gap-in? e s) (go! e s) (return-from :found true))) false)] (free! (mut l)) r)))
 
 (defn beside! [(e (ptr Edit)) (way i64) (gaps bool)] (-> void)
   (let [(mut l) (ArrayList::new [Spot] (malloc-allocator))]
@@ -877,7 +934,15 @@
 ;;; Enter: the next thing to fill in in this line; or else another line. On a line with nothing
 ;;; in it yet, out of the list it is in.
 (defn enter! [(e (ptr Edit))] (-> void)
-  (commit! e false)
+  (let [wrote (and (.writing e) (> (len (word e)) 0))]
+    (commit! e false)
+    ; a word that brought holes of its own is gone on with in the first of them
+    (unless (and wrote (hole-here? e)) (new-line! e))))
+(defn new-line! [(e (ptr Edit))] (-> void)
+  ; a cell that Tab or `,` added, with nothing said in it, does not stay
+  (let [i (.cur e) p (up e i)]
+    (when (and (not (.atom e)) (and (= (kind e i) k/HOLE) (and (!= p tree/NONE) (and (= (kind e p) k/MAKE) (and (> (kid-count e p) 1) (and (!= (up e p) tree/NONE) (= (kind e (up e p)) k/ROWS)))))))
+      (take-out! e i) (land! e p)))
   (let [at (.cur e) case (empty-case e at) i (if (= case tree/NONE) at case) empty (or (!= case tree/NONE) (and (= (kind e i) k/HOLE) (line? e i)))
         (mut x) (if empty (leave! e i) (line-of e i))]
     (cond
@@ -888,13 +953,26 @@
       (line? e x) (let [slot (slot-of e x) p (up e x) new (blank! e slot)]
                     (insert! e p (+ (place e x) 1) new)
                     (fill-case! e new)
-                    (to-first-gap! e new))
+                    (to-first-gap! e (fill-row! e new x)))
       :else (let [(mut n) (tree/blank k/DO) w (new! e n) h (hole! e)]
               (put! e x w) (add! e w x) (add! e w h) (land! e h))))
   (do))
-;;; The case of a table that node `i` is in, if nothing is said in it yet and there are others.
+;;; When a part is left: a line that was begun with nothing in it is taken out, as Enter does.
+;;; Whether there was one.
+(defn end-line! [(e (ptr Edit))] (-> bool)
+  (let [t (.tree e) i (tree/find-uid t (.uid (.at e)))]
+    (if (or (.atom (.at e)) (or (= i tree/NONE) (or (!= (tree/kind-of t i) k/HOLE) (= i (.root t))))) false
+        (do
+          (begin! e)
+          (let [at (.cur e) case (empty-case e at) x (if (= case tree/NONE) at case)
+                empty (or (!= case tree/NONE) (and (line? e at) (> (kid-count e (up e at)) 1)))]
+            (when empty (leave! e x))
+            (end! e)
+            empty)))))
+;;; The case of a table, or row of a collection, that node `i` is in, if nothing is said in it yet
+;;; and there are others.
 (defn empty-case [(e (ptr Edit)) (i i64)] (-> i64)
-  (let [x (line-of e i)] (if (and (= (kind e i) k/HOLE) (and (!= x tree/NONE) (and (= (kind e x) k/CASE) (and (bare? e x) (> (kid-count e (up e x)) 2))))) x tree/NONE)))
+  (let [x (line-of e i) row (row-of e i)] (if (and (!= row tree/NONE) (and (bare-row? e row) (> (kid-count e (up e row)) 1))) row (if (and (= (kind e i) k/HOLE) (and (!= x tree/NONE) (and (= (kind e x) k/CASE) (and (bare? e x) (> (kid-count e (up e x)) 2))))) x tree/NONE))))
 ;;; What a new line of a list is: a hole, or a new node where only one kind fits that has no name.
 (defn blank! [(e (ptr Edit)) (slot String)] (-> i64) (if (= slot "k:case") (graft! e (.fresh (looks/look-of k/CASE))) (hole! e)))
 ;;; The line that node `i` is in: one of a list, or the only step there is.
@@ -905,7 +983,10 @@
 ;;; Takes an empty line out, and says which line it is that another comes after.
 (defn leave! [(e (ptr Edit)) (i i64)] (-> i64)
   (let [p (up e i) outer (if (= (kind e p) k/DO) (up e p) p) at (if (= outer tree/NONE) tree/NONE (line-of e outer))]
-    (cond (= at tree/NONE) tree/NONE
+    (cond (and (= at tree/NONE) (and (or (= (kind e p) k/ROWS) (= (up e p) tree/NONE)) (> (kid-count e p) 1)))
+            ; the rows, or the fields of a part, end here
+            (let [n (place e i)] (take-out! e i) (land! e (kid e p (if (> n 0) (- n 1) 0))) tree/NONE)
+          (= at tree/NONE) tree/NONE
           (= (kid-count e p) 1) tree/NONE          ; there is nothing else in it
           :else (do (take-out! e i)
                     (when (and (= (kind e p) k/DO) (= (kid-count e p) 1)) (let [only (kid e p 0)] (when (looks/fits? (slot-of e p) (kind e only) (kind e (up e p)) (templated? e p)) (take-out! e only) (put! e p only) (when (= at p) (land! e only)))))

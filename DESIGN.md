@@ -142,6 +142,8 @@ plain bytes: a card can flip over to show offsets, padding and size.
 
 **Sketching:** start from an empty table and type example rows. The columns and types are
 worked out from what you typed, and the rows are kept as the first example.
+A new row has the cells of the row above it. `9` makes a field a `number`, since most of what is
+sketched is a size, a place or a speed; what counts is written `whole` in the shape.
 
 ### Collections: what it is, apart from how it is stored
 A collection says what it holds, what identifies a row, and whether order matters.
