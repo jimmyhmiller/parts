@@ -89,7 +89,7 @@
                         (for [u (.uses q)] (push! (field p uses) u))
                         (engine/arrived! e from)))))
               (engine/settle! e)
-              (for [p (.parts (.b e))] (base/save-part! (.b e) p))
+              (engine/save! e)
               (problems! e)
               0)))))))
 
@@ -135,8 +135,9 @@ parts FOLDER remove NAME
 parts FOLDER run [FRAMES [FILE]]   runs `play` without a window, and says what there is after it;
                              the machine code goes to FILE (see code.sh)
 parts FOLDER hands [SEED [ACTIONS [FILE]]]   random keys and mouse in the window, which FILE says
+parts FOLDER speed STEPS…    how long it takes from a key to the new picture, with `mark:NAME` after some steps
 parts FOLDER export FILE     the program as an executable of its own
-parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER] | keys SEED [PRESSES] | kinds SEED [PRESSES]"))
+parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER] | keys SEED [PRESSES] | kinds SEED [PRESSES] | undo SEED PRESSES FOLDER"))
 
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
   (args/init! argc argv)
@@ -147,7 +148,7 @@ parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER]
         (= n 0) (usage)
         (= n 1) (app/open! (open! (get a 0)))
         (= (get a 0) "selftest")
-          (case-text what rest (if (> n 3) (get a 3) ""))
+          (case-text what rest (if (> n 3) (get a 3) "") (if (> n 4) (get a 4) ""))
         :else
           (let [e (open! (get a 0))]
             (cond
@@ -156,26 +157,28 @@ parts selftest live | random SEED [ROUNDS] | times [FUNCTIONS] | retype [FOLDER]
               (= what "find") (let [(mut words) (ArrayList::new [String] (malloc-allocator))] (for [i (range 2 n)] (push! (mut words) (get a i))) (show/find! e (mut words)))
               (= what "show") (let [p (base/find-name (.b e) rest)] (if (base/there? p) (show/part! e p) (said "there is no such part")))
               (= what "shot") (let [(mut steps) (ArrayList::new [String] (malloc-allocator))] (for [i (range 3 n)] (push! (mut steps) (get a i))) (show/load-outcomes! e) (app/shot! e rest (mut steps)))
+              (= what "speed") (let [(mut steps) (ArrayList::new [String] (malloc-allocator))] (for [i (range 2 n)] (push! (mut steps) (get a i))) (show/load-outcomes! e) (app/speed! e (mut steps)))
               (= what "hands") (app/hands! e (number-of rest 1) (number-of (if (> n 3) (get a 3) "") 500) (if (> n 4) (get a 4) "/dev/null"))
               (= what "put") (put! e)
               (= what "rename") (let [p (base/find-name (.b e) rest)]
                                   (if (or (< n 4) (not (base/there? p)) (.library p)) (said "there is no such part, or no new name")
-                                      (do (engine/rename! e p (get a 3)) (engine/settle! e) (for [q (.parts (.b e))] (base/save-part! (.b e) q)) 0)))
+                                      (do (engine/rename! e p (get a 3)) (engine/settle! e) (engine/save! e) 0)))
               (= what "remove") (let [p (base/find-name (.b e) rest)]
                                   (cond (or (not (base/there? p)) (.library p)) (said "there is no such part")
                                         (base/there? (base/user-of-kind (.b e) p)) (do (println "{} is of this kind" (.name (base/user-of-kind (.b e) p))) 1)
                                         :else
-                                      (do (engine/set-gone! e p true) (engine/settle! e) (base/save-part! (.b e) p) (problems! e) 0)))
+                                      (do (engine/set-gone! e p true) (engine/settle! e) (engine/save! e) (problems! e) 0)))
               (= what "export") (let [ok (export/export! e rest)] (engine/close! e) (if ok 0 1))
               (= what "run") (run! e (number-of rest 1) (if (> n 3) (get a 3) ""))
               :else (usage)))))))
 
-(defn case-text [(what String) (x String) (y String)] (-> i64)
+(defn case-text [(what String) (x String) (y String) (z String)] (-> i64)
   (cond (= what "live") (selftest/live!)
         (= what "random") (if (= (selftest/random! (number-of x 1) 40 60 (number-of y 10) 10) 0) 0 1)
         (= what "retype") (if (= (typist/retype-all! (.b (open! (if (> (len x) 0) x "tests/first.parts")))) 0) 0 1)
         (= what "keys") (if (= (typist/keys! (.b (open! "tests/first.parts")) (number-of x 1) (number-of y 20000)) 0) 0 1)
         (= what "kinds") (if (= (selftest/kinds! (open! (if (= (% (number-of x 1) 2) 0) "examples/nightwatch.parts" "tests/kinds.parts")) (number-of x 1) (number-of y 4000)) 0) 0 1)
+        (= what "undo") (if (= (selftest/undo! (open! (if (= (% (number-of x 1) 2) 0) "examples/nightwatch.parts" "tests/first.parts")) z (number-of x 1) (number-of y 300)) 0) 0 1)
         (= what "lasts") (if (= (selftest/lasts! (number-of x 1) (number-of y 2000)) 0) 0 1)
         (= what "times") (let [n (number-of x 1000)] (selftest/times! n n 300))
         :else (usage)))

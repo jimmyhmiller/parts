@@ -125,6 +125,7 @@
           (when (= (.part n) 0) (target! c i))
           (let [t (ty/type-at (.t c) i (reads-of c))]
             (if (ty/known? t) t (wrong c i "`{}` is no type" (.name n)))))
+      (= (.kind n) k/WRONG) (wrong c i "`{}` is no type" (.name n))
       :else (wrong! c i "a type should be here"))))
 
 ;;; ---- expressions --------------------------------------------------------------------------

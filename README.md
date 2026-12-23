@@ -1,6 +1,7 @@
 # Parts
 
 A visual, low-level language whose code is a database, compiled by Stogir on every edit.
+[GUIDE.md](GUIDE.md) is the first hour: from an empty canvas to a small game.
 [DESIGN.md](DESIGN.md) says what it is for, how it works and what is not built yet.
 
     ./run.sh                              builds build/parts and says how it is used
@@ -42,8 +43,14 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | `./check-changing-kinds.sh [seed]` | random keys in kinds with all that follows, then undone |
 | `./check-editor.sh [seed]` | types every part again from nothing, and presses random keys |
 | `./check-by-hand.sh` | makes small things from nothing with the keys someone would press |
+| `./check-guide.py` | types [the guide](GUIDE.md) into an empty codebase, and compares each step with what it says |
 | `./check-hands.sh [seed]` | random keys and mouse in the whole window |
 | `selftest lasts SEED` | collections that keep the last rows, against a plain list, while storage changes and time goes back |
+| `check-undo.sh FIRST LAST KEYS` | random keys in several parts, all undone and done again: codebase and files say the same to the letter |
+| `check-killed.py SEED TIMES` | kills the editor at random, half of the time while it writes a file: at most the line being typed is lost |
 | `./check-export.sh`, `./check-ends.sh`, `./seeds.sh` | exported programs, how things end, random edits |
+
+`bench/size.sh 100 1000 10000` says how long each key and each frame take in programs of so many parts, how
+long opening does, and how much memory it takes (processor time of the editor, by `parts FOLDER speed STEPS…`).
 
 `bench/guards.parts` is the stress level, and `bench/guards.c` the same program in C.

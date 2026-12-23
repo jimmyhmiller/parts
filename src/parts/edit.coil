@@ -666,7 +666,9 @@
 ;;; Whether what is no form at all can be in place of node `i`.
 (defn wrong-fits? [(e (ptr Edit)) (i i64)] (-> bool)
   (let [slot (slot-of e i) in (kind e (up e i))]
-    (and (!= in k/PIPE) (or (= slot "e") (or (= slot "s") (and (starts-with? slot "k:") (k/stands-for? k/WRONG (one-of slot))))))))
+    (and (!= in k/PIPE) (or (= slot "e") (a-type? e i) (or (= slot "s") (and (starts-with? slot "k:") (k/stands-for? k/WRONG (one-of slot))))))))
+;;; Whether node `i` says what type something has, or tries to.
+(defn a-type? [(e (ptr Edit)) (i i64)] (-> bool) (and (= (slot-of e i) "y") (and (!= (kind e i) k/HOLE) (!= (kind e i) k/ROW-TYPE))))
 ;;; What was typed after node `i` and cannot be there, and the node: together what is wrong here.
 (defn as-wrong! [(e (ptr Edit)) (i i64) (w String)] (-> void)
   (let [n (node e i) a (malloc-allocator)]
@@ -684,7 +686,7 @@
   (do))
 ;;; Whether the cursor is at something wrong where no expression can be: marks are only more of it.
 (defn only-wrong? [(e (ptr Edit))] (-> bool)
-  (let [i (.cur e)] (and (not (.atom e)) (and (= (kind e i) k/WRONG) (starts-with? (slot-of e i) "k:")))))
+  (let [i (.cur e)] (and (not (.atom e)) (and (= (kind e i) k/WRONG) (or (= (slot-of e i) "y") (starts-with? (slot-of e i) "k:"))))))
 
 ;;; Whether node `i` is a piece that what it is in cannot do without, and that nothing else can be.
 (defn group-here? [(e (ptr Edit)) (i i64)] (-> bool)
@@ -871,16 +873,19 @@
 (defn space! [(e (ptr Edit))] (-> void)
   (if (and (.atom e) (not (.writing e))) (do) (commit! e false))
   (set! (.said e) (if (.atom e) -1 (.uid (node e (.cur e))))))
+(defn of-one [(c u8)] (-> String) (let [(mut b) (StringBuilder::new (malloc-allocator))] (push! (mut b) c) (finish! (mut b))))
 (defn mark! [(e (ptr Edit)) (c u8)] (-> void)
   (let [wrote (.writing e)]
     (cond
       (and (!= c #\space) (only-wrong? e))
-        (do (set! (.said e) (.uid (node e (.cur e)))) (commit! e false) (when (only-wrong? e) (let [(mut b) (StringBuilder::new (malloc-allocator))] (push! (mut b) c) (as-wrong! e (.cur e) (finish! (mut b))))))
+        (do (set! (.said e) (.uid (node e (.cur e)))) (commit! e false) (when (only-wrong? e) (as-wrong! e (.cur e) (of-one c))))
       (and (= c #\space) (and (not (.waits e)) (or (another-cell? e) (another-field? e)))) (set! (.waits e) true)
       (= c #\space) (space! e)
       (= c #\() (bracket! e)
       (= c #\)) (do (commit! e false) (close! e))
       (= c #\,) (do (commit! e false) (comma! e))
+      ; `seen += 1` where a type should be: nothing is reckoned with a type
+      (and (or (and (>= (sign c) 0) (!= c #\=)) (= c #\.)) (and (not (.atom e)) (= (slot-of e (.cur e)) "y"))) (do (commit! e false) (when (a-type? e (.cur e)) (as-wrong! e (.cur e) (of-one c))))
       (= c #\.) (do (commit! e false)
                     (when (and (not (.atom e)) (and (!= (kind e (.cur e)) k/HOLE) (or (= (slot-of e (.cur e)) "e") (= (slot-of e (.cur e)) "s")))) (wrap! e (.cur e) k/GET 0)))
       (and (= c #\:) (names-field? e)) (to-field! e)
@@ -918,6 +923,7 @@
             (let [o (.whole (node e p)) new (cond (= o ops/LESS) ops/AT-MOST (= o ops/MORE) ops/AT-LEAST :else o)]
               (when (!= o new) (set! (.whole (node e p)) new) (set! (.dirty e) true))))
         (and (= (slot-of e i) "y") (leads-on! e i "=")) (do)
+        (a-type? e i) (as-wrong! e i "=")
         ; as a line that gives nothing it can only be meant to change something
         (and (or (= (kind e i) k/REF) (= (kind e i) k/GET)) (done? e i)) (wrap! e i k/SET 0)
         ; `expect a = b`: what it must be comes after it
@@ -1081,6 +1087,7 @@
 
 (const ENTER 1) (const TAB 2) (const BACK-TAB 3) (const BACKSPACE 4) (const LEFT 5) (const RIGHT 6)
 (const WIDER 7) (const ESCAPE 8) (const UNDO 9) (const REDO 10) (const EARLIER 11) (const LATER 12) (const DELETE 13)
+(const WORD-ENDS 14)       ; what is typed is all of the word, and the cursor stays at it
 
 (defn key! [(e (ptr Edit)) (key i64)] (-> void)
   (set! (.waits e) false)
@@ -1105,6 +1112,7 @@
           LEFT (do (commit! e false) (beside! e -1 false))
           RIGHT (do (commit! e false) (beside! e 1 false))
           WIDER (do (commit! e false) (wider! e))
+          WORD-ENDS (commit! e false)
           EARLIER (do (commit! e false) (move! e -1))
           LATER (do (commit! e false) (move! e 1))
           (do))
@@ -1168,17 +1176,28 @@
     (commit! e false)
     ; a word that brought holes of its own is gone on with in the first of them
     ; `expect a > b` says all there is to say: that it holds
-    (when wrote (holds! e))
+    (when (or wrote (and (not (.atom e)) (and (!= (up e (.cur e)) tree/NONE) (and (= (kind e (up e (.cur e))) k/EXPECT) (!= (kind e (.cur e)) k/HOLE))))) (holds! e))
     ; `then` and Enter: its lines begin here
     (cond (and (hole-here? e) (or wrote (and (!= (up e (.cur e)) tree/NONE) (in-line? e (up e (.cur e)))))) (when (= (slot-of e (.cur e)) "s") (clear! (field e lines)))
           (and (or wrote (!= (kind e (.cur e)) k/HOLE)) (end-lines! e)) (do)
           :else (do (clear! (field e lines)) (new-line! e)))))
+;;; Whether what is at node `x` is a yes or no, by what it is made of: a comparison, a function that
+;;; answers so, or a cell that holds one.
+(defn answers? [(e (ptr Edit)) (x i64)] (-> bool)
+  (let [n (node e x) q (base/find-id (.b e) (.part n))]
+    (case (.kind n)
+      k/IN true
+      k/OP (= (.gives (ops/op (.whole n))) #\b)
+      k/CALL (and (base/there? q) (let [f (base/called (.b e) q)] (and (base/there? f) (yes-or-no? (.tree f) (tree/kid (.tree f) (base/root f) 1)))))
+      k/REF (and (base/there? q) (and (= (base/root-kind q) k/CELL) (yes-or-no? (.tree q) (tree/kid (.tree q) (base/root q) 0))))
+      false)))
+(defn yes-or-no? [(t (ptr tree/Tree)) (i i64)] (-> bool) (let [n (tree/node t i)] (and (= (.kind n) k/REF) (= (.part n) (base/built-in "yes-no")))))
 ;;; In a test, what is expected of something that is a yes or no is yes, if nothing else is said.
 (defn holds! [(e (ptr Edit))] (-> void)
   (let [(mut x) (if (= (kind e (.cur e)) k/EXPECT) (kid e (.cur e) 0) (.cur e))]
     (while (and (!= (up e x) tree/NONE) (!= (kind e (up e x)) k/EXPECT)) (set! x (up e x)))
     (let [p (up e x)]
-      (when (and (!= p tree/NONE) (and (= (place e x) 0) (and (= (kind e (kid e p 1)) k/HOLE) (or (= (kind e x) k/IN) (and (= (kind e x) k/OP) (= (.gives (ops/op (.whole (node e x)))) #\b))))))
+      (when (and (!= p tree/NONE) (and (= (place e x) 0) (and (= (kind e (kid e p 1)) k/HOLE) (answers? e x))))
         (let [yes (new! e (tree/blank k/YES))] (put! e (kid e p 1) yes) (land! e yes)))))
   (do))
 ;;; `if a then b`, Enter: what comes is another line after all of it. With an Enter after `then`, or

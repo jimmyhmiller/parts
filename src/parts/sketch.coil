@@ -23,8 +23,10 @@
         (let [s (base/find-id b (.part (tree/node t (tree/kid t root 0))))]
           (if (or (not (base/there? s)) (or (.gone s) (or (.library s) (!= (base/root-kind s) k/SHAPE)))) (base/no-part)
               (block :one
-                (for [q (.parts b)] (when (and (!= q p) (and (!= q s) (and (not (.gone q)) (show/uses? q (.id s))))) (return-from :one (base/no-part))))
-                s))))))
+                (let [(mut l) (show/users-of e s) (mut other) false]
+                  (for [q l] (when (!= q p) (set! other true)))
+                  (free! (mut l))
+                  (if other (base/no-part) s))))))))
 
 ;;; What the rows call for: a field that is not there, or the type of one that is.
 (defsum Lesson (Nothing) (NewField [(name String)]) (HasType [(field i64) (type String)]))

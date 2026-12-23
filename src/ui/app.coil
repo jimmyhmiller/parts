@@ -14,6 +14,7 @@
 (import "vl.platform.clipboard" :as clipboard)
 (import "vl.platform.display" :as d :use [Color Scene])
 (import "vl.platform.path" :as path)
+(import "vl.platform.window" :as window)
 (import "parts.base" :as base :use [Part])
 (import "parts.complete" :as complete :use [Candidate])
 (import "parts.sketch" :as sketch :use [Lesson])
@@ -27,6 +28,8 @@
 (import "parts.show" :as show)
 (import "parts.state" :as state)
 (import "parts.text" :as text)
+(import "parts.times" :as times)
+(import "coil.slice" :use [sort])
 (import "parts.tree" :as tree)
 (import "parts.types" :as ty)
 (import "parts.world" :as world)
@@ -55,7 +58,7 @@
    (naming bool) (name StringBuilder)
    (offers (ArrayList Candidate)) (offered i64)
    (edited String) (compiled i64) (carried i64) (ran i64) (tests i64) (failed i64) (took f64)    ; of the last edit
-   (live f64) (unsaved bool) (touched f64) (resting bool)
+   (live f64) (unsaved bool) (hurry bool) (touched f64) (resting bool)
    (says String)])
 
 ;;; What a search finds: a part, or a new one of a kind.
@@ -71,7 +74,7 @@
             :cam (camera/camera-new) :w 1280.0 :h 800.0 :drag NOTHING :px 0.0 :py 0.0 :hand (hands/none) :playing false :again false :held 0 :pressed 0 :mx 0.0 :my 0.0 :then 0.0
             :searching false :query (StringBuilder::new a) :found (ArrayList::new [Found] a) :chosen 0 :naming false :name (StringBuilder::new a)
             :offers (ArrayList::new [Candidate] a) :offered 0 :edited "" :compiled 0 :carried 0 :ran 0 :tests 0 :failed 0 :took 0.0
-            :live 0.0 :unsaved false :touched 0.0 :resting true :says "")))
+            :live 0.0 :unsaved false :hurry false :touched 0.0 :resting true :says "")))
 
 (defn hue [(x i64)] (-> Color) (box/color x))
 (defn card-at [(w (ptr Window)) (i i64)] (-> (ptr Card)) (elem (field w cards) i))
@@ -172,7 +175,7 @@
   (when (and (>= (.focus w) 0) (not (view? (card-at w (.focus w)))))
     (let [c (card-at w (.focus w)) at (.at (.ed c))]
       (set! (.old c) true)
-      (when (.writing (.ed c)) (edit/key! (.ed c) edit/WIDER) (changed! w (.focus w)) (learn! w (.focus w)))
+      (when (.writing (.ed c)) (edit/key! (.ed c) edit/WORD-ENDS) (changed! w (.focus w)) (learn! w (.focus w)))
       (when (edit/end-line! (.ed c)) (changed! w (.focus w)))))
   (clear! (field w offers))
   (set! (.held w) 0)
@@ -288,19 +291,21 @@
 
 ;;; ---- finding and making --------------------------------------------------------------------------------
 
+(const MOST-FOUND 10)
 (defn search! [(w (ptr Window))] (-> void)
   (let [(mut words) (ArrayList::new [String] (malloc-allocator)) l (field w found)]
     (clear! l)
     (for [x (split (as-str (.query w)) " ")] (when (> (len x) 0) (push! (mut words) x)))
     (for [p (.parts (.b (.e w)))]
       (let [s (show/score (.b (.e w)) p (mut words))]
-        (when (> s 0)
+        ; as many as are shown
+        (when (and (> s 0) (or (< (len l) MOST-FOUND) (> s (.score (get l (- (len l) 1))))))
+          (when (= (len l) MOST-FOUND) (pop! l) (do))
           (push! l (Found :part p :kind -1 :score s))
           (let [(mut j) (- (len l) 1)]
             (while (and (> j 0) (< (.score (get l (- j 1))) s))
               (let [x (get l j)] (set! l j (get l (- j 1))) (set! l (- j 1) x))
               (set! j (- j 1)))))))
-    (while (> (len l) 10) (pop! l))
     ; a name nobody has can be given to something new
     (let [name (new-name w) only (named-kind (trim (as-str (.query w))))]
       (when (and (text/name? name) (and (< (find-space name) 0) (not (own? w name))))
@@ -443,7 +448,13 @@
             (when (< (.frame m) here) (set! best (.frame m))))))
     (when (>= best 0) (to-frame! w best))))
 
-(defn play! [(w (ptr Window)) (on bool)] (-> void) (set! (.again w) false) (set! (.playing w) on) (set! (.then w) 0.0) (all-old! w))
+;;; Runs the program, or has it stand still: then what is said of its parts is what they did in the
+;;; last frame, and not in the one that was last looked at while it ran.
+(defn play! [(w (ptr Window)) (on bool)] (-> void)
+  (let [was (.playing w)]
+    (set! (.again w) false) (set! (.playing w) on) (set! (.then w) 0.0)
+    (when (and was (not on)) (program/watch! (.g w)))
+    (all-old! w)))
 ;;; ---- input ------------------------------------------------------------------------------------------------
 
 (defn typed! [(b (ptr StringBuilder)) (c u32)] (-> void)
@@ -460,6 +471,8 @@
     (key-went-down! w code char typed m)))
 (defn key-went-down! [(w (ptr Window)) (code i64) (char u32) (typed u32) (m Mods)] (-> void)
   (set! (.says w) "")
+  ; a line that is done is kept in the next frame: whatever happens, no more than one can be lost
+  (when (or (.command m) (match (rune-of typed) (Some [_] false) (None [] (!= code 51)))) (set! (.hurry w) true))
   (cond
     (.command m) (command! w code char m)
     (.searching w) (search-key! w code typed)
@@ -702,14 +715,14 @@
 
 (defn canvas-file [(w (ptr Window))] (-> String) (format (malloc-allocator) "{}/.canvas" (.folder (.b (.e w)))))
 (defn save! [(w (ptr Window))] (-> void)
-  (set! (.unsaved w) false)
+  (set! (.unsaved w) false) (set! (.hurry w) false)
   (when (> (len (.folder (.b (.e w)))) 0)
-    (for [p (.parts (.b (.e w)))] (when (or (> (.version p) 0) (or (.gone p) (= (len (.saved p)) 0))) (base/save-part! (.b (.e w)) p)))
+    (engine/save! (.e w))
     (show/save-outcomes! (.e w))
     (let [(mut b) (StringBuilder::new (malloc-allocator)) file (canvas-file w) k (.cam w)]
       (format! (mut b) "view {:.1} {:.1} {:.3}\n" (.x k) (.y k) (.zoom k))
       (for [c (.cards w)] (format! (mut b) "{:016x} {:.1} {:.1}\n" (if (base/there? (.part c)) (.id (.part c)) (: 0 u64)) (.x c) (.y c)))
-      (match (fs/write-file (malloc-allocator) file (as-str b)) (Ok [_] 0) (Err [_] (do (set! (.says w) "the canvas could not be saved") 0)))
+      (unless (base/write-whole! file (as-str b)) (set! (.says w) "the canvas could not be saved"))
       (free! (mut b)) (String::free! (malloc-allocator) file)))
   (do))
 (defn number-in [(s String)] (-> f32) (match (text/decimal s) (Some [x] (cast f32 x)) (None [] 0.0)))
@@ -798,10 +811,24 @@
       (let [kind (base/root-kind p) t (.tree p) place (case kind k/CELL 1 k/COLLECTION 1 k/REGION 0 -1)]
         (if (or (< place 0) (>= place (tree/kid-count t (base/root p)))) (base/no-part) (base/find-id (.b (.e w)) (.part (tree/node t (tree/kid t (base/root p) place))))))))
 
+;;; The regions that something on the canvas lives in, in the order of the codebase.
+(defn regions-seen [(w (ptr Window))] (-> (ArrayList (ptr Part)))
+  (let [(mut out) (ArrayList::new [(ptr Part)] (malloc-allocator))]
+    (for [c (.cards w)]
+      (let [(mut q) (region-of w (.part c)) (mut far) 0]
+        (while (and (base/there? q) (< far 20))
+          (unless (block :there (for [x out] (when (= x q) (return-from :there true))) false)
+            (push! (mut out) q)
+            (let [(mut j) (- (len out) 1)]
+              (while (and (> j 0) (< (base/place-of (.b (.e w)) (.id q)) (base/place-of (.b (.e w)) (.id (get out (- j 1))))))
+                (set! (mut out) j (get out (- j 1))) (set! (mut out) (- j 1) q) (set! j (- j 1)))))
+          (set! q (region-of w q)) (set! far (+ far 1)))))
+    out))
 ;;; A box around the cards of what lives in each region, those of the regions inside it too.
 (defn regions! [(w (ptr Window)) (s (ptr Scene))] (-> void)
-  (for [r (.parts (.b (.e w)))]
-    (when (and (= (base/root-kind r) k/REGION) (not (.gone r)))
+  (let [(mut seen) (regions-seen w)]
+  (for [r seen]
+    (when (not (.gone r))
       (let [(mut l) (: 1.0e9 f32) (mut t) (: 1.0e9 f32) (mut right) (: -1.0e9 f32) (mut low) (: -1.0e9 f32) (mut any) false]
         (for [c (.cards w)]
           (let [(mut q) (region-of w (.part c)) (mut far) (: 1.0 f32)]
@@ -818,6 +845,7 @@
           (let [width (.width (box/shaped (.t w) (.name r) box/SANS 12.5))]
             (box/line! s (+ l 14.0) (- t 2.0) (+ width 12.0) 5.0 (hue 0xf3f1ec))
             (say! w s (.name r) box/SANS 12.5 (+ l 20.0) (+ t 4.0) 0x5b6470))))))
+  (free! (mut seen)))
   (do))
 
 (defn min [(a f32) (b f32)] (-> f32) (if (< a b) a b))
@@ -994,7 +1022,7 @@
           (set! (.then w) (.time frame))
           (when (> (- (.time frame) (.live w)) LIVE-EVERY) (set! (.live w) (.time frame)) (program/watch! (.g w)) (all-old! w))))
       (when (< (.touched w) 0.0) (set! (.touched w) (.time frame)))
-      (when (and (.unsaved w) (and (= (.drag w) NOTHING) (> (- (.time frame) (.touched w)) SAVE-AFTER))) (save! w))
+      (when (and (.unsaved w) (and (= (.drag w) NOTHING) (> (- (.time frame) (.touched w)) (if (.hurry w) 0.0 SAVE-AFTER)))) (save! w))
       (when (and (not (.resting w)) (> (- (.time frame) (.touched w)) 0.3)) (set! (.resting w) (engine/rest-some! (.e w) 3000000)))
       (for [i (range 0 (len (.cards w)))] (when (.old (card-at w i)) (build! w i)))
       (dots! w s)
@@ -1069,6 +1097,47 @@
           c (cast u32 (if (= (len s) 1) (get s 0) (: 0 u8)))]
       (if down (push! l (KeyDown :code code :char c :typed c :mods m)) (push! l (KeyUp :code code))))))
 
+;;; How long it takes from a key until all that follows from it is drawn, and how long the frames after
+;;; it do: in milliseconds this thread worked, which other programs do not add to. Steps are as for a
+;;; picture, ten keys a second; `mark:NAME` says the times since the last one under that name. Handing
+;;; the drawing to the screen is not in it.
+(defn speed! [(e (ptr Engine)) (steps (ptr (ArrayList String)))] (-> i64)
+  (let [a (malloc-allocator) (mut w) (window e) (mut host) (window/window-host-new (window/window-options c"speed" 1280.0 800.0))
+        (mut clock) (: 1000.0 f64) (mut keys) (ArrayList::new [f64] a) (mut frames) (ArrayList::new [f64] a)]
+    (draw! (mut w) (mut (.scene host)) (frame-at (mut host) clock))
+    (println "open: {:.1} ms worked until the first picture" (/ (cast f64 (engine/worked)) 1000000.0))
+    (for [s steps]
+      (if (starts-with? s "mark:")
+          (do
+            ; until all is saved and at rest
+            (for [_ (range 0 60)] (speed-frame! (mut w) (mut host) (mut clock) (mut frames)))
+            (let [name (sub s 5 (len s))] (say-speed name "keys" (mut keys)) (say-speed name "frames after" (mut frames))))
+          (let [(mut l) (ArrayList::new [Event] a)]
+            (step! (mut l) s)
+            (for [x l]
+              (let [t (engine/worked)]
+                (on-event! (mut w) x (frame-at (mut host) clock))
+                (d/scene-clear! (mut (.scene host)))
+                (draw! (mut w) (mut (.scene host)) (frame-at (mut host) clock))
+                (match x (KeyDown [code char typed mods] (push! (mut keys) (/ (cast f64 (- (engine/worked) t)) 1000000.0))) (_ (do))))
+              (for [_ (range 0 6)] (speed-frame! (mut w) (mut host) (mut clock) (mut frames))))
+            (free! (mut l)))))
+    (save! (mut w))
+    (engine/close! e)
+    0))
+(defn frame-at [(host (ptr window/WindowHost)) (t f64)] (-> Frame)
+  (Frame :width (.width host) :height (.height host) :scale (.scale host) :time t :device (.device (.renderer host))))
+(defn speed-frame! [(w (ptr Window)) (host (ptr window/WindowHost)) (clock (ptr f64)) (frames (ptr (ArrayList f64)))] (-> void)
+  (let [t (engine/worked)]
+    (store! clock (+ (load clock) (/ 1.0 60.0)))
+    (d/scene-clear! (field host scene))
+    (draw! w (field host scene) (frame-at host (load clock)))
+    (push! frames (/ (cast f64 (- (engine/worked) t)) 1000000.0))))
+(defn say-speed [(name String) (what String) (l (ptr (ArrayList f64)))] (-> void)
+  (when (> (len l) 0)
+    (sort (slice l) (fnptr-of times/by-size))
+    (println "{}, {}: {:.2} ms median, {:.2} worst, of {}" name what (get l (/ (len l) 2)) (get l (- (len l) 1)) (len l)))
+  (clear! l))
 ;;; Does `n` things at random in the window, as a hand could, and then looks whether every part
 ;;; is well formed. It never copies: what is on the clipboard is somebody's.
 (def WORDS-TYPED ["ball" "balls" "number" "if" "from" "each" "x" "let" "play" "bounce" "passed" "at" "table" "set" "point" "yes" "guard"])

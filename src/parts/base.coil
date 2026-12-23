@@ -27,12 +27,17 @@
 
 (extern arc4random_buf :cc (cc/NativeCc::C) [(ptr i8) u64] (-> void))
 
+(const NEVER 0) (const STALE 1) (const INDEXED 2)
 (defstruct Part
   [(id u64)
    (name String)
    (tree (ptr tree/Tree))
    (library bool)          ; comes with the language, and is not saved with the codebase
+   (takes String) (takes-at i64)  ; its signature in words, and when that was so (parts.show)
    (saved String)          ; the file it was last written to
+   (bound u64) (rebound i64) ; which things its names are, in one number, and how often that became others
+   (indexed i64)           ; whether it is known what its tree refers to now (parts.engine)
+   (kept i64)              ; how it was then, as `stamp` has it; -1 if it never was
    (gone bool)             ; taken out; kept for undo and for what still refers to it
    (version i64)           ; goes up each time the tree is replaced
    (named i64)             ; and each time the name is
@@ -55,15 +60,19 @@
    (by-name (HashMap u64 (ptr (ArrayList i64))))   ; by a name's digest, those that have or had it
    (under (ptr i8))       ; the codebase that what is read here will be put in, if there is one
    (engine (ptr i8))      ; whose it is (parts.engine)
+   (forms-at i64)         ; what `k/written` was when the files were last seen to say what forms are called now
+   (names i64)            ; goes up each time a part gets a name
    (folder String)])      ; "" for one that is only in memory
 
 (defn new-base [(folder String)] (-> (ptr Base))
   (alloc/box! (malloc-allocator) Base
-    (Base :parts (ArrayList::new [(ptr Part)] (malloc-allocator)) :by-id (HashMap::new [u64 i64] (malloc-allocator)) :by-name (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :under (cast (ptr i8) 0) :engine (cast (ptr i8) 0) :folder folder)))
+    (Base :parts (ArrayList::new [(ptr Part)] (malloc-allocator)) :by-id (HashMap::new [u64 i64] (malloc-allocator)) :by-name (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :under (cast (ptr i8) 0) :engine (cast (ptr i8) 0) :names 0 :forms-at -1 :folder folder)))
 
 (defn no-part [] (-> (ptr Part)) (cast (ptr Part) 0))
 (defn there? [(p (ptr Part))] (-> bool) (!= p (no-part)))
 
+;;; Where in the codebase a part is; -1 if it is not in it.
+(defn place-of [(b (ptr Base)) (id u64)] (-> i64) (match (get (.by-id b) id) (Some [i] i) (None [] -1)))
 (defn find-id [(b (ptr Base)) (id u64)] (-> (ptr Part))
   (match (get (.by-id b) id) (Some [i] (get (.parts b) i)) (None [] (no-part))))
 
@@ -83,6 +92,7 @@
         l (match (get (.by-name b) h) (Some [l] l)
             (None [] (let [l (alloc/box! (malloc-allocator) (ArrayList i64) (ArrayList::new [i64] (malloc-allocator)))] (set! (field b by-name) h l) l)))]
     (set! (.name p) (text/copy name))
+    (set! (.names b) (+ (.names b) 1))
     (block :once (for [x l] (when (= x i) (return-from :once 0))) (push! l i) 0))
   (do))
 
@@ -129,7 +139,7 @@
 (defn add-made! [(b (ptr Base)) (of (ptr Part)) (role String) (t (ptr tree/Tree))] (-> (ptr Part))
   (let [id (made-id (.id of) role)
         p (alloc/box! (malloc-allocator) Part
-            (Part :id id :name (made-name of role) :tree t :library true :saved "" :gone false :version 1 :named 1 :worked-on false
+            (Part :id id :name (made-name of role) :tree t :library true :saved "" :kept -1 :indexed NEVER :bound (: 0 u64) :rebound 0 :takes "" :takes-at -1 :gone false :version 1 :named 1 :worked-on false
                   :uses (ArrayList::new [Use] (malloc-allocator)) :check (cast (ptr i8) 0) :made-by (.id of) :role (text/copy role) :faults (ArrayList::new [Fault] (malloc-allocator)) :home (cast (ptr i8) 0)))]
     (set! (field b by-id) id (len (.parts b)))
     (push! (field b parts) p)
@@ -147,7 +157,7 @@
 
 (defn add-part! [(b (ptr Base)) (id u64) (name String) (t (ptr tree/Tree)) (library bool)] (-> (ptr Part))
   (let [p (alloc/box! (malloc-allocator) Part
-            (Part :id id :name (text/copy name) :tree t :library library :saved "" :gone false :version 1 :named 1 :worked-on false
+            (Part :id id :name (text/copy name) :tree t :library library :saved "" :kept -1 :indexed NEVER :bound (: 0 u64) :rebound 0 :takes "" :takes-at -1 :gone false :version 1 :named 1 :worked-on false
                   :uses (ArrayList::new [Use] (malloc-allocator)) :check (cast (ptr i8) 0) :made-by 0 :role "" :faults (ArrayList::new [Fault] (malloc-allocator)) :home (cast (ptr i8) 0)))]
     (set! (field b by-id) id (len (.parts b)))
     (push! (field b parts) p)
@@ -189,7 +199,10 @@
 
 ;;; Has every name in the part's tree that is another part's find it: by the file's `uses`
 ;;; first, then by name. Names of members are found when the part is checked, by type.
-(defn link! [(b (ptr Base)) (p (ptr Part))] (-> void) (link-tree! b (.tree p) (field p uses)))
+(defn link! [(b (ptr Base)) (p (ptr Part))] (-> void)
+  (index-again! p)
+  (link-tree! b (.tree p) (field p uses))
+  (when (= (.bound p) 0) (note-bound! p)))
 (defn link-tree! [(b (ptr Base)) (t (ptr tree/Tree)) (uses (ptr (ArrayList Use)))] (-> void)
   (do
     (for [i (range 0 (tree/size t))]
@@ -217,11 +230,29 @@
           0))))
   (do))
 
-;;; Writes into the tree what each thing it refers to is called now.
-(defn refresh-names! [(b (ptr Base)) (p (ptr Part))] (-> void)
-  (let [t (.tree p)]
+;;; What its tree refers to may be something else from now on.
+(defn index-again! [(p (ptr Part))] (-> void) (when (= (.indexed p) INDEXED) (set! (.indexed p) STALE)))
+;;; Its names have been found again, by what the rest of the codebase is now. Where one is something
+;;; else than it was, the part has changed, though nobody edited it: its file says which it is.
+(defn note-bound! [(p (ptr Part))] (-> void)
+  (let [(mut h) (: 1 u64)]
+    (for [n (.nodes (.tree p))]
+      (when (or (!= (.part n) 0) (>= (.member n) 0)) (set! h (tree/mix h (tree/mix (.part n) (cast u64 (.member n)))))))
+    (when (!= h (.bound p))
+      (when (!= (.bound p) 0) (set! (.rebound p) (+ (.rebound p) 1)))
+      (set! (.bound p) h)
+      (index-again! p))))
+;;; Goes up with whatever happens to a part.
+(defn stamp [(p (ptr Part))] (-> i64) (+ (* 2 (+ (.version p) (.named p) (.rebound p))) (if (.gone p) 1 0)))
+;;; Whether a part is not in its file as it is now.
+(defn unsaved? [(p (ptr Part))] (-> bool) (!= (.kept p) (stamp p)))
+
+;;; Writes into the tree what each thing it refers to is called now; whether any was called
+;;; something else.
+(defn refresh-names! [(b (ptr Base)) (p (ptr Part))] (-> bool)
+  (let [t (.tree p) (mut other) false]
     (for [i (range 0 (tree/size t))]
-      (let [n (tree/live t i)]
+      (let [n (tree/live t i) was (.name n)]
         (when (= (.atom (k/kind (.kind n))) #\r)
           (cond
             (and (= (.part n) 0) (>= (.member n) 0))
@@ -232,8 +263,9 @@
                 (when (there? o)
                   (set! (.name n) (if (and (= (.kind n) k/MAKE) (!= (.member n) -1))
                                       (format (malloc-allocator) "{}.{}" (.name o) (member-name o (.member n)))
-                                      (member-name o (.member n)))))))))))
-  (do))
+                                      (member-name o (.member n))))))))
+        (when (!= was (.name n)) (set! other true))))
+    other))
 
 ;;; ---- files --------------------------------------------------------------------------------
 
@@ -587,17 +619,37 @@
 (defn file-of [(b (ptr Base)) (p (ptr Part))] (-> String)
   (format (malloc-allocator) "{}/{}~{:04x}.part" (.folder b) (.name p) (& (.id p) 0xffff)))
 
+;;; Has the file say this: whoever reads it, however this ends, finds all of what it said before or
+;;; all of what it says now. False if it cannot be written.
+(defn write-whole! [(path String) (says String)] (-> bool)
+  (let [a (malloc-allocator) other (format a "{}.new" path)
+        good (match (fs/write-file a other says) (Err [_] false) (Ok [_] (match (fs/rename a other path) (Ok [_] true) (Err [_] false))))]
+    (String::free! a other)
+    good))
+
+;;; Forms that somebody defined may be called something else, or hold other things, than when the parts
+;;; that are written in them were kept: those are to be written again.
+(defn forms-changed! [(b (ptr Base))] (-> void)
+  (when (!= (.forms-at b) (k/written))
+    (set! (.forms-at b) (k/written))
+    (for [p (.parts b)]
+      (when (block :yes (for [n (.nodes (.tree p))] (when (not (k/built-in? (.kind n))) (return-from :yes true))) false)
+        (set! (.kept p) -1)))))
+
 ;;; Writes a part's file; takes it away if the part is gone.
 (defn save-part! [(b (ptr Base)) (p (ptr Part))] (-> void)
   (unless (or (.library p) (= (len (.folder b)) 0))
     (let [path (file-of b p)]
-      (when (and (> (len (.saved p)) 0) (or (.gone p) (!= (.saved p) path)))
-        (libc/unlink (str/to-cstr (malloc-allocator) (.saved p))))
+      ; whenever this ends, there is one file of the part
+      (when (> (len (.saved p)) 0)
+        (cond (.gone p) (do (libc/unlink (str/to-cstr (malloc-allocator) (.saved p))) (do))
+              (!= (.saved p) path) (match (fs/rename (malloc-allocator) (.saved p) path) (Ok [_] (do)) (Err [_] (do)))
+              :else (do)))
       (if (.gone p) (set! (.saved p) "")
-          (let [text (part-text b p) other (format (malloc-allocator) "{}.new" path)]
-            (match (fs/write-file (malloc-allocator) other text) (Ok [_] 0) (Err [_] (panic "{} cannot be written" other)))
-            (match (fs/rename (malloc-allocator) other path) (Ok [_] 0) (Err [_] (panic "{} cannot be written" path)))
-            (set! (.saved p) path)))))
+          (do
+            (unless (write-whole! path (part-text b p)) (panic "{} cannot be written" path))
+            (set! (.saved p) path)))
+      (set! (.kept p) (stamp p))))
   (do))
 
 ;;; Whether the part in a file's text is a kind: `(part NAME ID (kind …`.
@@ -636,8 +688,12 @@
                 (when (= (holds-kind? (get texts i)) kinds)
                   (let [path (format a "{}/{}" (.folder b) (get names i)) from (len (.parts b))]
                     (match (read-parts! b (get texts i) false)
-                      (Ok [_] (for [j (range from (len (.parts b)))] (set! (.saved (get (.parts b) j)) path)))
+                      (Ok [_] (for [j (range from (len (.parts b)))] (let [p (get (.parts b) j)]
+                                (set! (.saved p) path)
+                                ; one that has no identity in its file, or another name than that, is still to be written
+                                (when (and (contains? (get texts i) (format a " {:016x}" (.id p))) (= path (file-of b p))) (set! (.kept p) (stamp p))))))
                       (Err [f] (push! wrong (format a "{}, at byte {}: {}" path (.at f) (.says f)))))))))
             (free! (mut texts)))
           (free! (mut names))
+          (set! (.forms-at b) (k/written))
           true)))))

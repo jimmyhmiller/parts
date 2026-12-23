@@ -55,6 +55,10 @@ by of-a-kind t '(test (expect (knob) 8))' "${dial[@]}" key:escape 'type:dial kno
 # what cannot go on so stays as it was typed
 by words f '(function whole (wrong "foo bar baz"))' 'type:function f' key:enter type:whole key:tab 'type:foo bar baz' key:escape &
 by bare Dial '(kind (holds (form dial :slots "e" :looks "0" :new "(dial ?)" :is "part" :says "")) (means (gives call (function number (* (the 0) 2)))) (checks (wrong "if the 0 > 9") (gap "far")))' "${dial[@]}" type:checks key:enter 'type:if the 0 > 9' key:enter 'type:gap "far"' key:escape &
+# whoever comes back to a card is where they left it; and a type keeps all that was typed there
+by back f '(function (params (param d number)) yes-no (< (- d 3) 80))' 'type:function f' key:enter 'type:d: number' key:tab type:yes-no key:tab 'type:d - 3 < 50' key:escape type:f key:enter type:80 key:escape &
+by asks t '(test (do (expect (f 1) yes) (expect (f 9) no)))' 'type:function f' key:enter 'type:d: number' key:tab type:yes-no key:tab 'type:d < 5' key:escape 'type:test t' key:enter 'type:expect f(1)' key:enter 'type:expect f(9) = no' key:escape &
+by no-type f '(function (params (param d number)) (wrong "seen + = 1") (+ d 1))' 'type:function f' key:enter 'type:d: number' key:tab 'type:seen += 1' key:tab 'type:d + 1' key:escape &
 # a whole small game: catch what falls
 by game play '(function nothing (do (if (. held left) (set basket (- basket 6))) (if (. held right) (set basket (+ basket 6))) (pipe (from d drops) (each (set (. (. d at) y) (+ (. (. d at) y) (. d speed))) (if (and (> (. (. d at) y) 370) (< (abs (- (. (. d at) x) basket)) 50)) (set score (+ score 1))) (if (> (. (. d at) y) 400) (set (. d at) (at (between 0 640) 0))) (draw-disc (. d at) 10 (rgb 0.3 0.6 1)))) (draw-box (at (- basket 50) 380) (at 100 12) (rgb 1 1 1)) (draw-number (at 20 20) 24 score (rgb 1 1 1))))' \
   'type:cell score' key:enter type:number key:tab type:0 key:escape 'type:cell basket' key:enter type:number key:tab type:400 key:escape \
@@ -68,4 +72,4 @@ near() {   # cards that are opened one after another are beside each other, also
   far=$(awk '$1 != "view" {n++; if ($2>3000||$2<-3000||$3>3000||$3<-3000) f++} END{print n+0, f+0}' "$t/near/.canvas")
   if [ "$far" = "3 0" ]; then echo "near: ok"; else echo "near: wrong"; echo "  cards, and how many are far away: $far"; fi; }
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 39 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 42 ok"

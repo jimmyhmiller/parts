@@ -44,7 +44,7 @@
 (const CELLS-SIZE (* 256 MB))
 (const CHUNKS (+ STATE CELLS-SIZE))
 (const CHUNK (* 32 MB))
-(const SIZE (* 65536 MB))
+(const SIZE (* 262144 MB))    ; addresses, not memory: enough for some 2,700 collections. Four times as many cost a third more for each run of tests
 (const MOST-ROWS 4194304)
 (const CHUNK-COUNT (/ (- SIZE CHUNKS) CHUNK))
 
@@ -125,6 +125,13 @@
     w))
 
 (defn word [(w (ptr World)) (n i64)] (-> (ptr i64)) (cast (ptr i64) (+ (.at w) (* n 8))))
+
+;;; Nothing has stopped yet, and nothing is left of what stopped before: a value that is smaller
+;;; than its word fills only a part of it.
+(defn go! [(w (ptr World))] (-> void)
+  (for [i (range 0 (* 2 (load (word w STOP-LEAVES))))] (store! (word w (+ STOP-VALUES i)) 0))
+  (store! (word w STOP-LEAVES) 0)
+  (store! (word w STOP-WHY) FINE))
 
 ;;; ---- functions ---------------------------------------------------------------------------
 

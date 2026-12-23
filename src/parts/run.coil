@@ -197,8 +197,7 @@
   (while (and (< (load (box-word* w n FROM)) (load (box-word* w n COUNT))) (< (load (box-word* w n HOW)) RECORDS-END))
     (own-state! w)
     (libc/memset (cast (ptr i8) (world/mark-address w 0)) (: 0 i32) (load (box-word* w n SLOT)))
-    (store! (world/word w world/STOP-WHY) world/FINE)
-    (store! (world/word w world/STOP-LEAVES) 0)
+    (world/go! w)
     ; Where nothing asks whether a cell has begun, all of them do first.
     (for [i (range 0 (load (box-word* w n BEGINS)))] (run-slot! w (load (index (results-of w n) (+ BEGIN-LIST i))) world/PLAIN))
     (run-slot! w (load (index (results-of w n) (+ TEST-LIST (load (box-word* w n FROM))))) (load (box-word* w n TESTED)))

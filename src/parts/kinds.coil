@@ -243,6 +243,11 @@
 ;;; is older can be told, and be given the form that is now.
 (def CHANGES (var/var-static i64 0))
 (defn changes [] (-> i64) (get CHANGES))
+;;; Goes up each time a form that there is gets another name or holds other things: a file that is written in it
+;;; says something else from then on.
+(def WRITTEN (var/var-static i64 0))
+(defn written [] (-> i64) (get WRITTEN))
+(defn written-anew! [] (-> void) (set WRITTEN (+ (get WRITTEN) 1)))
 
 ;;; Gives form `old` what it says now, or adds one if that is -1. Its number stays the same for
 ;;; as long as the program runs: trees have it in them.
@@ -251,6 +256,7 @@
     (set! (.row f) row)
     (if (< old 0) (do (push! all f) (- (len all) 1))
         (let [was (get all old)]
+          (when (or (!= (.name (.kind was)) (.name k)) (or (!= (.atom (.kind was)) (.atom k)) (!= (.slots (.kind was)) (.slots k)))) (written-anew!))
           (when (or (!= (.atom (.kind was)) (.atom k)) (!= (.slots (.kind was)) (.slots k)))
             (set CHANGES (+ (get CHANGES) 1))
             (push! (mut (.was (elem all old))) (Was :until (get CHANGES) :atom (.atom (.kind was)) :slots (.slots (.kind was)))))
@@ -259,7 +265,9 @@
           (set! all old f)
           old))))
 ;;; Calls a form something else; nothing, if there is no such form any more.
-(defn call! [(f i64) (name String)] (-> void) (set! (.name (.kind (elem (forms) f))) name))
+(defn call! [(f i64) (name String)] (-> void)
+  (when (!= name (kind-name f)) (written-anew!))
+  (set! (.name (.kind (elem (forms) f))) name))
 ;;; Calls it something else wherever it is said that it can be, and could be before.
 (defn rename! [(f i64) (name String)] (-> void)
   (let [old (kind-name f) owner (owner-of f) all (forms)]

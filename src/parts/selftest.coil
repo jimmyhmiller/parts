@@ -16,6 +16,7 @@
 (import "coil.primitive" :as p)
 (import "parts.kinds" :as k)
 (import "parts.times" :as times)
+(import "parts.show" :as show)
 (import "parts.tree" :as tree)
 (import "parts.text" :as text)
 (import "parts.base" :as base :use [Base Part])
@@ -217,6 +218,10 @@
     (engine/run-tests! n true)
     (for [q (.parts b)]
       (let [p0 (base/find-id (.b e) (.id q)) c0 (engine/check-of p0) c1 (engine/check-of q)]
+        (let [(mut l) (show/users-of e p0) (mut n) 0]
+          (for [x (.parts (.b e))] (when (and (!= x p0) (and (not (.gone x)) (show/uses? x (.id p0)))) (set! n (+ n 1))))
+          (when (!= n (len l)) (set! wrong (+ wrong 1)) (println "    {} parts use {}, and {} are known to" n (.name p0) (len l)))
+          (free! (mut l)))
         (when (!= (len (.problems c0)) (len (.problems c1)))
           (set! wrong (+ wrong 1))
           (println "    {} has {} problems, and made anew {}" (.name q) (len (.problems c0)) (len (.problems c1)))
@@ -539,6 +544,65 @@
               (for [i (range 0 (state/rows-in h))] (if (state/alive? h i) (print " {}" (leaf e "nums" i 0)) (print " -")))
               (println "; header {} {} {}, count {}" (state/header h 0) (state/header h 1) (state/header h 2) (leaf e "count" 0 0)))
             1))))
+
+;;; Presses keys at random in several parts of a codebase by turns, with all that follows from each,
+;;; and saves now and then. Then all of it is undone, the last first, and done again: each time the
+;;; codebase and its files have to say, to the letter, what they said before.
+(defstruct Step [(of i64) (before i64) (after i64)])
+(defn undo! [(e (ptr Engine)) (folder String) (seed i64) (presses i64)] (-> i64)
+  (let [b (.b e) a (malloc-allocator) (mut d) (typist/Dice :x (cast u64 (+ (* seed 7919) 12345))) (mut parts) (ArrayList::new [(ptr Part)] a) (mut eds) (ArrayList::new [(ptr edit/Edit)] a)
+        (mut steps) (ArrayList::new [Step] a) (mut typed) (StringBuilder::new a) (mut bad) 0]
+    (set! (.folder b) folder)
+    (for [_ (range 0 200)] (typist/roll! (mut d) 2))
+    (while (< (len parts) 8)
+      (let [p (get (.parts b) (typist/roll! (mut d) (len (.parts b))))]
+        (unless (or (.library p) (block :there (for [q parts] (when (= p q) (return-from :there true))) false))
+          (push! (mut parts) p) (push! (mut eds) (edit/edit b (tree/same-tree (.tree p)))))))
+    (engine/save! e)
+    (let [start (all-texts b)]
+      (for [n (range 0 presses)]
+        (let [i (typist/roll! (mut d) (len parts)) p (get parts i) ed (get eds i) before (len (.past ed))]
+          (edit/absorb! ed (.tree p))
+          (if (= (typist/roll! (mut d) 4) 0)
+              (let [key (get [edit/ENTER edit/TAB edit/BACKSPACE edit/WIDER edit/BACKSPACE edit/EARLIER edit/LATER edit/DELETE] (typist/roll! (mut d) 8))]
+                (format! (mut typed) " {}<{}>" (.name p) key)
+                (edit/key! ed key))
+              (let [w (get typist/WORDS (typist/roll! (mut d) (len typist/WORDS)))]
+                (format! (mut typed) " {}:{}" (.name p) w)
+                (for [c (bytes w)] (edit/type! ed c))))
+          ; whoever goes on elsewhere has ended the word
+          (edit/key! ed edit/WORD-ENDS)
+          (follow! e p ed)
+          (push! (mut steps) (Step :of i :before before :after (len (.past ed))))
+          (when (= (% n 20) 0) (engine/save! e))))
+      (engine/save! e)
+      (let [end (all-texts b)]
+        (set! bad (+ bad (same-files b "after the keys")))
+        (for [j (range 0 (len steps))]
+          (let [s (get steps (- (- (len steps) 1) j)) p (get parts (.of s)) ed (get eds (.of s))]
+            (while (> (len (.past ed)) (.before s)) (edit/key! ed edit/UNDO) (follow! e p ed))))
+        (engine/save! e)
+        (set! bad (+ bad (+ (same-as "undoing all of it" start (all-texts b)) (same-files b "after undoing"))))
+        (for [s steps]
+          (let [p (get parts (.of s)) ed (get eds (.of s))]
+            (while (< (len (.past ed)) (.after s)) (edit/key! ed edit/REDO) (follow! e p ed))))
+        (engine/save! e)
+        (set! bad (+ bad (+ (same-as "doing all of it again" end (all-texts b)) (same-files b "after doing it again"))))))
+    (when (> bad 0) (println "  keys: {}" (as-str typed)))
+    (println "seed {}: {} steps in {} parts undone and done again, {} went wrong" seed (len steps) (len parts) bad)
+    (engine/close! e)
+    bad))
+(defn same-as [(what String) (before String) (after String)] (-> i64)
+  (if (= before after) 0 (do (println "{} gives something else\n{}" what (first-difference before after)) 1)))
+;;; Whether the files say what the codebase does.
+(defn same-files [(b (ptr base/Base)) (when-is String)] (-> i64)
+  (let [(mut bad) 0]
+    (for [p (.parts b)]
+      (unless (or (.library p) (.gone p))
+        (match (base/read-file (.saved p))
+          (None [] (do (println "{}: there is no file of {}" when-is (.name p)) (set! bad (+ bad 1))))
+          (Some [s] (when (!= s (base/part-text b p)) (println "{}: the file of {} says something else\n{}" when-is (.name p) (first-difference (base/part-text b p) s)) (set! bad (+ bad 1)) (do))))))
+    bad))
 
 ;;; Presses keys at random in the kinds of a codebase, with all that follows from each; then
 ;;; undoes them, after which every part must say what it said.

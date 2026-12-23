@@ -389,7 +389,9 @@
 ;;; At the right of a header: how a test went, how big a shape is, how many use a part.
 (defn said-of! [(c (ptr Pen))] (-> void)
   (let [b (.b c) p (.p c) e (e-of c) a (malloc-allocator) (mut users) 0 (mut tests) 0]
-    (for [q (.parts (.b e))] (when (and (!= p q) (and (not (.gone q)) (show/uses? q (.id p)))) (if (= (base/root-kind q) k/TEST) (set! tests (+ tests 1)) (set! users (+ users 1)))))
+    (let [(mut l) (show/users-of e p)]
+      (for [q l] (if (= (base/root-kind q) k/TEST) (set! tests (+ tests 1)) (set! users (+ users 1))))
+      (free! (mut l)))
     (if (= (base/root-kind p) k/TEST)
         (let [o (engine/outcome-of e (.id p))]
           (cond (not (.known o)) (words! c "not run" box/SANS 12.5 DIM) (engine/passed? o) (words! c "passes" box/SANS 12.5 GOOD) :else (words! c "fails" box/SANS 12.5 WRONG)))

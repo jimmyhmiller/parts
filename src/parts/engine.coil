@@ -66,6 +66,7 @@
    (maker (ptr st/Maker))
    (sides (HashMap Side u64))
    (users (HashMap u64 (ptr (ArrayList i64))))  ; who read a part: a part's place * 2, a unit's * 2 + 1
+   (mentions (HashMap u64 (ptr (ArrayList i64)))) ; the places of parts that refer to a part, or did
    (units (ArrayList (ptr Unit)))               ; by slot * 2 + how
    (names (HashMap u64 i64))                    ; how many parts have a name, by its digest
    (todo (ArrayList i64))                       ; parts to be looked at again, by their place
@@ -88,7 +89,7 @@
   (let [w (world/new-world) q (run/processes w)
         e (alloc/box! (malloc-allocator) Engine
             (Engine :b b :w w :q q :maker (st/maker) :sides (HashMap::new [Side u64] (malloc-allocator))
-                    :users (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :units (ArrayList::new [(ptr Unit)] (malloc-allocator))
+                    :users (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :mentions (HashMap::new [u64 (ptr (ArrayList i64))] (malloc-allocator)) :units (ArrayList::new [(ptr Unit)] (malloc-allocator))
                     :names (HashMap::new [u64 i64] (malloc-allocator)) :todo (ArrayList::new [i64] (malloc-allocator))
                     :unchecked (ArrayList::new [i64] (malloc-allocator)) :spoilt (ArrayList::new [i64] (malloc-allocator))
                     :old-checks (ArrayList::new [(ptr Check)] (malloc-allocator)) :moved (ArrayList::new [Moved] (malloc-allocator)) :outcomes (HashMap::new [u64 (ptr Outcome)] (malloc-allocator))
@@ -159,6 +160,7 @@
         (let [c (check/new-check p (.b e) (fnptr-of say))]
           (set! (.check p) (cast (ptr i8) c))
           (check/check-part! (.b e) p c)
+          (base/note-bound! p)
           ; somebody may still be going through what it read
           (when (!= old (no-check)) (push! (field e old-checks) old))
           (set! (.checked e) (+ (.checked e) 1))
@@ -359,6 +361,7 @@
   (set! (.tree p) t)
   (clear! (field p uses))      ; they were of the names in the tree that goes
   (set! (.version p) (+ (.version p) 1))
+  (base/index-again! p)
   (set! (.worked-on p) true)
   (touch! e p))
 
@@ -416,6 +419,50 @@
     (touch! e p)))
 (defn drop-home! [(e (ptr Engine)) (p (ptr Part))] (-> void)
   (when (!= (world/home-of p) (world/no-home)) (push! (field e moved) (Moved :part (.id p) :old (world/home-of p))) (set! (.home p) (cast (ptr i8) 0))))
+
+;;; The parts whose trees refer to the part `id`, in no order.
+(defn who-mentions [(e (ptr Engine)) (id u64)] (-> (ArrayList (ptr Part)))
+  (let [parts (.parts (.b e)) (mut out) (ArrayList::new [(ptr Part)] (malloc-allocator))]
+    (for [i (range 0 (len parts))] (when (!= (.indexed (get parts i)) base/INDEXED) (index! e i)))
+    (match (get (.mentions e) id)
+      (None [] 0)
+      (Some [l]
+        (let [(mut i) 0]
+          (while (< i (len l))
+            (let [p (get parts (get l i))]
+              (if (block :yes (for [n (.nodes (.tree p))] (when (= (.part n) id) (return-from :yes true))) false)
+                  (do (push! (mut out) p) (set! i (+ i 1)))
+                  ; it did once
+                  (do (store! (elem l i) (get l (- (len l) 1))) (pop! l) (do)))))
+          0)))
+    out))
+(defn index! [(e (ptr Engine)) (i i64)] (-> void)
+  (let [p (get (.parts (.b e)) i) before (= (.indexed p) base/STALE)]
+    (set! (.indexed p) base/INDEXED)
+    (for [n (.nodes (.tree p))]
+      (when (!= (.part n) 0)
+        (let [l (match (get (.mentions e) (.part n)) (Some [l] l)
+                  (None [] (let [l (alloc/box! (malloc-allocator) (ArrayList i64) (ArrayList::new [i64] (malloc-allocator)))] (set! (field e mentions) (.part n) l) l)))]
+          ; one that is new here can only be the last
+          (unless (if before (block :there (for [x l] (when (= x i) (return-from :there true))) false) (and (> (len l) 0) (= (get l (- (len l) 1)) i)))
+            (push! l i))
+          (do))))))
+
+;;; Writes what changed since it was last written: the files of parts that did, and of those that
+;;; say a name that is another now.
+(defn save! [(e (ptr Engine))] (-> void)
+  (let [b (.b e) (mut due) (ArrayList::new [(ptr Part)] (malloc-allocator))]
+    (base/forms-changed! b)
+    (for [p (.parts b)] (when (base/unsaved? p) (push! (mut due) p)))
+    (for [p due]
+      (let [(mut l) (who-mentions e (.id p))]
+        ; what is due itself is written once, as it is then
+        (for [q l] (when (and (not (base/unsaved? q)) (and (not (.library q)) (and (not (.gone q)) (base/refresh-names! b q)))) (base/save-part! b q)))
+        (free! (mut l)))
+      ; what is made of a part, or comes with the language, has no file
+      (if (or (.library p) (= (len (.folder b)) 0)) (set! (.kept p) (base/stamp p)) (base/save-part! b p)))
+    (free! (mut due)))
+  (do))
 
 ;;; ---- compiling --------------------------------------------------------------------------------
 

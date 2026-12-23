@@ -143,7 +143,7 @@
               (for [i (range 0 (len (.entered o)))]
                 (let [slot (get (.named (.w e)) (get (.entered o) i))] (format! (mut s) " {:016x} {} {:016x}" (.part slot) (.which slot) (get (.keys o) i))))
               (push-str! (mut s) "\n")))))
-      (match (fs/write-file (malloc-allocator) (outcomes-file e) (as-str s)) (Ok [_] 0) (Err [_] (panic "{} cannot be written" (outcomes-file e))))
+      (unless (base/write-whole! (outcomes-file e) (as-str s)) (panic "{} cannot be written" (outcomes-file e)))
       (free! (mut s))))
   (do))
 
@@ -184,6 +184,14 @@
     (push-str! (mut s) (text/to-text (.tree r) (tree/kid (.tree r) (base/root r) 1)))
     (finish! (mut s))))
 
+;;; The same as `signature`, but only put into words again once the part or a name has changed.
+(defn known-signature [(b (ptr Base)) (p (ptr Part))] (-> String)
+  (let [at (+ (* 4294967296 (.names b)) (base/stamp p))]
+    (when (!= (.takes-at p) at)
+      (when (>= (.takes-at p) 0) (String::free! (malloc-allocator) (.takes p)))
+      (set! (.takes p) (signature b p))
+      (set! (.takes-at p) at))
+    (.takes p)))
 ;;; What a part takes and gives, or what it is of, in words.
 (defn signature [(b (ptr Base)) (p (ptr Part))] (-> String)
   (base/refresh-names! b p)
@@ -206,7 +214,7 @@
 ;;; its name, its kind, or what it takes and gives; best at the beginning of its name.
 (defn score [(b (ptr Base)) (p (ptr Part)) (words (ptr (ArrayList String)))] (-> i64)
   (if (.gone p) 0
-    (let [(mut s) 1 sig (signature b p)]
+    (let [(mut s) 1]
       (block :no
         (for [w words]
           (when (> (len w) 0)
@@ -215,7 +223,7 @@
                     (= at 0) (set! s (+ s 100 (- 40 (if (< (len (.name p)) 40) (len (.name p)) 40))))
                     (> at 0) (set! s (+ s 40))
                     (= w "->") (do)
-                    (>= (find-any sig w) 0) (set! s (+ s 20))
+                    (>= (find-any (known-signature b p) w) 0) (set! s (+ s 20))
                     (>= (find-any (kind-word p) w) 0) (set! s (+ s 10))
                     :else (return-from :no 0)))))
         (if (.library p) s (+ s 5))))))
@@ -237,6 +245,12 @@
         (set! best next)))
     (if (= said 0) 1 0)))
 
+;;; The parts that refer to this one, in no order.
+(defn users-of [(e (ptr Engine)) (p (ptr Part))] (-> (ArrayList (ptr Part)))
+  (let [(mut all) (engine/who-mentions e (.id p)) (mut out) (ArrayList::new [(ptr Part)] (malloc-allocator))]
+    (for [q all] (when (and (!= p q) (and (not (.gone q)) (uses? q (.id p)))) (push! (mut out) q)))
+    (free! (mut all))
+    out))
 ;;; Whether part `p` refers to `id`.
 (defn uses? [(p (ptr Part)) (id u64)] (-> bool)
   ; what a part itself means does not count

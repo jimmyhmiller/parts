@@ -201,15 +201,14 @@
 ;;; ---- saving it all -------------------------------------------------------------------------
 
 ;;; What one cell or collection held: its own copy, or the same one as the time before.
-(defstruct Kept [(part u64) (home Home) (schema (ptr Schema)) (bytes (ptr Bytes))])
-(defstruct Bytes [(at (ptr i8)) (size i64) (held i64)])
-(defstruct Saved [(all (ArrayList Kept)) (own i64)])     ; `own`: how many bytes were not shared
+(defstruct Kept [(part u64) (home Home) (schema (ptr Schema)) (at (ptr i8)) (size i64) (held i64)])     ; `held`: in how many frames
+(defstruct Saved [(all (ArrayList (ptr Kept))) (own i64)])     ; `own`: how many bytes were not shared
 
 ;;; The pieces of memory a cell or a collection is in, one after another.
 (defn pieces! [(h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void) (pieces-for! h (header h 0) out))
 ;;; Where at `h`, a place of the same form, what was kept goes, which had as many rows as its own header says.
 (defn kept-pieces! [(q (ptr Kept)) (h (ptr Home)) (out (ptr (ArrayList world/Piece)))] (-> void)
-  (pieces-for! h (if (= (.header (.home q)) 0) 0 (load (cast (ptr i64) (index (.at (.bytes q)) 8)))) out))
+  (pieces-for! h (if (= (.header (.home q)) 0) 0 (load (cast (ptr i64) (index (.at q) 8)))) out))
 (defn pieces-for! [(h (ptr Home)) (rows i64) (out (ptr (ArrayList world/Piece)))] (-> void)
   (if (= (.header h) 0)
       (push! out (world/Piece :at (.begun h) :size (.cell-size h)))
@@ -221,37 +220,46 @@
             (for [s (.spots h)] (push! out (world/Piece :at (.base s) :size (* n (.stride s)))))))))
 (defn row-size [(h (ptr Home))] (-> i64) (.stride (get (.spots h) 0)))
 
-(defn save-one [(part u64) (h (ptr Home)) (s (ptr Schema)) (before (ptr Saved))] (-> Kept)
-  (let [(mut p) (ArrayList::new [world/Piece] (malloc-allocator)) (mut size) 0]
+;;; Keeps a cell or a collection, as it is now. What is as it was `before` is kept once for both. Frames
+;;; have the same parts in the same order, but for those that came or went between them: so the one before
+;;; is looked for from where the last was found, `from`, on.
+(defn save-one [(part u64) (h (ptr Home)) (s (ptr Schema)) (before (ptr Saved)) (from (ptr i64))] (-> (ptr Kept))
+  (let [(mut p) (ArrayList::new [world/Piece] (malloc-allocator)) (mut size) 0 none (cast (ptr Kept) 0)]
     (pieces! h (mut p))
     (for [x p] (set! size (+ size (.size x))))
-    (let [same (block :same
-                 (when (!= before (cast (ptr Saved) 0))
-                   (for [q (.all before)]
-                     (when (and (= (.part q) part) (= (.shape (.home q)) (.shape h)) (= (.size (.bytes q)) size))
-                       (let [(mut at) 0]
-                         (for [x p] (when (!= (libc/memcmp (index (.at (.bytes q)) at) (cast (ptr i8) (.at x)) (.size x)) 0) (return-from :same (cast (ptr Bytes) 0))) (set! at (+ at (.size x)))))
-                       (return-from :same (.bytes q)))))
-                 (cast (ptr Bytes) 0))
-          bytes (if (!= same (cast (ptr Bytes) 0)) (do (set! (.held same) (+ 1 (.held same))) same)
-                    (let [at (memory (+ size 1)) (mut to) 0]
-                      (for [x p] (libc/memcpy (index at to) (cast (ptr i8) (.at x)) (.size x)) (set! to (+ to (.size x))))
-                      (alloc/box! (malloc-allocator) Bytes (Bytes :at at :size size :held 1))))]
+    (let [was (if (= before (cast (ptr Saved) 0)) none (kept-of before part from))
+          same (and (!= was none) (and (= (.shape (.home was)) (.shape h)) (and (= (.schema was) s) (and (= (.size was) size)
+                 (block :same
+                   (let [(mut at) 0]
+                     (for [x p] (when (!= (libc/memcmp (index (.at was) at) (cast (ptr i8) (.at x)) (.size x)) 0) (return-from :same false)) (set! at (+ at (.size x)))))
+                   true)))))
+          one (if same (do (set! (.held was) (+ 1 (.held was))) was)
+                  (let [at (memory (+ size 1)) (mut to) 0]
+                    (for [x p] (libc/memcpy (index at to) (cast (ptr i8) (.at x)) (.size x)) (set! to (+ to (.size x))))
+                    (alloc/box! (malloc-allocator) Kept (Kept :part part :home (load h) :schema s :at at :size size :held 1))))]
       (free! (mut p))
-      (Kept :part part :home (load h) :schema s :bytes bytes))))
+      one)))
+(defn kept-of [(before (ptr Saved)) (part u64) (from (ptr i64))] (-> (ptr Kept))
+  (block :found
+    (let [n (len (.all before)) (mut i) (load from)]
+      (for [_ (range 0 n)]
+        (when (>= i n) (set! i 0))
+        (when (= (.part (get (.all before) i)) part) (store! from (+ i 1)) (return-from :found (get (.all before) i)))
+        (set! i (+ i 1))))
+    (cast (ptr Kept) 0)))
 
 ;;; A copy of what lies at `at` as a process saved it, of a collection that is at `h` when it runs.
-(defn kept-from [(part u64) (h (ptr Home)) (s (ptr Schema)) (at (ptr i8)) (size i64)] (-> Kept)
+(defn kept-from [(part u64) (h (ptr Home)) (s (ptr Schema)) (at (ptr i8)) (size i64)] (-> (ptr Kept))
   (let [to (memory (+ size 1))]
     (libc/memcpy to at size)
-    (Kept :part part :home (load h) :schema s :bytes (alloc/box! (malloc-allocator) Bytes (Bytes :at to :size size :held 1)))))
+    (alloc/box! (malloc-allocator) Kept (Kept :part part :home (load h) :schema s :at to :size size :held 1))))
 
 (defn let-kept-go! [(q (ptr Kept))] (-> void)
-  (let [b (.bytes q)]
-    (set! (.held b) (- (.held b) 1))
-    (when (= (.held b) 0) (let-go (.at b)) (alloc/destroy (malloc-allocator) b))))
+  (do
+    (set! (.held q) (- (.held q) 1))
+    (when (= (.held q) 0) (let-go (.at q)) (alloc/destroy (malloc-allocator) q))))
 (defn free-saved! [(s (ptr Saved))] (-> void)
-  (for [i (range 0 (len (.all s)))] (let-kept-go! (elem (field s all) i)))
+  (for [q (.all s)] (let-kept-go! q))
   (free! (field s all))
   (alloc/destroy (malloc-allocator) s))
 
@@ -259,16 +267,16 @@
 (defn put-back! [(q (ptr Kept)) (h (ptr Home))] (-> void)
   (let [(mut p) (ArrayList::new [world/Piece] (malloc-allocator)) (mut at) 0 high (header h 0)]
     ; the header comes first and says how many rows there are
-    (when (!= (.header h) 0) (libc/memcpy (cast (ptr i8) (.begun h)) (.at (.bytes q)) 32))
+    (when (!= (.header h) 0) (libc/memcpy (cast (ptr i8) (.begun h)) (.at q) 32))
     (pieces! h (mut p))
-    (for [x p] (libc/memcpy (cast (ptr i8) (.at x)) (index (.at (.bytes q)) at) (.size x)) (set! at (+ at (.size x))))
+    (for [x p] (libc/memcpy (cast (ptr i8) (.at x)) (index (.at q) at) (.size x)) (set! at (+ at (.size x))))
     ; rows it did not have yet have never been
     (world/never-were! h (header h 0) high)
     (free! (mut p))))
 
 ;;; What was kept, as a place: where it lies now, for `move!` to another form.
 (defn as-home [(q (ptr Kept))] (-> Home)
-  (let [(mut h) (.home q) at (cast i64 (.at (.bytes q))) (mut spots) (ArrayList::new [world/Spot] (malloc-allocator)) old (.home q)]
+  (let [(mut h) (.home q) at (cast i64 (.at q)) (mut spots) (ArrayList::new [world/Spot] (malloc-allocator)) old (.home q)]
     (set! (.begun h) at)
     (if (= (.header old) 0)
         (for [s (.spots old)] (push! (mut spots) (world/Spot :base (+ at (- (.base s) (.begun old))) :stride 0 :type (.type s))))

@@ -33,7 +33,7 @@
 
 ;;; How a part of a kind is drawn: marks, which are of the shape that the library's are, as they
 ;;; were when its picture was last made; and why there is none, if there is not.
-(defstruct Look [(there bool) (kept Kept) (home Home) (why String) (when-made i64) (late bool)])
+(defstruct Look [(there bool) (kept (ptr Kept)) (home Home) (why String) (when-made i64) (late bool)])
 
 (defstruct Program
   [(e (ptr Engine))
@@ -60,8 +60,7 @@
 ;;; Has the program's process run one function; false if that ended it, and why is known.
 (defn do! [(p (ptr Program)) (slot i64) (how i64)] (-> bool)
   (let [e (.e p) w (.w e) q (.q e)]
-    (store! (world/word w world/STOP-WHY) world/FINE)
-    (store! (world/word w world/STOP-LEAVES) 0)
+    (world/go! w)
     (store! (run/box-word* w run/PROGRAM run/SLOT) slot)
     (store! (run/box-word* w run/PROGRAM run/HOW) how)
     (run/tell! q run/PROGRAM run/RUN)
@@ -89,11 +88,11 @@
 
 (defn save [(p (ptr Program))] (-> (ptr Saved))
   (let [n (len (.past p)) before (if (= n 0) (cast (ptr Saved) 0) (get (.past p) (- n 1)))
-        s (alloc/box! (malloc-allocator) Saved (Saved :all (ArrayList::new [Kept] (malloc-allocator)) :own 0))]
+        s (alloc/box! (malloc-allocator) Saved (Saved :all (ArrayList::new [(ptr Kept)] (malloc-allocator)) :own 0)) (mut from) 0]
     (for [q (.parts (.b (.e p)))]
       (when (and (held? q) (!= (world/home-of q) (world/no-home)) (!= (.id q) inputs/DRAWING))
-        (let [one (state/save-one (.id q) (world/home-of q) (schema-of (world/home-of q)) before)]
-          (when (= (.held (.bytes one)) 1) (set! (.own s) (+ (.own s) (.size (.bytes one)))))
+        (let [one (state/save-one (.id q) (world/home-of q) (schema-of (world/home-of q)) before (mut from))]
+          (when (= (.held one) 1) (set! (.own s) (+ (.own s) (.size one))))
           (push! (field s all) one))))
     s))
 
@@ -116,7 +115,7 @@
 ;;; Brings back a state that was saved, whatever the form it had.
 (defn bring-back! [(p (ptr Program)) (s (ptr Saved))] (-> void)
   (for [i (range 0 (len (.all s)))]
-    (let [one (elem (field s all) i) q (base/find-id (.b (.e p)) (.part one))]
+    (let [one (get (.all s) i) q (base/find-id (.b (.e p)) (.part one))]
       (when (and (base/there? q) (held? q))
         (let [h (world/home-of q)]
           (cond (= h (world/no-home)) (do)
@@ -226,7 +225,7 @@
 (defn mark! [(p (ptr Program)) (n i64)] (-> void)
   (let [before (get (.past p) n) (mut new) (ArrayList::new [Mark] (malloc-allocator))]
     (for [i (range 0 (len (.all before)))]
-      (let [one (elem (field before all) i) q (base/find-id (.b (.e p)) (.part one))]
+      (let [one (get (.all before) i) q (base/find-id (.b (.e p)) (.part one))]
         (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.shape (world/home-of q)) (.shape (.home one))))))
           (let [h (world/home-of q) s (schema-of h) leaf (tracked-leaf s)]
             (when (and (>= leaf 0) (and (state/begun? h) (<= (state/rows-in h) MARKED)))
@@ -438,7 +437,7 @@
                     (let [count (load (cast (ptr i64) (index at 8)))]
                       (if (> count run/MOST-SHOWN) (say! l (format a "its picture is of {} things, and {} are the most" count run/MOST-SHOWN))
                           (do (set! (.kept l) (state/kept-from inputs/DRAWING h (schema-of h) at (+ run/HEAD (* count (+ 8 stride)))))
-                              (set! (.home l) (state/as-home (field l kept)))
+                              (set! (.home l) (state/as-home (.kept l)))
                               (set! (.there l) true))))))))))))
   (do))
 (defn say! [(l (ptr Look)) (why String)] (-> void) (set! (.why l) why))
@@ -448,7 +447,7 @@
     (if (and (= why world/SAID) (and (base/there? q) (< node (tree/size (.tree q))))) (.name (tree/node (.tree q) node)) (world/stop-text why))))
 (defn forget-look! [(l (ptr Look))] (-> void)
   (when (.there l)
-    (state/let-kept-go! (field l kept))
+    (state/let-kept-go! (.kept l))
     (free! (field (field l home) spots)))
   (set! (.there l) false) (set! (.late l) false) (set! (.why l) ""))
 
@@ -466,10 +465,10 @@
 (defn lay-out! [(p (ptr Program)) (s (ptr Saved))] (-> i64)
   (let [e (.e p) (mut at) (+ (.at (.w e)) world/SAVED)]
     (for [i (range 0 (len (.all s)))]
-      (let [one (elem (field s all) i) q (base/find-id (.b e) (.part one))]
+      (let [one (get (.all s) i) q (base/find-id (.b e) (.part one))]
         ; only what is where it was: the rest begins anew
         (when (and (base/there? q) (and (held? q) (and (!= (world/home-of q) (world/no-home)) (= (.shape (world/home-of q)) (.shape (.home one))))))
-          (let [(mut from) (cast i64 (.at (.bytes one))) (mut pieces) (ArrayList::new [world/Piece] (malloc-allocator))]
+          (let [(mut from) (cast i64 (.at one)) (mut pieces) (ArrayList::new [world/Piece] (malloc-allocator))]
             (state/kept-pieces! one (world/home-of q) (mut pieces))
             (for [x pieces]
               (store! (cast (ptr i64) at) (.at x))

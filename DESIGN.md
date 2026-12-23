@@ -149,6 +149,7 @@ sketched is a size, a place or a speed; what counts is written `whole` in the sh
 A collection says what it holds, what identifies a row, and whether order matters.
 Separately it has a **storage** choice: rows together, columns apart, hash, sorted, grid.
 Of these there are rows and columns so far; the ones for looking things up are still to come.
+Their designs and what each costs are in the `parts` pad.
 Code is written against the meaning. Changing storage recompiles the functions that use it
 and converts the live data, so trying another layout takes one click. This is the main way
 the language is both high-level and fast.
