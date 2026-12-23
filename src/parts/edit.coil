@@ -316,7 +316,7 @@
             (land! e from)))
       (and (= slot "k:any") (or (text/number-word? w) (= (get w 0) #\"))) (let [new (expression! e i w false slot)] (become! e i new) (land! e new))
       (and (= slot "k:give") (or (text/number-word? w) (= (get w 0) #\"))) (in-order! e i w)
-      (and (starts-with? slot "k:") (and (< made 0) (into-above! e i w))) (do)
+      (and (starts-with? slot "k:") (and (< made 0) (or (further-out! e i w) (into-above! e i w)))) (do)
       (and (starts-with? slot "k:") (< made 0)) (fill-inner! e i w (sub slot 2 (len slot)))
       (and (>= made 0) (not scoped))
         (let [new (graft! e (if (and (= (.where (looks/look-of made)) #\p) (!= in k/PIPE)) (format a "(pipe {})" (.fresh (looks/look-of made))) (.fresh (looks/look-of made))))]
@@ -334,6 +334,33 @@
                   (to-first-gap! e new))
               (if (= (kind e new) k/OP) (to-first-gap! e new) (land! e new)))))))
 
+;;; On a new line, what belongs in a list further out goes there, after what these lines are in: a
+;;; word that makes one there (`state`), or the name of something that is such a one, since
+;;; something refers to it so (`Open`, after `go Open`). False if there is none.
+(defn further-out! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
+  (if (or (not (line? e i)) (= (place e i) 0)) false
+      (let [(mut x) (up e i) root (.root (field e d)) here (k/first-for (one-of (slot-of e i))) (mut done) false]
+        (while (and (not done) (!= (up e x) tree/NONE))
+          (let [p (up e x) slot (list-slot (kind e p))]
+            (when (and (listed? e x) (starts-with? slot "k:"))
+              (let [made (kind-typed e w slot (kind e p)) of (k/first-for (one-of slot))]
+                (when (or (>= made 0)
+                          (and (>= of 0) (and (called? e root (k/kind-name of) w) (not (and (>= here 0) (and (> (len (k/refers here)) 0) (called? e root (k/refers here) w)))))))
+                  (let [h (hole! e)]
+                    (insert! e p (+ (place e x) 1) h)
+                    (take-out! e i)
+                    (land! e h)
+                    (fill! e h w false)
+                    (set! done true)))))
+            (set! x p)))
+        done)))
+;;; `move` of the slot `k:move`.
+(defn one-of [(slot String)] (-> String) (if (starts-with? slot "k:") (sub slot 2 (len slot)) slot))
+;;; Whether something from node `i` on refers to a `form` by this name.
+(defn called? [(e (ptr Edit)) (i i64) (form String) (w String)] (-> bool)
+  (let [n (node e i)]
+    (or (and (= (.name n) w) (= (k/refers (.kind n)) form))
+        (block :yes (for [c (range 0 (kid-count e i))] (when (called? e (kid e i c) form w) (return-from :yes true))) false))))
 ;;; On a new line, what cannot be one there but goes on with the line above goes there: a move
 ;;; after the name of a state. False if it is nothing there either.
 (defn into-above! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
@@ -528,10 +555,12 @@
 (defn goes-on-above! [(e (ptr Edit)) (i i64) (w String)] (-> bool)
   (if (or (not (line? e i)) (or (!= (slot-of e i) "s") (or (= (kid-count e (up e i)) 1) (known? e i w "s")))) false
       (let [p (up e i) n (place e i) above (if (> n 0) (kid e p (- n 1)) tree/NONE)]
-        (if (or (and (!= above tree/NONE) (and (> (kid-count e above) 0) (follow! e above (kid e above (- (kid-count e above) 1)) w))) (leads-on! e p w))
-            (let [to (.uid (node e (.cur e)))]
+        ; what it leads to may have nothing left to say, and then the cursor stays here
+        (if (and (or (and (!= above tree/NONE) (and (> (kid-count e above) 0) (follow! e above (kid e above (- (kid-count e above) 1)) w))) (leads-on! e p w)) (!= (.cur e) i))
+            (let [to (.cur e) atom (.atom e)]
               (take-line! e i)
-              (for [j (range 0 (len (.nodes (.d e))))] (when (and (= (.uid (node e j)) to) (= (kind e j) k/HOLE)) (land! e j)))
+              (land! e to)
+              (set! (.atom e) atom)
               true)
             false))))
 ;;; The word that is meant by `w` at the hole `i`: another language's, if it is nothing here.

@@ -28,7 +28,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | A value | `Dot(at = pointer, size = 6)`: `name =` goes to that field, in any order; without names they go in turn. What a card shows can be typed as it reads, `add to dots : …` |
 | Rows | `at=at(100,100),size=9` in the first row makes the fields; each row after it has the same cells. `,` or Tab after the last cell adds a field |
 | How rows are kept | press `rows` or `columns`, `all` or `the last`, or type `last 90` after one of the first two (`examples/trail.parts`) |
-| A machine | after a state's name, `after 2 Green`, `on hit Red` or `during …`, on the same line or the next |
+| A machine | after a state's name, `after 2 Green`, `on hit Red` or `during …`, on the same line or the next. A state that a move goes to, or `state Red`, on the next line is another state |
 | A pipeline | `from c in coins`, Enter, `average(c.worth)`. `gather spread` in the search makes another thing for one to end in |
 | The picture | click it to play; Escape gives the keys back |
 | A picture in a card | drag a ring: the numbers it stands for follow (`examples/curve.parts`) |
