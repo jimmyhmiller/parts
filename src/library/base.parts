@@ -352,3 +352,11 @@
 (part largest 0000000000001203
   (gather (params (param x number)) number (keeps (field so number 0.0) (field some yes-no no))
     (adds (if (or (not some) (> x so)) (set so x)) (set some yes)) so))
+
+; ---- files that are written: asked for here, and done when the frame is over. A test sees only the rows
+(part file-text 0000000000001071 (shape (field name#1 text) (field says#2 text)))
+(part written 0000000000001070 (collection file-text frame (stored rows)))
+(part write-file 0000000000001072
+  (function (params (param name text) (param says text)) nothing (do (add written (file-text :name name :says says)))))
+; what was wrong with the last frame's files; nothing if they were written
+(part file-trouble 0000000000001073 (one text forever ""))

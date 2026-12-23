@@ -57,11 +57,18 @@
 
 ;;; ---- what there is ---------------------------------------------------------------------
 
+;;; Whether this is about files that are written, and there are none: that says nothing of what a program did.
+(defn no-files? [(s Stored)] (-> bool)
+  (let [h (.home s)]
+    (cond (= (.part s) inputs/WRITTEN) (block :none (for [row (range 0 (state/rows-in h))] (when (state/alive? h row) (return-from :none false))) true)
+          (= (.part s) inputs/TROUBLE) (= (leaf h 1 0) (: 0 u64))
+          :else false)))
 ;;; A number that says what is in these places: the same in the editor and in the exported
 ;;; program if they did the same. Texts are gone by what they say, for they lie elsewhere.
 (defn digest [(all (ptr (ArrayList Stored)))] (-> u64)
   (let [(mut x) (: 17 u64)]
-    (for [s all] (when (!= (.part s) inputs/STATE-COUNTS)      ; laid out for pictures, no program did it
+    (for [s all] (when (and (!= (.part s) inputs/STATE-COUNTS)      ; laid out for pictures, no program did it
+                            (not (no-files? s)))
       (let [h (.home s) (mut types) (ArrayList::new [i64] (malloc-allocator))]
         (for [q (.spots h)] (push! (mut types) (.type q)))
         (set! x (tree/mix x (cast u64 (len (.spots h)))))   ; its identity may be new each time a file is read

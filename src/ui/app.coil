@@ -15,6 +15,7 @@
 (import "vl.platform.display" :as d :use [Color Scene])
 (import "vl.platform.path" :as path)
 (import "vl.platform.window" :as window)
+(import "parts.written" :as written)
 (import "parts.base" :as base :use [Part])
 (import "parts.complete" :as complete :use [Candidate])
 (import "parts.sketch" :as sketch :use [Lesson])
@@ -474,8 +475,12 @@
 ;;; ---- the program ---------------------------------------------------------------------------------------
 
 (defn frame! [(w (ptr Window)) (passed f64)] (-> void)
-  (program/frame! (.g w) (inputs/Input :held (.held w) :pressed (.pressed w) :x (.mx w) :y (.my w) :passed passed :now 0.0))
+  (program/frame! (.g w) (inputs/Input :held (.held w) :pressed (.pressed w) :x (.mx w) :y (.my w) :passed passed :now 0.0 :trouble ""))
   (set! (.pressed w) 0))
+;;; The files that the program asks for. What is wrong with them is said above, until the next key.
+(defn write-files! [(w (ptr Window))] (-> void)
+  (program/write-files! (.g w))
+  (when (> (len (.trouble (.g w))) 0) (set! (.says w) (.trouble (.g w)))))
 ;;; Does again what was done from here on, with the program as it is now.
 (defn play-again! [(w (ptr Window))] (-> void)
   (if (>= (.at (.g w)) (len (.past (.g w)))) (set! (.says w) "there is nothing after this to do again")
@@ -785,7 +790,7 @@
     (let [(mut b) (StringBuilder::new (malloc-allocator)) file (canvas-file w) k (.cam w)]
       (format! (mut b) "view {:.1} {:.1} {:.3}\n" (.x k) (.y k) (.zoom k))
       (for [c (.cards w)] (format! (mut b) "{:016x} {:.1} {:.1}\n" (if (base/there? (.part c)) (.id (.part c)) (: 0 u64)) (.x c) (.y c)))
-      (unless (base/write-whole! file (as-str b)) (set! (.says w) "the canvas could not be saved"))
+      (unless (written/write-whole! file (as-str b)) (set! (.says w) "the canvas could not be saved"))
       (free! (mut b)) (String::free! (malloc-allocator) file)))
   (do))
 (defn number-in [(s String)] (-> f32) (match (text/decimal s) (Some [x] (cast f32 x)) (None [] 0.0)))
@@ -1086,7 +1091,9 @@
           (when (engine/look-at-files! (.e w)) (settled! w "a file" t compiled) (all-old! w))))
       (when (.playing w)
         (let [passed (if (= (.then w) 0.0) 0.0166666667 (- (.time frame) (.then w)))]
-          (if (.again w) (unless (program/replay! (.g w)) (play! w false)) (frame! w (if (> passed 0.05) 0.05 passed)))
+          (if (.again w) (unless (program/replay! (.g w)) (play! w false))
+              ; the frame that was done when it was opened has its files written now that it is played
+              (do (write-files! w) (frame! w (if (> passed 0.05) 0.05 passed)) (write-files! w)))
           (set! (.then w) (.time frame))
           (when (> (- (.time frame) (.live w)) LIVE-EVERY) (set! (.live w) (.time frame)) (program/watch! (.g w)) (all-old! w))))
       (when (< (.touched w) 0.0) (set! (.touched w) (.time frame)))

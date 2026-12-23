@@ -14,6 +14,7 @@
 (import "coil.cc" :as cc)
 (import "coil.slice" :use [sort])
 (import "coil.primitive" :as p)
+(import "parts.written" :as written)
 (import "parts.kinds" :as k)
 (import "parts.times" :as times)
 (import "parts.show" :as show)
@@ -350,11 +351,11 @@
   (let [h (world/home-of (base/find-name (.b e) name)) s (get (.spots h) n)]
     (state/as-number (ty/of-leaf (.type s)) (state/read-leaf (.type s) (+ (.base s) (* row (.stride s)))))))
 (defn frames! [(p (ptr program/Program)) (n i64)] (-> void)
-  (for [_ (range 0 n)] (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.125 :now 0.0)) 0))
+  (for [_ (range 0 n)] (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.125 :now 0.0 :trouble "")) 0))
 
 ;;; While a program runs, a file that it names is written anew: what reads it is another function from the
 ;;; next frame on, and what a cell was given stays, as with any edit.
-(defn must-write! [(path String) (s String)] (-> void) (unless (base/write-whole! path s) (panic "{} cannot be written" path)))
+(defn must-write! [(path String) (s String)] (-> void) (unless (written/write-whole! path s) (panic "{} cannot be written" path)))
 (defn file! [(folder String)] (-> i64)
   (let [b (base/new-base "") e (engine/engine b) p (program/program e) path (format (malloc-allocator) "{}/numbers.txt" folder) (mut bad) 0]
     (set! (.beside b) folder)
@@ -430,8 +431,8 @@
     ; what the player does and how long a frame is
     (put! e "heard" "(one number forever 0.0)")
     (put! e "play" "(function (params) nothing (do (set heard (+ heard passed)) (if (. pressed action) (set heard (+ heard (. pointer y))) (set heard heard))))")
-    (program/frame! p (inputs/Input :held 0 :pressed 16 :x (: 3.0 f32) :y (: 40.0 f32) :passed 0.5 :now 0.0))
-    (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 3.0 f32) :y (: 40.0 f32) :passed 0.25 :now 0.0))
+    (program/frame! p (inputs/Input :held 0 :pressed 16 :x (: 3.0 f32) :y (: 40.0 f32) :passed 0.5 :now 0.0 :trouble ""))
+    (program/frame! p (inputs/Input :held 0 :pressed 0 :x (: 3.0 f32) :y (: 40.0 f32) :passed 0.25 :now 0.0 :trouble ""))
     (set! bad (+ bad (must "a frame is told how long it is, where the pointer is and what was pressed" (= (leaf e "heard" 0 0) 40.75))))
     ; what each piece of a function came to, in the last frame or in a test
     (put! e "twice" "(function (params (param n whole)) whole (* n 2))")
@@ -549,7 +550,7 @@
                 (hold! (mut is) wide)
                 (while (> (len past) (.at p)) (free! (field (elem (mut past) (- (len past) 1)) rows)) (pop! (mut past)) (pop! (mut removed)))
                 (push! (mut past) (held-again (mut is))) (push! (mut removed) removing)
-                (program/frame! p (inputs/Input :held 0 :pressed (if removing 16 0) :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.125 :now 0.0))
+                (program/frame! p (inputs/Input :held 0 :pressed (if removing 16 0) :x (: 0.0 f32) :y (: 0.0 f32) :passed 0.125 :now 0.0 :trouble ""))
                 (set! wrong (+ wrong (differs e p (mut is) removing step))))))))
     (println "lasts {}: {} frames, {} changes, {} times back, {} wrong" seed (.at p) changes backs wrong)
     (engine/close! e)

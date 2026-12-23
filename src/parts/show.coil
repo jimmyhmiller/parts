@@ -4,6 +4,7 @@
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.fs" :as fs)
 (import "coil.string" :use [StringBuilder format format!])
+(import "parts.written" :as written)
 (import "parts.base" :as base :use [Base Part])
 (import "parts.check" :as check)
 (import "parts.engine" :as engine :use [Engine])
@@ -154,7 +155,7 @@
               (for [i (range 0 (len (.entered o)))]
                 (let [slot (get (.named (.w e)) (get (.entered o) i))] (format! (mut s) " {:016x} {} {:016x}" (.part slot) (.which slot) (get (.keys o) i))))
               (push-str! (mut s) "\n")))))
-      (unless (base/write-whole! (outcomes-file e) (as-str s)) (panic "{} cannot be written" (outcomes-file e)))
+      (unless (written/write-whole! (outcomes-file e) (as-str s)) (panic "{} cannot be written" (outcomes-file e)))
       (free! (mut s))))
   (do))
 

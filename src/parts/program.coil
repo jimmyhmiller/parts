@@ -25,6 +25,7 @@
 (import "parts.engine" :as engine :use [Engine])
 (import "parts.made" :as made)
 (import "parts.means" :as means)
+(import "parts.written" :as written)
 
 (defstruct Stop [(any bool) (why i64) (part u64) (node i64) (signal i64) (leaves (ArrayList i64))])
 
@@ -49,11 +50,14 @@
    (looks (HashMap u64 (ptr Look)))    ; of the parts that are watched
    (picked u64) (picked-row i64)       ; the one row that is looked at; 0 for none
    (carried i64)                       ; rows that were carried over to another form
+   (asks bool)                         ; the last frame is new, and what it asks to be written is not written yet
+   (trouble String)                    ; what went wrong with that
+   (files (ArrayList written/Kept))    ; what was written
    (time f64)])                        ; how long the last frame took, in microseconds
 
 (defn program [(e (ptr Engine))] (-> (ptr Program))
   (alloc/box! (malloc-allocator) Program
-    (Program :e e :running false :stop (Stop :any false :why 0 :part 0 :node 0 :signal 0 :leaves (ArrayList::new [i64] (malloc-allocator)))
+    (Program :e e :running false :asks false :trouble "" :files (ArrayList::new [written/Kept] (malloc-allocator)) :stop (Stop :any false :why 0 :part 0 :node 0 :signal 0 :leaves (ArrayList::new [i64] (malloc-allocator)))
              :past (ArrayList::new [(ptr Saved)] (malloc-allocator)) :inputs (ArrayList::new [Input] (malloc-allocator)) :at 0 :most 3600 :before 0 :marks (ArrayList::new [Mark] (malloc-allocator)) :looks (HashMap::new [u64 (ptr Look)] (malloc-allocator)) :picked (: 0 u64) :picked-row 0 :carried 0 :time 0.0)))
 
 (const FRAME-TIME 1000)      ; milliseconds a frame may take before it counts as one without end
@@ -175,14 +179,25 @@
         (pop! (field p past)) (pop! (field p inputs)))
       (while (and (> (len (.marks p)) 0) (>= (.frame (get (.marks p) (- (len (.marks p)) 1))) (.at p))) (pop! (field p marks)))
       (when (>= (len (.past p)) (.most p)) (forget! p (/ (.most p) 4)))
+      (tell! p (.trouble p))
       (let [s (save p) (mut in) input]
         (set! (.now in) (+ (now p) (.passed input)))
+        (set! (.trouble in) (.trouble p))
         (push! (field p past) s)
         (push! (field p inputs) in)
         (set! (.at p) (len (.past p)))
         (play! p in)
-        (mark! p (- (.at p) 1))))
+        (mark! p (- (.at p) 1))
+        (set! (.asks p) true)))
     (not (.any (.stop p)))))
+(defn tell! [(p (ptr Program)) (trouble String)] (-> void) (written/tell! (cell p inputs/TROUBLE) trouble))
+;;; Writes the files that the last frame asks for, if it is one that was not done before; what is wrong is then in
+;;; `trouble`. Nothing calls this for a frame that is only looked at, or done again.
+(defn write-files! [(p (ptr Program))] (-> void)
+  (when (and (.asks p) (not (.any (.stop p))))
+    (set! (.asks p) false)
+    (set! (.trouble p) (written/write-all! (cell p inputs/WRITTEN) (.beside (.b (.e p))) (field p files))))
+  (do))
 
 (defn made-for [(e (ptr Engine)) (box i64)] (-> i64) (world/made-at (.w e) box))
 (defn play! [(p (ptr Program)) (input Input)] (-> void)
@@ -257,8 +272,10 @@
   (if (or (.any (.stop p)) (>= (.at p) (len (.past p)))) false
       (let [i (.at p)]
         (follow! p)
+        (tell! p (.trouble (get (.inputs p) i)))
         (let [s (save p)] (state/free-saved! (get (.past p) i)) (set! (field p past) i s))
         (set! (.at p) (+ i 1))
+        (set! (.asks p) false)
         (play! p (get (.inputs p) i))
         (mark! p i)
         (not (.any (.stop p))))))
@@ -277,12 +294,13 @@
 ;;; state before frame `from` on, with the inputs there were. If `from` is `n`, that is only
 ;;; the frame itself; from the first one, all that has been is done again.
 (defn go-to! [(p (ptr Program)) (from i64) (n i64)] (-> void)
+  (set! (.asks p) false)
   (set! (.any (.stop p)) false)
   (follow! p)
   (bring-back! p (get (.past p) from))
   (let [(mut i) from]
     (while (and (<= i n) (not (.any (.stop p))))
-      (when (> i from) (let [s (save p)] (state/free-saved! (get (.past p) i)) (set! (field p past) i s)))
+      (when (> i from) (tell! p (.trouble (get (.inputs p) i))) (let [s (save p)] (state/free-saved! (get (.past p) i)) (set! (field p past) i s)))
       (play! p (get (.inputs p) i))
       (mark! p i)
       (set! i (+ i 1)))
@@ -292,7 +310,7 @@
 (defn restart! [(p (ptr Program))] (-> void)
   (for [s (.past p)] (state/free-saved! s))
   (clear! (field p past)) (clear! (field p inputs)) (clear! (field p marks))
-  (set! (.at p) 0) (set! (.before p) 0)
+  (set! (.at p) 0) (set! (.before p) 0) (set! (.asks p) false) (set! (.trouble p) "") (clear! (field p files))
   (set! (.any (.stop p)) false)
   (for [q (.parts (.b (.e p)))]
     (when (and (held? q) (!= (world/home-of q) (world/no-home)))

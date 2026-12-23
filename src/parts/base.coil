@@ -19,6 +19,7 @@
 (import "coil.libc" :as libc)
 (import "coil.cc" :as cc)
 (import "coil.primitive" :as primitive)
+(import "parts.written" :as written)
 (import "parts.kinds" :as k)
 (import "parts.tree" :as tree)
 (import "parts.text" :as text)
@@ -675,14 +676,6 @@
 (defn file-of [(b (ptr Base)) (p (ptr Part))] (-> String)
   (format (malloc-allocator) "{}/{}~{:04x}.part" (.folder b) (.name p) (& (.id p) 0xffff)))
 
-;;; Has the file say this: whoever reads it, however this ends, finds all of what it said before or
-;;; all of what it says now. False if it cannot be written.
-(defn write-whole! [(path String) (says String)] (-> bool)
-  (let [a (malloc-allocator) other (format a "{}.new" path)
-        good (match (fs/write-file a other says) (Err [_] false) (Ok [_] (match (fs/rename a other path) (Ok [_] true) (Err [_] false))))]
-    (String::free! a other)
-    good))
-
 ;;; Forms that somebody defined may be called something else, or hold other things, than when the parts
 ;;; that are written in them were kept: those are to be written again.
 (defn forms-changed! [(b (ptr Base))] (-> void)
@@ -703,7 +696,7 @@
               :else (do)))
       (if (.gone p) (set! (.saved p) "")
           (do
-            (unless (write-whole! path (part-text b p)) (panic "{} cannot be written" path))
+            (unless (written/write-whole! path (part-text b p)) (panic "{} cannot be written" path))
             (set! (.saved p) path)))
       (set! (.kept p) (stamp p))))
   (do))

@@ -9,11 +9,13 @@
 
 ; cells of the library that the player and the clock are in, and what is seen
 (const FRAME (: 0x1002 u64)) (const NOW (: 0x1010 u64)) (const PASSED (: 0x1011 u64)) (const DRAWING (: 0x1042 u64)) (const STATE-COUNTS (: 0x104c u64))
+(const WRITTEN (: 0x1070 u64)) (const TROUBLE (: 0x1073 u64))
 (const HELD (: 0x1051 u64)) (const PRESSED (: 0x1052 u64)) (const POINTER (: 0x1053 u64))
 
 ;;; A bit for each key, as the fields of `keys` go.
 (defstruct Input [(held i64) (pressed i64) (x f32) (y f32) (passed f64)
-   (now f64)])          ; the time it is in the frame; whoever makes one leaves it 0
+   (now f64)            ; the time it is in the frame; whoever makes one leaves it 0
+   (trouble String)])   ; what went wrong with the files that the frame before wrote; left empty too
 
 (def KEY-CODES [123 0 124 2 126 13 125 1 49 36 7 56 60])
 (def KEY-BITS [1 1 2 2 4 4 8 8 16 16 32 32 32])

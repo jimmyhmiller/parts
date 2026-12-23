@@ -18,6 +18,7 @@
 (import "vl.platform.display" :as d :use [Scene])
 (import "parts.inputs" :as inputs :use [Input Cells])
 (import "parts.made" :as made)
+(import "parts.written" :as written)
 (import "parts.packed" :as packed :use [Stored Reader])
 (import "parts.times" :as times)
 (import "parts.world" :as world :use [Home])
@@ -35,7 +36,7 @@
    (begins (ArrayList Begin))
    (words (ptr u8)) (stops (ArrayList Stop))
    (all (ArrayList Stored))
-   (cells Cells) (drawing (ptr Home))
+   (cells Cells) (drawing (ptr Home)) (written (ptr Home)) (trouble (ptr Home)) (files (ArrayList written/Kept)) (wrong String)
    (t (ptr Texts)) (ready bool)
    (held i64) (pressed i64) (x f32) (y f32)
    (size f32) (left f32) (top f32)      ; how the picture lies in the window
@@ -65,7 +66,7 @@
         (let [h (alloc/box! heap Home (zeroed Home)) part (packed/take-home! (mut r) h)] (push! (mut all) (Stored :part part :home h))))
       (let [cells (Cells :now (stored (mut all) inputs/NOW) :passed (stored (mut all) inputs/PASSED) :held (stored (mut all) inputs/HELD)
                          :pressed (stored (mut all) inputs/PRESSED) :pointer (stored (mut all) inputs/POINTER))
-            g (alloc/box! heap Game (Game :play play :frame frame :begins begins :words (cast (ptr u8) words) :stops stops :all all :cells cells :drawing (stored (mut all) inputs/DRAWING)
+            g (alloc/box! heap Game (Game :play play :frame frame :begins begins :words (cast (ptr u8) words) :stops stops :all all :cells cells :drawing (stored (mut all) inputs/DRAWING) :written (stored (mut all) inputs/WRITTEN) :trouble (stored (mut all) inputs/TROUBLE) :files (ArrayList::new [written/Kept] heap) :wrong ""
                 :t (cast (ptr Texts) 0) :ready false :held 0 :pressed 0 :x (: 0.0 f32) :y (: 0.0 f32) :size (: 1.0 f32) :left (: 0.0 f32) :top (: 0.0 f32) :then 0.0))]
         (set the-game (cast i64 g))
         ; one can have another's first value made
@@ -92,12 +93,17 @@
 
 (defn frame! [(g (ptr Game)) (passed f64)] (-> void)
   (let [now (+ (inputs/now (.cells g)) passed)]
+    (written/tell! (.trouble g) (.wrong g))
     (made/begin-anew! (made/memory))
     (for [s (.all g)] (made/close-up! (.home s)))
     (call! (.frame g))
-    (inputs/give! (.cells g) (Input :held (.held g) :pressed (.pressed g) :x (.x g) :y (.y g) :passed passed :now now))
+    (inputs/give! (.cells g) (Input :held (.held g) :pressed (.pressed g) :x (.x g) :y (.y g) :passed passed :now now :trouble (.wrong g)))
     (set! (.pressed g) 0)
-    (call! (.play g))))
+    (call! (.play g))
+    ; the files go to where it was started, and who started it there is told when one could not be written
+    (let [wrong (written/write-all! (.written g) "." (field g files))]
+      (when (and (> (len wrong) 0) (!= wrong (.wrong g))) (match (eprintln "{}" wrong) (Ok [_] (do)) (Err [_] (do))))
+      (set! (.wrong g) wrong))))
 
 ;;; The picture as large as the window lets it be, in its middle.
 (defn fit! [(g (ptr Game)) (f Frame)] (-> void)

@@ -1,0 +1,87 @@
+;;; The files that a program writes. It only asks for that: a row in the library's `written`, as a disc is
+;;; a row in `drawing`. Whoever plays it writes them once the frame is over: the window, `run`, an exported
+;;; program. A test, a value that is shown beside a line, and a frame that is done again only have the row.
+;;; What did not go well the program finds in `file-trouble` in the next frame.
+(module parts.written)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.string" :use [format])
+(import "coil.string" :as str)
+(import "parts.made" :as made)
+(import "parts.state" :as state)
+(import "parts.world" :as world :use [Home])
+
+;;; Has the file say this: whoever reads it, however this ends, finds all of what it said before or
+;;; all of what it says now. False if it cannot be written.
+(defn write-whole! [(path String) (says String)] (-> bool)
+  (let [a (malloc-allocator) other (format a "{}.new" path)
+        good (match (fs/write-file a other says) (Err [_] false) (Ok [_] (match (fs/rename a other path) (Ok [_] true) (Err [_] false))))]
+    (String::free! a other)
+    good))
+
+;;; A file that was written since the program began, and what it said.
+(defstruct Kept [(name String) (says String)])
+
+;;; Writes what row after row of `h`, the place of `written`, asks for, into `folder`. Gives what is to be said
+;;; of it: "" if all went well, or else what is wrong with the last that could not be written.
+(defn write-all! [(h (ptr Home)) (folder String) (done (ptr (ArrayList Kept)))] (-> String)
+  (let [(mut trouble) "" (mut v) (ArrayList::new [u64] (malloc-allocator))]
+    (when (and (!= h (world/no-home)) (state/begun? h))
+      (for [i (range 0 (state/rows-in h))]
+        (let [row (state/nth-row h i)]
+          (when (state/alive? h row)
+            (state/read-row! h row (mut v))
+            (let [why (write-one! folder (words (get v 0) (get v 1)) (words (get v 2) (get v 3)) done)] (when (> (len why) 0) (set! trouble why)))))))
+    (free! (mut v))
+    trouble))
+(defn words [(at u64) (long u64)] (-> String) (cast String (slice::new (cast (ptr u8) (cast i64 at)) (cast i64 long))))
+
+(defn write-one! [(folder String) (name String) (says String) (done (ptr (ArrayList Kept)))] (-> String)
+  (let [a (malloc-allocator) refused (not-here name)]
+    (if (> (len refused) 0) (format a "{} was not written: {}" (if (= (len name) 0) "a file" name) refused)
+        (let [path (format a "{}/{}" folder name) (mut why) ""]
+          ; the same in every frame is written once, as long as it is there
+          (unless (and (said-already? done name says) (there? path))
+            (cond (not (there? (folder-in path))) (set! why (format a "{} was not written: there is no folder {}" name (folder-in name)))
+                  (write-whole! path says) (remember! done name says)
+                  :else (set! why (format a "{} was not written: this cannot be written to" name))))
+          (String::free! a path)
+          why))))
+
+;;; Why a file of this name is none that a program may write; "" if it may. They go into the folder of the
+;;; program or one in it, and never over what the program itself is kept in.
+(defn not-here [(name String)] (-> String)
+  (cond (= (len name) 0) "it has no name"
+        (starts-with? name "/") "it is to be beside the program, without a / before it"
+        (or (starts-with? name ".") (contains? name "/.")) "no part of its name can begin with a ."
+        (or (ends-with? name "/") (contains? name "//")) "it has no name"
+        (block :other (for [b (bytes name)] (when (< b (: 32 u8)) (return-from :other true))) false) "that cannot be a name"
+        (or (ends-with? name ".part") (ends-with? name ".parts")) "a program is kept in files of that kind"
+        :else ""))
+;;; What a path goes on from: `out` of `out/sums.txt`, "." if it is only a name.
+(defn folder-in [(path String)] (-> String)
+  (let [(mut at) -1] (for [i (range 0 (len path))] (when (= (byte-at path i) #\/) (set! at i))) (if (< at 0) "." (sub path 0 at))))
+(defn there? [(path String)] (-> bool) (match (fs/exists? (malloc-allocator) path) (Ok [is] is) (Err [_] false)))
+
+(defn said-already? [(done (ptr (ArrayList Kept))) (name String) (says String)] (-> bool)
+  (block :found (for [k (load done)] (when (= (.name k) name) (return-from :found (= (.says k) says)))) false))
+(defn remember! [(done (ptr (ArrayList Kept))) (name String) (says String)] (-> void)
+  (let [a (malloc-allocator) copy (String::copy a (cast (slice u8) says))]
+    (block :found
+      (for [i (range 0 (len done))]
+        (let [k (elem done i)] (when (= (.name k) name) (String::free! a (.says k)) (set! (.says k) copy) (return-from :found 0))))
+      (push! done (Kept :name (String::copy a (cast (slice u8) name)) :says copy))
+      0))
+  (do))
+
+;;; Puts what went wrong into the cell `h`, `file-trouble`, if it does not say so already.
+(defn tell! [(h (ptr Home)) (trouble String)] (-> void)
+  (when (and (!= h (world/no-home)) (state/begun? h))
+    (let [at (state/leaf-place h 0 0) long (state/leaf-place h 1 0)]
+      (when (!= (words (cast u64 (load at)) (cast u64 (load long))) trouble)
+        (let [a (malloc-allocator) c (str/to-cstr a trouble) to (made/put-in! (.words h) (.words-size h) (cast i64 c) (len trouble))]
+          (alloc/free a (slice::new (cast (ptr u8) c) (+ (len trouble) 1)))
+          (when (= to 0) (panic "there is no room left for what went wrong with a file: {}" trouble))
+          (store! at to) (store! long (len trouble))))))
+  (do))

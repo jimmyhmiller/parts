@@ -6,7 +6,7 @@
 (part total (function (params (param what text)) whole (pipe (from line (lines list)) (where (has-at line 0 what)) (sum (amount-of line)))))
 ; and says so: a line for each name, in the order they come in the file
 (part Amount (shape (field what text) (field much whole)))
-(part amounts (collection Amount forever (stored rows)))
+(part amounts (collection Amount frame (stored rows)))
 (part said (one text forever ""))
 (part name-of (function (params (param line text)) text (cut line 0 (place-of line " " 0))))
 (part known (function (params (param what text)) yes-no (pipe (from a amounts) (where (= (. a what) what)) (some))))
@@ -18,4 +18,10 @@
   says)))
 (part reported (test (expect (report) "apples: 8\npears: 4\n")))
 (part totals (test (do (expect (total "apples") 8) (expect (total "plums") 0) (expect (pipe (from line (lines list)) (count)) 3))))
-(part play (function (params) nothing (do (set said (report)) (set all (+ all (total "apples"))) (pipe (from line (lines list)) (from w (pieces line " ")) (each (if (= w "pears") (set last line)))))))
+(part play (function (params) nothing (do (if (or (= before 0) (. pressed action)) (save-report)) (set before (+ before 1)) (set said (report)) (set all (+ all (total "apples"))) (pipe (from line (lines list)) (from w (pieces line " ")) (each (if (= w "pears") (set last line)))))))
+; it writes them down when space is pressed, and at first; a test sees that it asks for it, and no file is written
+(part save-report (function (params) nothing (write-file "sums.txt" (report))))
+(part saves (test (do (save-report)
+  (expect (pipe (from w written) (count)) 1)
+  (expect (pipe (from w written) (where (and (= (. w name) "sums.txt") (= (. w says) "apples: 8\npears: 4\n"))) (some)) yes))))
+(part before (one whole forever 0))

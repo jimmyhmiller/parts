@@ -52,6 +52,11 @@ a variable again and again is no worse than once: `all += name + "\n"` a thousan
 | `file("notes.txt")` | what the file says, from the folder of the codebase. It belongs to the program: an exported one carries it. When it changes, that is an edit, and only the tests that read it run again. At most 16 MB |
 | `whole-in`, `number-in`, `is-whole`, `is-number`, `trimmed`, `place-of`, `has-at` | in the library, written in the language |
 
+**Writing a file:** `write-file("sums.txt", report())` asks for it, and it is done when the frame is over, as with drawing.
+The file goes beside the program, or into a folder there that exists; for an exported program that is where it was started.
+Only playing writes: a test sees the row in `written` (`from w in written, …`), and going back in time writes nothing. What
+could not be written is said at the top of the window, and `file-trouble` tells the program in the next frame.
+
 A cell that began as a file keeps what it has while the program runs, as with every edit; a function that reads
 the file itself has the new text from the next frame on. `tests/shopping.parts` is a small program with all of this.
 
@@ -64,6 +69,7 @@ the file itself has the new text from the next frame on. `tests/shopping.parts` 
 | `./check-changing-kinds.sh [seed]` | random keys in kinds with all that follows, then undone |
 | `./check-editor.sh [seed]` | types every part again from nothing, and presses random keys |
 | `./check-access.sh [seed]` | a build that stops at any access outside of a list, through all of the kinds of checks here |
+| `./check-written.sh` | what a program writes, when it does, and what it is told when that did not go well |
 | `./check-by-hand.sh` | makes small things from nothing with the keys someone would press |
 | `./check-guide.py` | types [the guide](GUIDE.md) into an empty codebase, and compares each step with what it says |
 | `./check-hands.sh [seed]` | random keys and mouse in the whole window |
