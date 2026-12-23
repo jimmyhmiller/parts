@@ -343,6 +343,10 @@
        (block :empty
          (for [c (range 0 (tree/kid-count t i))]
            (unless (left-out? t (tree/kid t i c)) (return-from :empty false)))
+         ; a form of a template that is written next would be read as what goes here
+         (let [p (tree/parent t i)]
+           (for [c (range (+ 1 (tree/place-in-parent t i)) (tree/kid-count t p))]
+             (unless (left-out? t (tree/kid t p c)) (return-from :empty (not (k/template? (tree/kind-of t (tree/kid t p c))))))))
          true)))
 
 ;;; Whether child `i` of a node of this kind is one of any number.

@@ -173,6 +173,17 @@
 
 ;;; ---- finding -------------------------------------------------------------------------------------
 
+;;; What a part that gathers takes of each row, and what it gives.
+(defn gathering [(b (ptr Base)) (p (ptr Part))] (-> String)
+  (let [add (base/gathers b p) r (base/made b (.id p) "result") t (.tree add) ps (tree/kid t (base/root add) 0) (mut s) (StringBuilder::new (malloc-allocator))]
+    (base/refresh-names! b add)
+    (base/refresh-names! b r)
+    (push-str! (mut s) "each ")
+    (for [i (range 1 (tree/kid-count t ps))] (when (> i 1) (push-str! (mut s) ", ")) (push-str! (mut s) (text/to-text t (tree/kid t (tree/kid t ps i) 0))))
+    (push-str! (mut s) " -> ")
+    (push-str! (mut s) (text/to-text (.tree r) (tree/kid (.tree r) (base/root r) 1)))
+    (finish! (mut s))))
+
 ;;; What a part takes and gives, or what it is of, in words.
 (defn signature [(b (ptr Base)) (p (ptr Part))] (-> String)
   (base/refresh-names! b p)

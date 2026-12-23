@@ -103,6 +103,24 @@
 ;;; The function that calling a part calls: itself, or what its kind has it mean; none if there is none.
 (defn called [(b (ptr Base)) (p (ptr Part))] (-> (ptr Part))
   (let [q (as b p "call")] (if (and (there? q) (= (root-kind q) k/FUNCTION)) q (no-part))))
+;;; What a pipeline can end in, besides its own steps: a part that gathers. Its kind has it mean
+;;; a shape `type`, what is known so far; a function `add`, whose first input is that and changes,
+;;; and whose others are what comes of a row; and `result`, what comes of it all. Gives the
+;;; function `add`; none if the part is not like that.
+(defn gathers [(b (ptr Base)) (p (ptr Part))] (-> (ptr Part))
+  (if (or (not (there? p)) (k/built-in? (root-kind p))) (no-part)
+      (let [t (made b (.id p) "type") add (made b (.id p) "add") r (made b (.id p) "result")]
+        (if (and (there? t) (and (there? add) (there? r)))
+            (if (and (= (root-kind t) k/SHAPE) (and (= (root-kind add) k/FUNCTION) (and (= (root-kind r) k/FUNCTION)
+                  (and (first-changes? add) (= (inputs r) 1))))) add (no-part))
+            (no-part)))))
+(defn first-changes? [(f (ptr Part))] (-> bool)
+  (let [t (.tree f)] (and (> (inputs f) 0) (= (tree/kind-of t (tree/kid t (tree/kid t (root f) 0) 0)) k/CHANGE))))
+;;; How many values go in the brackets after a part's name; -1 if none do.
+(defn takes [(b (ptr Base)) (p (ptr Part))] (-> i64)
+  (let [f (called b p) g (gathers b p)]
+    (cond (there? f) (inputs f) (there? g) (- (inputs g) 1) :else -1)))
+(defn inputs [(f (ptr Part))] (-> i64) (tree/kid-count (.tree f) (tree/kid (.tree f) (root f) 0)))
 ;;; Whether a part can be used as a type.
 (defn type? [(b (ptr Base)) (p (ptr Part))] (-> bool)
   (let [q (as b p "type")] (and (there? q) (or (= (root-kind q) k/SHAPE) (= (root-kind q) k/CHOICE)))))
@@ -455,8 +473,8 @@
       (for [i (range 0 (len slots))]
         (let [s (get slots i) form (if (starts-with? (.what s) "k:") (sub (.what s) 2 (len (.what s))) "")]
           (when (and (or (.many s) (.maybe s)) (< i (- (len slots) 1))) (fault! faults uid (format a "only the last slot can be left out or be many, and `{}` is not" (.what s)) false))
-          (cond (or (= (.what s) "e") (= (.what s) "s")) (do)
-                (= (len form) 0) (fault! faults uid (format a "`{}` is no slot: `e` is a value, `s` a step, `k:NAME` a form" (.what s)) false)
+          (cond (or (= (.what s) "e") (or (= (.what s) "s") (= (.what s) "y"))) (do)
+                (= (len form) 0) (fault! faults uid (format a "`{}` is no slot: `e` is a value, `s` a step, `y` a type, `k:NAME` a form" (.what s)) false)
                 (not (form-or-family? t rows form)) (fault! faults uid (format a "there is no form `{}`" form) false)
                 :else (do))))
       (when (and (= (len faults) from) (endless? t rows (.name r) 0)) (fault! faults uid (format a "a `{}` must have another in it, and so on without end" (.name r)) false))

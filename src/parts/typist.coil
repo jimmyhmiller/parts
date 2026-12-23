@@ -45,6 +45,9 @@
 ;;; Whether it is at the name of that child, which is still to be said.
 (defn unnamed-here? [(y (ptr Typist)) (uid i64) (n i64)] (-> bool)
   (let [at (here y)] (and (.atom at) (and (= (.uid at) (child y uid n)) (tree/unsaid? (tree/node (mine y) (tree/find-uid (mine y) (.uid at))))))))
+;;; Whether a node is there that is to have a name and has none.
+(defn nothing-said? [(y (ptr Typist)) (uid i64)] (-> bool)
+  (if (< uid 0) false (let [n (tree/node (mine y) (tree/find-uid (mine y) uid))] (and (!= (.atom (k/kind (.kind n))) #\-) (tree/unsaid? n)))))
 ;;; Whether a node is the kind that is meant where it is, so that only its name is typed.
 (defn meant-there? [(t (ptr Tree)) (i i64)] (-> bool)
   (let [p (tree/parent t i) slot (if (= p tree/NONE) "" (k/slot-at (tree/kind-of t p) (tree/place-in-parent t i))) kind (tree/kind-of t i)]
@@ -122,8 +125,12 @@
   (let [t (.t y)]
     (for [n (range from (tree/kid-count t i))]
       (when (> n from) (write! y ","))
+      ; one can be there already, with nothing said in it
+      (when (and (= n from) (nothing-said? y (child y uid n))) (to-atom! y edit/TAB (child y uid n)))
+      (if (unnamed-here? y uid n) (pieces! y (tree/kid t i n) (child y uid n))
+        (do
       (unless (hole-here? y uid n) (stuck! y (format (malloc-allocator) "`,` does not lead to child {} of node {}, but to {}{}" n uid (if (.atom (here y)) "the name of " "") (text/to-text (mine y) (tree/find-uid (mine y) (.uid (here y)))))))
-      (fill! y (tree/kid t i n))))
+      (fill! y (tree/kid t i n))))))
   (do))
 (defn lines! [(y (ptr Typist)) (i i64) (from i64) (uid i64)] (-> void)
   (let [t (.t y)]
@@ -132,6 +139,8 @@
         ; the first can be there already, with nothing said in it
         (unnamed-here? y uid n) (pieces! y (tree/kid t i n) (child y uid n))
         (and (= n from) (and (>= (child y uid n) 0) (!= (tree/kind-of (mine y) (tree/find-uid (mine y) (child y uid n))) k/HOLE))) (pieces! y (tree/kid t i n) (child y uid n))
+        ; or a place for it, further on
+        (and (= n from) (>= (child y uid n) 0)) (do (until! y edit/TAB uid n) (fill! y (tree/kid t i n)))
         :else (do (until! y edit/ENTER uid n) (fill! y (tree/kid t i n))))))
   (do))
 

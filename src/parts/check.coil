@@ -494,21 +494,20 @@
   (let [n (tree/node (.t c) i) q (target! c i) p (meant! c q "call")]
     (if (or (not (base/there? p)) (!= (base/root-kind p) k/FUNCTION))
         (do (for [j (range 0 (kids-of c i))] (expr! c (kid c i j) (unknown)))
-            (if (base/there? q) (wrong c i "`{}` is no function" (.name q)) (wrong c i "no function is called `{}`" (.name n))))
+            (if (base/there? q) (if (base/there? (base/gathers (.b c) q)) (wrong c i "`{}` gathers something from rows: it goes at the end of a pipeline" (.name q)) (wrong c i "`{}` is no function" (.name q))) (wrong c i "no function is called `{}`" (.name n))))
         (do
           (ty/note! (reads-of c) (.id p) ty/SIGN)
-          (arguments! c i 0 (.tree p) (tree/kid (.tree p) (base/root p) 0) p)
+          (arguments! c i 0 p)
           (ty/type-at (.tree p) (tree/kid (.tree p) (base/root p) 1) (reads-of c))))))
 
-;;; The children of `i` from `from` on, given to the inputs in tree `pt` at `params`. `callee`
-;;; is the function, for which leaves of its inputs it changes.
-(defn arguments! [(c (ptr C)) (i i64) (from i64) (pt (ptr tree/Tree)) (params i64) (callee (ptr base/Part))] (-> void)
-  (let [want (tree/kid-count pt params) got (- (kids-of c i) from) (mut which) 0]
+;;; The children of `i`, given to the inputs of function `callee` from the one at `first` on.
+(defn arguments! [(c (ptr C)) (i i64) (first i64) (callee (ptr base/Part))] (-> void)
+  (let [pt (.tree callee) params (tree/kid pt (base/root callee) 0) want (- (tree/kid-count pt params) first) got (kids-of c i) (mut which) (changed-before pt params first)]
     (when (!= want got) (wrong c i "`{}` takes {}, not {}" (.name (tree/node (.t c) i)) want got) 0)
     (for [j (range 0 got)]
-      (let [a (kid c i (+ from j))]
+      (let [a (kid c i j)]
         (if (>= j want) (do (expr! c a (unknown)) (do))
-            (let [param (tree/kid pt params j) t (ty/type-at pt (tree/kid pt param 0) (reads-of c))]
+            (let [param (tree/kid pt params (+ first j)) t (ty/type-at pt (tree/kid pt param 0) (reads-of c))]
               (expr! c a t)
               (when (= (tree/kind-of pt param) k/CHANGE)
                 (let [(mut l) (ArrayList::new [i64] (malloc-allocator))
@@ -519,6 +518,10 @@
                   (free! (mut l))
                   (set! which (+ which 1)))))))))
   (do))
+
+;;; How many of the inputs before the one at `first` are marked `change`.
+(defn changed-before [(t (ptr tree/Tree)) (params i64) (first i64)] (-> i64)
+  (let [(mut n) 0] (for [j (range 0 first)] (when (= (tree/kind-of t (tree/kid t params j)) k/CHANGE) (set! n (+ n 1)))) n))
 
 ;;; Which leaves of its input `which` marked `change` a function writes: all of them while it
 ;;; is itself being checked, which it is when it calls itself.
@@ -657,6 +660,7 @@
                     k/LEAST (best! c i s rows)
                     k/GREATEST (best! c i s rows)
                     k/EACH (do (do! c s 0 (nothing)) (nothing))
+                    k/CALL (gather! c s)
                     k/HOLE (do (gap! c s "what comes of it is still to be said") (nothing))
                     (wrong c s "`{}` cannot be in a pipeline" (k/kind-name (kind c s)))))
                 (set! (field (.out c) types) s result)
@@ -664,6 +668,24 @@
         (when (and last (= (.tag result) ty/NOTHING))
           (let [q (kind c s)] (when (or (= q k/FROM) (or (= q k/RANGE) (or (= q k/WHERE) (= q k/LET)))) (gap! c i "what comes of these is still to be said: a count, a sum, something for each") 0)))))
     result))
+
+;;; A pipeline ends in a part that gathers what comes of each row.
+(defn gather! [(c (ptr C)) (s i64)] (-> Type)
+  (let [q (target! c s)]
+    (when (and (base/there? q) (not (k/built-in? (base/root-kind q)))) (for [role ["type" "add" "result"]] (meant! c q role) 0))
+    (let [add (base/gathers (.b c) q)]
+      (if (not (base/there? add))
+          (do (for [j (range 0 (kids-of c s))] (expr! c (kid c s j) (unknown)))
+              (if (base/there? q) (wrong c s "`{}` gathers nothing, so no pipeline can end in it" (.name q)) (wrong c s "nothing is called `{}`" (.name (tree/node (.t c) s)))))
+          (let [r (base/made (.b c) (.id q) "result") t (.tree r) root (base/root r) state (input-type c add 0)]
+            (ty/note! (reads-of c) (.id add) ty/SIGN)
+            (ty/note! (reads-of c) (.id r) ty/SIGN)
+            (arguments! c s 1 add)
+            (if (and (= (.tag state) ty/PART) (and (= (.of state) (base/made-id (.id q) "type")) (and (= (.tag (input-type c r 0)) ty/PART) (= (.of (input-type c r 0)) (.of state)))))
+                (ty/type-at t (tree/kid t root 1) (reads-of c))
+                (wrong c s "what `{}` adds to is not its own type" (.name q))))))))
+(defn input-type [(c (ptr C)) (f (ptr base/Part)) (n i64)] (-> Type)
+  (let [t (.tree f)] (ty/type-at t (tree/kid t (tree/kid t (tree/kid t (base/root f) 0) n) 0) (reads-of c))))
 
 (defn best! [(c (ptr C)) (i i64) (s i64) (rows bool)] (-> Type)
   (let [t (expr! c (kid c s 0) (unknown))]
@@ -747,7 +769,7 @@
         (set! (.part n) (.made-by p))
         (match (parse-int (.role p)) (Some [m] (set! (.member n) m)) (None [] (do))))
       (ty/note! (reads-of c) (.id p) ty/SIGN)
-      (arguments! c i 0 (.tree p) (tree/kid (.tree p) (base/root p) 0) p))
+      (arguments! c i 0 p))
     p))
 
 (defn step! [(c (ptr C)) (i i64)] (-> Type)

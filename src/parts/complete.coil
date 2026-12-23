@@ -49,7 +49,7 @@
                     (for [x scope] (let [q (tree/node t x)] (offer! out w (.name q) "here" false (+ 300 (bonus want (bound-type e p t x))))))
                     (free! (mut scope))))
                 (for [q (.parts b)]
-                  (unless (or (.gone q) (and (= (len w) 0) (= q p))) (part! e q w slot want out)))
+                  (unless (or (.gone q) (and (= (len w) 0) (= q p))) (part! e q w slot in want out)))
                 (when (= slot "y") (for [x base/BUILT-IN] (offer! out w x "type" false 200)))
                 (when (!= slot "y")
                   (when (> (len w) 0)
@@ -88,13 +88,15 @@
 (defn written [(e (ptr Engine)) (t (ptr tree/Tree)) (i i64)] (-> Type)
   (let [(mut r) (ty/reads (.b e) (fnptr-of engine/say)) x (ty/type-at t i (mut r))] (free! (mut (.all r))) x))
 
-(defn part! [(e (ptr Engine)) (q (ptr Part)) (w String) (slot String) (want Type) (out (ptr (ArrayList Candidate)))] (-> void)
+(defn part! [(e (ptr Engine)) (q (ptr Part)) (w String) (slot String) (in i64) (want Type) (out (ptr (ArrayList Candidate)))] (-> void)
   (let [kind (base/root-kind q) t (.tree q) b (.b e) own (if (.library q) 0 50)]
     (cond
       (= slot "y") (when (base/type? b q) (offer! out w (.name q) (show/kind-word q) false (+ 200 own)))
       (and (= (.made-by q) 0) (base/there? (base/called b q)))
         (let [f (base/called b q) gives (written e (.tree f) (tree/kid (.tree f) (base/root f) 1)) fits (bonus want gives)]
           (when (or (> (len w) 0) (> fits 0)) (offer! out w (.name q) (show/signature b f) true (+ own fits))))
+      (and (= in k/PIPE) (and (= (.made-by q) 0) (base/there? (base/gathers b q))))
+        (when (> (len w) 0) (offer! out w (.name q) (show/gathering b q) true (+ own 60)))
       (or (= kind k/CELL) (= kind k/COLLECTION)) (when (> (len w) 0) (offer! out w (.name q) (show/kind-word q) false (+ own 40 (if (= kind k/CELL) (bonus want (written e t (tree/kid t (base/root q) 0))) 0))))
       (= kind k/SHAPE) (when (or (> (len w) 0) (> (bonus want (ty/part-type (.id q))) 0)) (offer! out w (.name q) "a new one" true (+ own (bonus want (ty/part-type (.id q))))))
       (= kind k/REGION) (when (> (len w) 0) (offer! out w (.name q) "region" false own))

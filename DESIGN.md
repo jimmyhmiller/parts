@@ -278,7 +278,17 @@ In a template's words `@` is a name, `&` the noted one's, and `{0}` child 0 as i
 
 **Not built:** what keys do in a picture and what completion offers there, as *Hands* of a kind.
 *Lives* beyond a choice's states: a look reads the state, but is not told which values the part was
-last used with. Pipeline is still built in.
+last used with.
+
+**What a pipeline ends in is open (23 December 2026).** Its last step can be a part that gathers:
+`from c in coins`, `average(c.worth)`. That is any part whose kind has it mean a shape `type`,
+what is known so far; a function `add`, whose first input is that and changes, and whose others
+are what comes of a row; and `result`. The engine knows nothing else of it. *Gather* in the library
+is such a kind, and `average`, `smallest` and `largest` are of it. The code is the loop that
+one would write by hand, to the instruction. A kind's forms can hold types too (`y`).
+Still built in are the steps before the last (*from, range, where, let*) and *count, sum, some, least,
+greatest* and *each*. `sum` works for all that can be added, which a part cannot say, as there
+are no types that stand for others; *least* and *greatest* give a row.
 
 **The proof:** Machine and Pipeline must end up written as kinds. If they need private hooks,
 the kind system is not good enough.

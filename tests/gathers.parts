@@ -1,0 +1,27 @@
+; What a pipeline ends in can be a part that somebody wrote.
+(part Coin (shape (field at point) (field worth number 1.0)))
+(part coins (collection Coin forever (stored rows) (rows (Coin :at (at 1.0 2.0) :worth 4.0) (Coin :at (at 5.0 2.0) :worth 1.0) (Coin :at (at 9.0 8.0) :worth 7.0))))
+
+; two things come of each row, and it gives a point
+(part weighed
+  (gather (params (param p point) (param by number)) point (keeps (field sum point (at 0.0 0.0)) (field all number 0.0))
+    (adds (set sum (+ sum (* p by))) (set all (+ all by)))
+    (/ sum all)))
+; it keeps no more than one thing, and begins with something else than nothing
+(part product (gather (params (param x number)) number (keeps (field so number 1.0)) (adds (set so (* so x))) so))
+
+(part mean (test (expect (pipe (from c coins) (average (. c worth))) 4.0)))
+(part of-some (test (expect (pipe (from c coins) (where (> (. c worth) 2.0)) (average (. c worth))) 5.5)))
+(part of-none (test (expect (pipe (from c coins) (where (> (. c worth) 99.0)) (average (. c worth))) 0.0)))
+(part least-and-most (test (do
+  (expect (pipe (from c coins) (smallest (. c worth))) 1.0)
+  (expect (pipe (from c coins) (largest (. c worth))) 7.0)
+  (expect (pipe (from c coins) (largest (- 0.0 (. c worth)))) -1.0))))
+(part two-at-once (test (expect (pipe (from c coins) (weighed (. c at) (. c worth))) (at 6.0 5.5))))
+(part of-numbers (test (expect (pipe (range i 1 6) (product (number-of i))) 120.0)))
+(part one-in-another (test (expect
+  (pipe (range i 0 3) (average (pipe (from c coins) (where (> (. c worth) (* 3.0 (number-of i)))) (largest (. c worth))))) 7.0)))
+(part of-pairs (test (expect (pipe (from a coins) (from b coins) (let d (* (. a worth) (. b worth))) (average d)) 16.0)))
+(part in-a-loop (test (do (var n 0) (var all 0.0)
+  (while (< n 1000) (do (set all (+ all (pipe (from c coins) (average (. c worth))))) (set n (+ n 1))))
+  (expect all 4000.0))))

@@ -273,7 +273,8 @@
         (when (and (= (.typed l) w) (> (len w) 0))
           (cond (= (.where l) #\p) (when (or (= in k/PIPE) (= slot "e") (= slot "s")) (when (or (= in k/PIPE) (= i k/FROM) (= i k/RANGE)) (return-from :found i)))
                 (= (.where l) #\y) (when (= slot "y") (return-from :found i))
-                (= slot "y") (do)
+                ; in a template a type can be one that is written in the part
+                (= slot "y") (when (and template (= (.where l) #\m)) (return-from :found i))
                 :else (when (looks/fits? slot i in template) (return-from :found i))))))
     -1)))
 
@@ -372,8 +373,8 @@
         (let [(mut n) (tree/blank k/OP)]
           (set! (.whole n) op)
           (let [x (new! e n)] (for [_ (range 0 (len (.takes (ops/op op))))] (add! e x (hole! e))) x))
-      (base/there? (base/called (.b e) part))
-        (let [x (named! e k/CALL w) f (base/called (.b e) part)] (for [_ (range 0 (tree/kid-count (.tree f) (tree/kid (.tree f) (base/root f) 0)))] (add! e x (hole! e))) x)
+      (>= (base/takes (.b e) part) 0)
+        (let [x (named! e k/CALL w)] (for [_ (range 0 (base/takes (.b e) part))] (add! e x (hole! e))) x)
       (and applied (base/there? part) (= (base/root-kind part) k/SHAPE)) (with-gives! e (named! e k/MAKE w) (.tree part) (base/root part))
       (variant-in e w)
         (let [dot (match (find w ".") (Some [d] d) (None [] 0)) p (base/choice-of (.b e) (base/find-name (.b e) (sub w 0 dot))) (mut v) tree/NONE]
@@ -818,9 +819,9 @@
 ;;; Whether how many are in its brackets is not for one to say: a function's inputs.
 (defn fixed? [(e (ptr Edit)) (i i64)] (-> bool) (or (= (kind e i) k/OP) (and (= (kind e i) k/CALL) (>= (wanted e i) 0))))
 (defn wanted [(e (ptr Edit)) (i i64)] (-> i64)
-  (let [n (node e i) p (base/called (.b e) (if (= (.part n) 0) (base/find-name (.b e) (.name n)) (base/find-id (.b e) (.part n))))]
+  (let [n (node e i) p (if (= (.part n) 0) (base/find-name (.b e) (.name n)) (base/find-id (.b e) (.part n)))]
     (if (= (.kind n) k/OP) (len (.takes (ops/op (.whole n))))
-        (if (base/there? p) (tree/kid-count (.tree p) (tree/kid (.tree p) (base/root p) 0)) -1))))
+        (base/takes (.b e) p))))
 
 ;;; Whether node `i` is an operator with no brackets of its own, so that a `,` is of what it is in.
 (defn between-signs? [(e (ptr Edit)) (i i64)] (-> bool) (and (= (kind e i) k/OP) (!= (looks/op-form (.whole (node e i))) looks/APPLIED)))
@@ -948,7 +949,8 @@
     (cond
       ; something that is a list with nothing in it yet gets its first
       (and (not (.atom e)) (and (= (kid-count e i) 0) (and (!= (kind e i) k/HOLE) (looks/lines-at? (kind e i) LAST)))) (own-line! e)
-      (= x tree/NONE) (when (not empty) (own-line! e))
+      ; in no list of lines: a first line of its own, or else on to what is still to be said
+      (= x tree/NONE) (when (not empty) (let [before (kid-count e i)] (own-line! e) (when (= (kid-count e i) before) (next-gap! e (.root (field e d))) (do))))
       (and (not empty) (next-gap! e x)) (do)
       (line? e x) (let [slot (slot-of e x) p (up e x) new (blank! e slot)]
                     (insert! e p (+ (place e x) 1) new)

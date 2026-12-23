@@ -78,6 +78,17 @@ sed 's/:slots "e k:give\*"/:slots "e e e"/; s/:looks "0 1,"/:looks "0"/' "$d"/Or
 want "a form with no place for named values" "$(build/parts "$d" put < "$d/new" 2>&1 | grep -c 'is still what it was')" 1
 want "how they are written then" "$(order)" "(order (line 2.0 :size 3.0 :big yes) (line 4.0))) "
 
+# A template can say the type of a function that takes nothing.
+rm -r "$d"; mkdir "$d"; build/parts "$d" put <<'P'
+(part Fixed (kind
+  (holds (form fixed :slots "y e" :looks "0 : 1" :new "(fixed ? ?)" :is "part" :says "a value, by a call"))
+  (means (gives call (function (params) (the 0) (the 1))))))
+(part three (fixed whole 3))
+(part three-is (test (expect (three) 3)))
+P
+want "a type that is written in the part" "$(ran | sed 's/;.*//')" "1 tests, 0 failed"
+want "how such a function is written" "$(grep -c '(params) *$\|(function (params) (the 0) (the 1))' "$d"/Fixed~*.part)" 1
+
 # What a kind draws of a part, and what is dragged there: each in a codebase of its own.
 pictures=${PICTURES:-$(mktemp -d)}
 drag() { # NAME FILE PART WANTED STEPS…

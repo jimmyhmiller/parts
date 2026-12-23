@@ -242,3 +242,30 @@
     (for-each state 3 (unless-used (gap "nothing moves to @")))
     (within 1 (for-each event 0 (again (for-each state 2
       (unless-noted 2 (gap "@ has no answer to &: a move, or `(ignore &)`, says what happens")))))))))
+
+; ---- what a pipeline can end in, besides `count`, `sum` and the like: `from c in coins`, `average(c.worth)`
+(part Gather 0000000000001200 (kind
+  (holds
+    (form gather :slots "k:params y k:keeps k:adds e" :is "part" :shows "3:*2 3:*0 4:*2" :looks "of 0 gives 1 / [ keeps 2 ] / [ each 3 ] / gives 4" :new "(gather (params (param ? ?)) ? (keeps (field ? ?)) (adds ?) ?)" :says "gathers one thing from many rows, at the end of a pipeline")
+    (form keeps :slots "k:field*" :looks "0," :says "what is known so far, and what it is before the first row")
+    (form adds :slots "s*" :shows "0+:<" :looks "0*" :says "done for each row"))
+  (means
+    (gives type (shape (within 2 (for-each field 0 (itself)))))
+    (gives add
+      (function (params (change so-far this) (within 0 (for-each param 0 (itself)))) nothing
+        (do (within 2 (for-each field 0 (alias @ (. so-far @)))) (within 3 (for-each all 0 (itself))))))
+    (gives result
+      (function (params (param so-far this)) (the 1)
+        (do (within 2 (for-each field 0 (let @ (. so-far @)))) (the 4)))))))
+; what they come to on the whole; 0 if there are none
+(part average 0000000000001201
+  (gather (params (param x number)) number (keeps (field total number 0.0) (field many whole 0))
+    (adds (set total (+ total x)) (set many (+ many 1)))
+    (if (= many 0) 0.0 (/ total (number-of many)))))
+; the smallest and the largest of them; 0 if there are none
+(part smallest 0000000000001202
+  (gather (params (param x number)) number (keeps (field so number 0.0) (field some yes-no no))
+    (adds (if (or (not some) (< x so)) (set so x)) (set some yes)) so))
+(part largest 0000000000001203
+  (gather (params (param x number)) number (keeps (field so number 0.0) (field some yes-no no))
+    (adds (if (or (not some) (> x so)) (set so x)) (set some yes)) so))

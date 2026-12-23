@@ -872,7 +872,6 @@
       (let [fnode (tree/kid tr at f) uid (.uid (tree/node tr fnode))
             g (block :found (for [j (range 0 (kids s i))] (when (= (.member (tree/node (.t s) (kid s i j))) uid) (return-from :found j))) -1)]
         (cond
-          ; it has no place until it has a type
           (not (ty/known? (ty/type-at tr (tree/kid tr fnode 0) (.reads e)))) (do)
           (>= g 0) (let [v (get given g)] (for [x v] (push! out x)))
           :else
@@ -947,6 +946,11 @@
     (ty/note! (.reads e) (.id p) ty/SIGN)
     (stop-unsaid! e p)
     (unless (.dead e) (arguments! e s i 0 t params c (mut in) (mut back)))
+    (go-into! e s p (mut in) (mut back) out)
+    (free! (mut in)) (free! (mut back))))
+;;; Calls function `p` with the values `in`; what it changes of them goes to `back`.
+(defn go-into! [(e (ptr E)) (s (ptr Scope)) (p (ptr base/Part)) (in (ptr (ArrayList u32))) (back (ptr (ArrayList Place))) (out (ptr (ArrayList u32)))] (-> void)
+  (let [t (.tree p) params (tree/kid t (base/root p) 0) c (cast (ptr check/Check) (.check p))]
     (unless (.dead e)
       (if (put-in-place? e s p)
           (do
@@ -954,19 +958,19 @@
             (set! (.spent e) (+ (.spent e) (tree/size t)))
             (push! (field e within) (.id p))
             (let [(mut inner) (scope p (+ (.deep s) 1)) (mut mine) (places)]
-              (inputs! e (mut inner) params (mut in) (mut mine))
+              (inputs! e (mut inner) params in (mut mine))
               (body! e (mut inner) out)
               (for [j (range 0 (len back))] (write-place! e (get back j) (read-place e (get mine j))))
               (free! (mut (.bound inner))) (free! (mut mine)))
             (pop! (field e within)))
           (let [(mut x) (shape-of e t params (ty/type-at t (tree/kid t (base/root p) 1) (.reads e)) c) (mut r) (values)]
-            (call-shape! e (slot-of e (.id p) world/MAIN) (mut x) (mut in) (mut r))
+            (call-shape! e (slot-of e (.id p) world/MAIN) (mut x) in (mut r))
             (unless (.dead e)
               (let [own (- (len r) (len back))]
                 (for [j (range 0 own)] (push! out (leaf-of r j)))
                 (for [j (range 0 (len back))] (write-place! e (get back j) (leaf-of r (+ own j))))))
             (free-shape! (mut x)) (free! (mut r)))))
-    (free! (mut in)) (free! (mut back))))
+    (do)))
 
 ;;; What is not said yet, or wrong, of what goes in and out of a function; NONE if all
 ;;; is well. Without it nobody knows how to hand values over, so neither side begins to.
@@ -996,12 +1000,12 @@
        (if (= (.made-by p) 0) (<= (tree/size (.tree p)) PUT-SIZE) (< (+ (.spent e) (tree/size (.tree p))) PUT-MOST)) (< (.spent e) PUT-MOST)
        (block :new (for [x (.within e)] (when (= x (.id p)) (return-from :new false))) true)))
 
-;;; The values of what node `i` gives, from child `from` on, to the inputs `params`; and the
+;;; The values of what node `i` gives to the inputs `params` from the one at `first` on; and the
 ;;; places of the leaves that come back.
-(defn arguments! [(e (ptr E)) (s (ptr Scope)) (i i64) (from i64) (t (ptr tree/Tree)) (params i64) (c (ptr check/Check)) (in (ptr (ArrayList u32))) (back (ptr (ArrayList Place)))] (-> void)
-  (let [(mut which) 0]
-    (for [j (range 0 (tree/kid-count t params))]
-      (let [a (kid s i (+ from j))]
+(defn arguments! [(e (ptr E)) (s (ptr Scope)) (i i64) (first i64) (t (ptr tree/Tree)) (params i64) (c (ptr check/Check)) (in (ptr (ArrayList u32))) (back (ptr (ArrayList Place)))] (-> void)
+  (let [(mut which) (check/changed-before t params first)]
+    (for [j (range first (tree/kid-count t params))]
+      (let [a (kid s i (- j first))]
         (if (= (tree/kind-of t (tree/kid t params j)) k/CHANGE)
             (let [(mut x) (places)]
               (when (and (not (place! e s a (mut x))) (not (.dead e))) (stop! e s (culprit s a) world/UNFINISHED))
@@ -1177,17 +1181,20 @@
 
 ;;; What a pipeline has gathered so far: a count or a sum; a row and what it was chosen by.
 (defstruct Gathered [(vars (ArrayList u32)) (types (ArrayList i64)) (row u32)])
+;;; For a part that gathers, `vars` and `types` are what it knows so far, leaf by leaf.
 
 (defn pipe! [(e (ptr E)) (s (ptr Scope)) (i i64) (out (ptr (ArrayList u32)))] (-> void)
   (let [end (kid s i (- (kids s i) 1)) best (or (= (kind s end) k/LEAST) (= (kind s end) k/GREATEST))
-        t (if best (type-of s (kid s end 0)) (type-of s i))
+        by (if (= (kind s end) k/CALL) (base/find-id (.b e) (.part (tree/node (.t s) end))) (base/no-part)) gathers (and (base/there? by) (not (get (.bad (.c s)) end)))
+        t (cond best (type-of s (kid s end 0)) gathers (ty/part-type (base/made-id (.id by) "type")) :else (type-of s i))
         (mut g) (Gathered :vars (results! e t) :types (leaves e t) :row (variable! e ty/I64))
         (mut done) (join e)]
     (define! e (.row g) (number e 0))
     (for [j (range 0 (len (.vars g)))] (define! e (get (.vars g) j) (constant e (get (.types g) j) 0.0)))
+    (when gathers (begin-with! e t (mut g)))
     (stage! e s i 0 (mut g) (mut done) (mut done))
     (land! e (mut done))
-    (if best (push! out (used e (.row g))) (for [v (.vars g)] (push! out (used e v))))
+    (cond best (push! out (used e (.row g))) gathers (gathered! e s by (mut g) out) :else (for [v (.vars g)] (push! out (used e v))))
     (free! (mut (.vars g))) (free! (mut (.types g)))))
 
 ;;; Stage `j` of pipeline `i` and all after it, for one row. It goes to `next` for another
@@ -1234,7 +1241,34 @@
                   (go! e next))
           k/SOME (do (saw! e s x) (define! e (get (.vars g) 0) (number e 1)) (go! e done))
           k/EACH (do (saw! e s x) (for [q (range 0 (kids s x))] (step! e s (kid s x q))) (go! e next))
+          k/CALL (do (saw! e s x) (gather! e s x g) (go! e next))
           (best! e s i x g next))))))
+
+;;; What a part that gathers knows before the first row: what its type's fields begin as.
+(defn begin-with! [(e (ptr E)) (t Type) (g (ptr Gathered))] (-> void)
+  (let [(mut v) (values)]
+    (fresh! e t (mut v))
+    (unless (.dead e) (for [j (range 0 (len (.vars g)))] (define! e (get (.vars g) j) (leaf-of v j))))
+    (free! (mut v))))
+(defn known [(e (ptr E)) (g (ptr Gathered))] (-> (ArrayList u32)) (let [(mut v) (values)] (for [x (.vars g)] (push! (mut v) (used e x))) v))
+;;; One more row for it.
+(defn gather! [(e (ptr E)) (s (ptr Scope)) (x i64) (g (ptr Gathered))] (-> void)
+  (let [p (base/made (.b e) (.part (tree/node (.t s) x)) "add") t (.tree p) params (tree/kid t (base/root p) 0) c (cast (ptr check/Check) (.check p))
+        (mut in) (known e g) (mut back) (places) (mut nothing) (values)]
+    (ty/note! (.reads e) (.id p) ty/SIGN)
+    (stop-unsaid! e p)
+    (for [q (range 0 (len (.vars g)))]
+      (when (check/leaf-in? (get (.changes c) 0) q) (push! (mut back) (Place :how VAR :type (get (.types g) q) :value (get (.vars g) q) :base 0 :index 0 :stride 0))))
+    (unless (.dead e) (arguments! e s x 1 t params c (mut in) (mut back)))
+    (go-into! e s p (mut in) (mut back) (mut nothing))
+    (free! (mut in)) (free! (mut back)) (free! (mut nothing))))
+;;; What comes of all rows.
+(defn gathered! [(e (ptr E)) (s (ptr Scope)) (by (ptr base/Part)) (g (ptr Gathered)) (out (ptr (ArrayList u32)))] (-> void)
+  (let [p (base/made (.b e) (.id by) "result") (mut in) (known e g) (mut back) (places)]
+    (ty/note! (.reads e) (.id p) ty/SIGN)
+    (stop-unsaid! e p)
+    (go-into! e s p (mut in) (mut back) out)
+    (free! (mut in)) (free! (mut back))))
 
 ;;; Notes that a row came as far as node `x`.
 (defn saw! [(e (ptr E)) (s (ptr Scope)) (x i64)] (-> void)
