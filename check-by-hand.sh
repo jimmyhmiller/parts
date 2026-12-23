@@ -21,10 +21,13 @@ by light lamp '(one Lamp forever (Lamp :mode (make Light.Red)))' 'type:shape Lam
 by whole play '(function nothing (pipe (from b balls) (each (draw-disc (. b at) (. b size) (rgb 1 0 0)))))' $rows 'type:at=at(100,100),size=9' key:enter 'type:at(200,50),20' key:enter key:enter key:escape type:play key:enter 'type:from b in balls' key:enter type:each key:enter 'type:draw-disc(b.at,b.size,rgb(1,0,0))' key:enter key:escape key:space &
 by gather best '(gather (params (param x number)) number (keeps (field so#1 number 0.0)) (adds (set so (+ so x))) so)' 'type:gather best' key:enter type:x:number key:tab type:number key:tab type:so:number=0.0 key:enter 'type:so:so+x' key:tab type:so key:enter &
 by kept balls '(collection Ball forever (stored columns 30) (rows (Ball :size 3)))' $rows 'type:size=3' key:enter key:enter click:326,156 type:30 key:enter click:183,156 &
+made='(do (add balls (Ball :at pointer :size 6)) (pipe (range i 0 5) (each (draw-disc pointer i (rgb 1 0 0))))))'
+by reads play "(function nothing $made" $rows 'type:at = at(1, 2), size = 3' key:enter key:enter key:escape type:play key:enter 'type:add to balls : Ball(at = pointer, size = 6)' key:enter 'type:range i from 0 to 5' key:enter type:each key:enter 'type:draw-disc(pointer,i,rgb(1,0,0))' &
+by brackets play "(function nothing $made" $rows 'type:at=at(1,2),size=3' key:enter key:enter key:escape type:play key:enter 'type:add(balls,Ball(size=6,at=pointer))' key:enter 'type:range i 0 5' key:enter type:each key:enter 'type:draw-disc(pointer,i,rgb(1,0,0))' &
 near() {   # cards that are opened one after another are beside each other, also large ones
   mkdir "$t/near"; $p "$t/near" put < examples/curve.parts
   $p "$t/near" shot "${PICTURES:-$t}/near.png" type:hearing key:enter key:escape type:knob key:enter key:escape type:Dial key:enter key:escape > "$t/near.out" 2>&1
   far=$(awk '$1 != "view" {n++; if ($2>3000||$2<-3000||$3>3000||$3<-3000) f++} END{print n+0, f+0}' "$t/near/.canvas")
   if [ "$far" = "3 0" ]; then echo "near: ok"; else echo "near: wrong"; echo "  cards, and how many are far away: $far"; fi; }
 near &
-wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 13 ok"
+wait) | tee "$t/all"; echo "$(grep -c ': ok$' "$t/all") of 15 ok"

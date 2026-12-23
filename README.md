@@ -22,6 +22,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | Searching | `cell lamp`, `rows balls`, `test bounces`, `machine Light`: a new one of that kind. Or by name, or by what it takes and gives (`point -> number`); `program` puts the picture back |
 | A card | type what should be there. Enter or Tab takes what is offered; Tab goes to the next thing to fill in; Enter also makes another line, and on an empty line leaves the list. Escape leaves the card |
 | | ⌘Z, ⇧⌘Z: undo, redo. ⌘⌫: delete the part. ⇧⌘R: rename it. ⌘W: off the canvas |
+| A value | `Dot(at = pointer, size = 6)`: `name =` goes to that field, in any order; without names they go in turn. What a card shows can be typed as it reads, `add to dots : …` |
 | Rows | `at=at(100,100),size=9` in the first row makes the fields; each row after it has the same cells. `,` or Tab after the last cell adds a field |
 | How rows are kept | press `rows` or `columns`, `all` or `the last`, or type `last 90` after one of the first two (`examples/trail.parts`) |
 | A machine | after a state's name, `after 2 Green`, `on hit Red` or `during …`, on the same line or the next |
