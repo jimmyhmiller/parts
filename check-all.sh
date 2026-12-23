@@ -11,8 +11,8 @@ check game-fast '^9 tests, 0 failed' build/parts "$t/game.parts" test fast
 check live 'goes on after an edit' build/parts selftest live
 check tables '^fast 150 tests, 0 failed' ./check-tables.py "${1:-1}"
 check choices '^11 tests, 1 failed' build/parts tests/choices.parts test fast          # one is meant to
-check gathers '^9 tests, 0 failed' build/parts tests/gathers.parts test all
-check gathers-fast '^9 tests, 0 failed' build/parts tests/gathers.parts test fast
+check gathers '^18 tests, 0 failed' build/parts tests/gathers.parts test all
+check gathers-fast '^18 tests, 0 failed' build/parts tests/gathers.parts test fast
 check last '^11 tests, 0 failed' build/parts tests/last.parts test all
 check last-fast '^11 tests, 0 failed' build/parts tests/last.parts test fast
 check lasts ' 0 wrong' build/parts selftest lasts "${1:-1}" 3000
@@ -25,7 +25,7 @@ check changing 'kinds can change' ./check-changing-kinds.sh "${1:-1}"
 check unfinished ', 0 stopped it' ./check-unfinished.py
 check seeds 'seed 4: 100 edits, 0 diff' ./seeds.sh 1 4 600
 wait
-check by-hand '^59 of 59 ok' ./check-by-hand.sh
+check by-hand '^64 of 64 ok' ./check-by-hand.sh
 check runs '^12 tests, 0 failed' build/parts tests/runs.parts test all
 check runs-fast '^12 tests, 0 failed' build/parts tests/runs.parts test fast
 check names '^ok' ./check-names.py

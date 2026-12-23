@@ -725,6 +725,7 @@
                     k/SUM (let [t (expr! c (kid c s 0) (unknown))]
                             (if (or (not (ty/known? t)) (addable? c t)) t (wrong c s "{} cannot be added up" (called c t))))
                     k/SOME (ty/simple ty/YES-NO)
+                    k/FIRST (if rows (chosen-row c i) (wrong! c s "there are no rows here to choose from"))
                     k/LEAST (best! c i s rows)
                     k/GREATEST (best! c i s rows)
                     k/EACH (do (do! c s 0 (nothing)) (nothing))
@@ -759,11 +760,17 @@
   (let [t (expr! c (kid c s 0) (unknown))]
     (cond (not rows) (wrong! c s "there are no rows here to choose from")
           (and (ty/known? t) (not (ty/number? t))) (wrong c (kid c s 0) "rows are compared by a number, and this is {}" (called c t))
-          :else (ty/row-type (.part (tree/node (.t c) (kid c (last-from c i) 0)))))))
+          :else (chosen-row c i))))
 
-;;; The last step of a pipeline that takes rows from a collection.
-(defn last-from [(c (ptr C)) (i i64)] (-> i64)
-  (let [(mut r) tree/NONE] (for [j (range 0 (kids-of c i))] (when (= (kind c (kid c i j)) k/FROM) (set! r (kid c i j)))) r))
+;;; The last step of pipeline `i` that takes rows from a collection, and not the pieces of a text.
+(defn last-from [(t (ptr tree/Tree)) (i i64)] (-> i64)
+  (let [(mut r) tree/NONE]
+    (for [j (range 0 (tree/kid-count t i))]
+      (let [x (tree/kid t i j)] (when (and (= (tree/kind-of t x) k/FROM) (!= (tree/kind-of t (tree/kid t x 0)) k/OP)) (set! r x))))
+    r))
+;;; A row of that collection; unknown while it is still to be said which.
+(defn chosen-row [(c (ptr C)) (i i64)] (-> Type)
+  (let [of (.part (tree/node (.t c) (tree/kid (.t c) (last-from (.t c) i) 0)))] (if (= of 0) (unknown) (ty/row-type of))))
 
 ;;; Where rows are is known when a program is compiled: it is one collection, by its name.
 (defn one-collection! [(c (ptr C)) (i i64)] (-> void)

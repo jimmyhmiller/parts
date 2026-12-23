@@ -96,6 +96,7 @@
   (LEAST "least" #\- "e" "the row for which it is least")
   (GREATEST "greatest" #\- "e" "the row for which it is greatest")
   (SOME "some" #\- "" "whether there is any")
+  (FIRST "first-row" #\- "" "the first row there is, or none")
   (EACH "each" #\- "s*" "does something for each")
   ; ---- rows
   (ADD-ROW "add" #\- "e e" "a new row of a collection; gives a reference to it")

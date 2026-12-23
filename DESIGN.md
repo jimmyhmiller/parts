@@ -297,9 +297,10 @@ what is known so far; a function `add`, whose first input is that and changes, a
 are what comes of a row; and `result`. The engine knows nothing else of it. *Gather* in the library
 is such a kind, and `average`, `smallest` and `largest` are of it. The code is the loop that
 one would write by hand, to the instruction. A kind's forms can hold types too (`y`).
-Still built in are the steps before the last (*from, range, where, let*) and *count, sum, some, least,
-greatest* and *each*. `sum` works for all that can be added, which a part cannot say, as there
-are no types that stand for others; *least* and *greatest* give a row.
+Still built in are the steps before the last (*from, range, where, let*) and *count, sum, some, first,
+least, greatest* and *each*. `sum` works for all that can be added, which a part cannot say, as there
+are no types that stand for others; *first*, *least* and *greatest* give a row (*first* is `first-row` in
+the files, for a machine's moves have a `first` already).
 
 **The proof:** Machine and Pipeline must end up written as kinds. If they need private hooks,
 the kind system is not good enough.

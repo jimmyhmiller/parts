@@ -27,6 +27,7 @@ An empty canvas says how to begin: type a name, choose what it is to be.
 | | Delete: what the cursor is at goes; again, and so does what it was in, and then the line. ⇧↑: all of what the cursor is in. ⌥↑, ⌥↓: moves the line |
 | | ⌘Z, ⇧⌘Z: undo, redo, also of a deleted part or a new name; on the canvas, what was done last. ⌘⌫: delete the part. ⇧⌘R: rename it, typing replaces the old name. ⌘W: off the canvas |
 | A value | `Dot(at = pointer, size = 6)`: `name =` goes to that field, in any order; without names they go in turn. What a card shows can be typed as it reads, `add to dots : …` |
+| One row | end a pipeline with `first`, `least b.n` or `greatest b.n`: a reference, to no row if there is none. `with b = that then …` gives the row, and `with b then …` does if `b` is the reference already |
 | Rows | `at=at(100,100),size=9` in the first row makes the fields; each row after it has the same cells. `,` or Tab after the last cell adds a field |
 | How rows are kept | press `rows` or `columns`, `all` or `the last`, or type `last 90` after one of the first two (`examples/trail.parts`) |
 | A machine | after a state's name, `after 2 Green`, `on hit Red` (or `on hit go Red`, as it reads) or `during …`, on the same line or the next. A state that a move goes to, or `state Red`, on the next line is another state |

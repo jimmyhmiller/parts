@@ -1399,6 +1399,7 @@
                   (free! (mut v))
                   (go! e next))
           k/SOME (do (saw! e s x) (define! e (get (.vars g) 0) (number e 1)) (go! e done))
+          k/FIRST (do (saw! e s x) (define! e (get (.vars g) 0) (row-of e s i)) (go! e done))
           k/EACH (do (saw! e s x) (for [q (range 0 (kids s x))] (step! e s (kid s x q))) (go! e next))
           k/CALL (do (saw! e s x) (gather! e s x g) (go! e next))
           (best! e s i x g next))))))
@@ -1517,17 +1518,19 @@
     (set! (.looping e) (- (.looping e) 1))
     (free! (mut q))))
 
+;;; The row that pipeline `i` is at, of the collection it goes through last.
+(defn row-of [(e (ptr E)) (s (ptr Scope)) (i i64)] (-> u32)
+  (let [b (bound-to s (.uid (tree/node (.t s) (check/last-from (.t s) i))))]
+    (reference e (home! e (.of b)) (.row b))))
 (defn best! [(e (ptr E)) (s (ptr Scope)) (i i64) (x i64) (g (ptr Gathered)) (next (ptr Join))] (-> void)
   (saw! e s x)
   (let [v (single! e s (kid s x 0))]
     (unless (.dead e)
-      (let [leaf (get (.types g) 0) var (get (.vars g) 0) (mut take) (join e) least (= (kind s x) k/LEAST)
-            from (block :last (for [back (range 1 (+ 1 (kids s i)))] (let [q (kid s i (- (kids s i) back))] (when (= (kind s q) k/FROM) (return-from :last q)))) tree/NONE)
-            b (bound-to s (.uid (tree/node (.t s) from)))]
+      (let [leaf (get (.types g) 0) var (get (.vars g) 0) (mut take) (join e) least (= (kind s x) k/LEAST)]
         (choose! e (whole2 e st/OP-OR (is e (used e (.row g)) 0) (compare e leaf (if least st/P-SLT st/P-SGT) (if least st/F-OLT st/F-OGT) v (used e var))) (mut take) next)
         (land! e (mut take))
         (define! e var v)
-        (define! e (.row g) (reference e (home! e (.of b)) (.row b)))
+        (define! e (.row g) (row-of e s i))
         (go! e next)))))
 
 ;;; ---- one of several ------------------------------------------------------------------------

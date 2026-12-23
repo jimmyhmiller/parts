@@ -93,7 +93,7 @@
       k/WHERE (let [(mut next) (+ (tree/place-in-parent t i) 1) p (tree/parent t i)] (if (< next (tree/kid-count t p)) (rows c (.uid (tree/node t (tree/kid t p next)))) ""))
       k/EACH (rows c (.uid n))
       k/COUNT (live c (.uid (tree/node t (tree/parent t i)))) k/SUM (live c (.uid (tree/node t (tree/parent t i)))) k/SOME (live c (.uid (tree/node t (tree/parent t i))))
-      k/LEAST (live c (.uid (tree/node t (tree/parent t i)))) k/GREATEST (live c (.uid (tree/node t (tree/parent t i))))
+      k/FIRST (live c (.uid (tree/node t (tree/parent t i)))) k/LEAST (live c (.uid (tree/node t (tree/parent t i)))) k/GREATEST (live c (.uid (tree/node t (tree/parent t i))))
       k/CALL (live c (.uid (if (and (!= (.parent n) tree/NONE) (= (tree/kind-of t (.parent n)) k/PIPE)) (tree/node t (.parent n)) n)))
       k/PIPE "" k/HOLE "" k/DO "" k/TABLE (live c (.uid n)) k/IF (live c (.uid n))
       (live c (.uid n)))))

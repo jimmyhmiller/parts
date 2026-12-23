@@ -25,3 +25,30 @@
 (part in-a-loop (test (do (var n 0) (var all 0.0)
   (while (< n 1000) (do (set all (+ all (pipe (from c coins) (average (. c worth))))) (set n (+ n 1))))
   (expect all 4000.0))))
+
+; the first row there is, or none
+(part apples (collection Coin forever (stored columns) (rows (Coin :at (at 3.0 3.0) :worth 2.0) (Coin :at (at 4.0 4.0) :worth 8.0))))
+(part first-of-all (test (expect (with c (pipe (from c coins) (first-row)) (. c worth) 0.0) 4.0)))
+(part first-of-some (test (expect (with c (pipe (from c coins) (where (> (. c worth) 5.0)) (first-row)) (. c worth) 0.0) 7.0)))
+(part first-of-none (test (expect (with c (pipe (from c coins) (where (> (. c worth) 99.0)) (first-row)) (. c worth) 0.0) 0.0)))
+(part first-of-columns (test (expect (with c (pipe (from c apples) (where (> (. c worth) 5.0)) (first-row)) (. (. c at) x) 0.0) 4.0)))
+; of the last that is gone through: the first that is worth more than a coin that is worth more than 5
+(part first-of-pairs (test (expect (with a (pipe (from c coins) (where (> (. c worth) 5.0)) (from a apples) (where (> (. a worth) (. c worth))) (first-row)) (. a worth) 0.0) 8.0)))
+(part first-of-the-rest (test (do
+  (let c (pipe (from c coins) (first-row))) (remove c)
+  (expect (with d (pipe (from d coins) (first-row)) (. d worth) 0.0) 1.0)
+  (expect (with d c 1.0 0.0) 0.0))))
+; no more rows are looked at than it takes
+(part looked (one whole forever 0))
+(part look (function (params (param c Coin)) yes-no (do (set looked (+ looked 1)) (> (. c worth) 0.5))))
+(part first-looks-once (test (do
+  (let c (pipe (from c coins) (where (look c)) (first-row)))
+  (expect (with d c (. d worth) 0.0) 4.0) (expect looked 1))))
+(part changes-the-first (test (do
+  (with c (pipe (from c coins) (where (< (. c worth) 2.0)) (first-row)) (set (. c worth) 6.0) (set looked 9))
+  (expect (pipe (from c coins) (sum (. c worth))) 17.0) (expect looked 0))))
+; the pieces of a text have no rows, so it is the row they were gone through for
+(part first-with-pieces (test (do
+  (let c (pipe (from c coins) (from l (lines "a")) (first-row)))
+  (expect (with d c (. d worth) 0.0) 4.0)
+  (expect (with d (pipe (from c coins) (from l (lines "a")) (least (. c worth))) (. d worth) 0.0) 1.0))))
